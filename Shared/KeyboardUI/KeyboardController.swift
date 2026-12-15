@@ -1,0 +1,402 @@
+import KeyboardCore
+import UIKit
+
+/// What the keyboard needs from whoever shows it: the extension's input view controller, or the
+/// app's playground.
+@MainActor
+protocol KeyboardHost: AnyObject {
+    /// iOS wants the keyboard to draw its own globe key.
+    var needsInputModeSwitchKey: Bool { get }
+    /// Full Access is on (haptics and sounds are only used then, in the extension).
+    var hasFullAccess: Bool { get }
+    /// The host asks for a dark keyboard (for the "system" appearance setting).
+    var hostPrefersDarkKeyboard: Bool { get }
+    /// The globe key was touched.
+    func handleInputModeList(from view: UIView, with event: UIEvent)
+}
+
+extension Notification.Name {
+    /// Posted on the main queue when the shared settings change in any process.
+    static let flykSettingsChanged = Notification.Name("app.flyktype.settingsChanged.local")
+}
+
+/// Owns the typing engine, the text document and the keyboard view, and connects them. The
+/// extension and the in-app playground both use one of these.
+@MainActor
+final class KeyboardController {
+    let inputView = KeyboardInputView()
+    let engine: TypingEngine
+    let settingsStore: SettingsStore
+    private(set) var settings: KeyboardSettings
+    private let document: any TextDocument
+    private weak var host: KeyboardHost?
+    private let recents: RecentEmojiStore?
+
+    private var root: KeyboardRootView { inputView.root }
+    private var style: KeyboardStyle
+    private var layoutKey: LayoutKey?
+    /// Nil when not searching emojis; otherwise the query typed so far.
+    private var searchQuery: String?
+    private var isRepeatingWordDelete = false
+    /// Quick inserts shown instead of the saved ones (sample data for the playground).
+    var quickInsertsOverride: [QuickInsert]? {
+        didSet { root.strip.setQuickInserts(quickInserts) }
+    }
+    private var quickInserts: [QuickInsert] { quickInsertsOverride ?? settings.quickInserts }
+    private var settingsObserver: NSObjectProtocol?
+    private let lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
+
+    /// What the key layout depends on; the layout is only rebuilt when this changes.
+    private struct LayoutKey: Equatable {
+        var language: KeyboardLanguage
+        var page: KeyboardPage
+        var options: LayoutOptions
+        var landscape: Bool
+    }
+
+    init(document: any TextDocument, host: KeyboardHost) {
+        KeyboardFonts.ensureRegistered()
+        self.document = document
+        self.host = host
+        let store = SettingsStore(appGroupID: SettingsStore.bundleAppGroupID)
+        settingsStore = store
+        settings = store.load()
+        let container = store.containerURL ?? Self.fallbackContainer()
+        recents = container.map { RecentEmojiStore(folder: $0) }
+        let resources = BundleLanguageResources(bundle: .main, subdirectory: "Assets/Dictionaries", containerURL: container)
+        engine = TypingEngine(resources: resources, settings: settings)
+        style = KeyboardStyle(settings: settings, isDark: false)
+
+        root.keyArea.delegate = self
+        root.strip.onSelectSuggestion = { [weak self] index in self?.engine.selectSuggestion(at: index) }
+        root.strip.onSelectEmoji = { [weak self] emoji in self?.insertEmoji(emoji) }
+        root.strip.onQuickInsert = { [weak self] item in
+            guard let self else { return }
+            self.root.strip.setMode(.suggestions, animated: true, slidingLeft: false)
+            self.engine.insertQuickInsert(item.text)
+        }
+        engine.onStateChange = { [weak self] state in self?.render(state) }
+        engine.onFeedback = { [weak self] feedback in self?.playFeedback(feedback) }
+        engine.setDocument(document)
+
+        Self.startListeningForSettingsChanges()
+        settingsObserver = NotificationCenter.default.addObserver(forName: .flykSettingsChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reloadSettings() }
+        }
+        refreshAppearance()
+    }
+
+    // MARK: Lifecycle
+
+    /// The keyboard is about to show (for a new field or after being hidden).
+    func keyboardWillAppear() {
+        reloadSettings()
+        engine.reloadUserDictionary()
+        recents?.reload()
+        engine.setDocument(document)
+        switch document.traits.keyboardType {
+        case .numberPad, .decimalPad, .phonePad, .asciiCapableNumberPad, .numbersAndPunctuation:
+            engine.setPage(.symbols)
+        default:
+            if engine.page != .letters { engine.setPage(.letters) }
+        }
+        if root.showsEmojiPanel { setEmojiPanel(visible: false) }
+        refreshAppearance()
+    }
+
+    /// The keyboard went away: save learning.
+    func keyboardWillDisappear() {
+        root.keyArea.cancelAllTouches()
+        engine.flush()
+    }
+
+    /// The text or selection changed outside the keyboard (or the field changed).
+    func documentDidChange() {
+        engine.documentDidChange()
+        refreshLayout()
+    }
+
+    /// Size, orientation or the host's appearance changed.
+    func environmentDidChange() {
+        refreshAppearance()
+    }
+
+    func reloadSettings() {
+        let latest = settingsStore.load()
+        guard latest != settings else { return }
+        let languageChanged = latest.currentLanguage != settings.currentLanguage
+        settings = latest
+        engine.updateSettings(latest)
+        if languageChanged || !latest.enabledLanguages.contains(engine.language) {
+            let language = latest.enabledLanguages.contains(latest.currentLanguage) ? latest.currentLanguage : (latest.enabledLanguages.first ?? .enNZ)
+            engine.setLanguage(language)
+        }
+        refreshAppearance()
+    }
+
+    func refreshAppearance() {
+        let isDark = KeyboardStyle.isDark(settings.appearance, hostIsDark: host?.hostPrefersDarkKeyboard ?? false)
+        style = KeyboardStyle(settings: settings, isDark: isDark)
+        root.backgroundColor = style.board
+        inputView.overrideUserInterfaceStyle = isDark ? .dark : .light
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        root.keyArea.animatesInk = !reduceMotion
+        root.strip.animates = !reduceMotion
+        root.keyArea.showsKeyPopups = settings.keyPopups
+        root.keyArea.allowsHaptics = hapticsAllowed
+        layoutKey = nil
+        render(engine.state)
+        root.strip.setQuickInserts(quickInserts)
+    }
+
+    private var hapticsAllowed: Bool { settings.hapticFeedback && (host?.hasFullAccess ?? false) }
+
+    // MARK: Rendering
+
+    private func render(_ state: TypingState) {
+        refreshLayout()
+        root.strip.apply(state: state, style: style)
+        root.keyArea.apply(state: state, style: style)
+        if root.showsEmojiPanel { root.emojiPanel.apply(style: style, language: state.language) }
+    }
+
+    private var isLandscape: Bool { inputView.traitCollection.verticalSizeClass == .compact }
+
+    /// Rebuilds the key layout and the keyboard's height if anything they depend on changed.
+    private func refreshLayout() {
+        let state = engine.state
+        let options = LayoutOptions(
+            showNumberRow: settings.showNumberRow,
+            needsNextKeyboardKey: host?.needsInputModeSwitchKey ?? false,
+            isURLOrEmailField: state.traits.isAddressField
+        )
+        let page = searchQuery != nil ? .letters : state.page
+        let key = LayoutKey(language: state.language, page: page, options: options, landscape: isLandscape)
+        guard key != layoutKey else { return }
+        layoutKey = key
+        let layout = LayoutProvider.layout(for: state.language, page: page, options: options)
+        // Keep the height steady across pages: size it for the letters page.
+        let letterRows = LayoutProvider.layout(for: state.language, page: .letters, options: options).rows.count
+        root.stripHeight = KeyboardMetrics.stripHeight(landscape: key.landscape)
+        root.keyArea.setLayout(layout, metrics: KeyboardMetrics.layoutMetrics(landscape: key.landscape))
+        let height = root.stripHeight + KeyboardMetrics.keyAreaHeight(rows: letterRows, landscape: key.landscape)
+        inputView.setContentHeight(height)
+    }
+
+    /// Total height for the current settings (portrait), for hosts that need it up front.
+    static func preferredHeight(for settings: KeyboardSettings, landscape: Bool = false) -> CGFloat {
+        let rows = LayoutProvider.layout(for: settings.currentLanguage, page: .letters, options: LayoutOptions(showNumberRow: settings.showNumberRow)).rows.count
+        return KeyboardMetrics.stripHeight(landscape: landscape) + KeyboardMetrics.keyAreaHeight(rows: rows, landscape: landscape)
+    }
+
+    // MARK: Feedback
+
+    private func playFeedback(_ feedback: TypingFeedback) {
+        var feedback = feedback
+        if isRepeatingWordDelete && feedback == .gesture { feedback = .delete }
+        if hapticsAllowed {
+            switch feedback {
+            case .keyTap, .delete: lightImpact.impactOccurred()
+            case .gesture, .wordAdded, .wordRemoved, .languageChanged: mediumImpact.impactOccurred()
+            }
+        }
+        if settings.keyClickSound, feedback == .keyTap || feedback == .delete {
+            UIDevice.current.playInputClick()
+        }
+    }
+
+    /// Shows the quick inserts in the strip (as a sideways swipe on it would).
+    func showQuickInserts() {
+        root.strip.setMode(.quickInserts, animated: false)
+    }
+
+    // MARK: Emoji panel
+
+    func setEmojiPanel(visible: Bool) {
+        searchQuery = nil
+        root.strip.setSearch(query: nil, results: [])
+        root.strip.setMode(.suggestions, animated: false)
+        if visible {
+            let panel = root.emojiPanel
+            panel.delegate = self
+            panel.apply(style: style, language: engine.language)
+            panel.reload(recents: recents?.recents ?? [])
+        }
+        root.showsEmojiPanel = visible
+        layoutKey = nil
+        refreshLayout()
+    }
+
+    private func insertEmoji(_ emoji: String) {
+        engine.insertEmoji(emoji)
+        recents?.record(emoji)
+    }
+
+    private func beginSearch() {
+        searchQuery = ""
+        root.showsEmojiPanel = false
+        layoutKey = nil
+        refreshLayout()
+        updateSearch()
+    }
+
+    private func endSearch() {
+        setEmojiPanel(visible: true)
+    }
+
+    private func updateSearch() {
+        guard let searchQuery else { return }
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespaces)
+        let results = trimmed.isEmpty ? [] : EmojiLibrary.shared.search(trimmed, language: engine.language)
+        root.strip.setSearch(query: searchQuery, results: results)
+    }
+
+    /// A key tapped while searching emojis: letters go into the query, as tapped.
+    private func searchTapped(_ key: KeyFrame, at point: CGPoint) {
+        guard var query = searchQuery else { return }
+        switch key.key.kind {
+        case .character(let c):
+            if key.key.isLetter, let nearest = LayoutGeometry.key(at: point, in: root.keyArea.frames.filter(\.key.isLetter)),
+               case .character(let letter) = nearest.key.kind {
+                query += letter
+            } else {
+                query += c
+            }
+        case .period: query += "."
+        case .space: query += " "
+        case .returnKey, .emoji, .page: endSearch(); return
+        case .shift, .backspace, .nextKeyboard: return
+        }
+        if hapticsAllowed { lightImpact.impactOccurred() }
+        searchQuery = query
+        updateSearch()
+    }
+
+    // MARK: Settings change notifications
+
+    private static var isListening = false
+
+    /// Turns the cross-process Darwin notification into a local one on the main queue.
+    private static func startListeningForSettingsChanges() {
+        guard !isListening else { return }
+        isListening = true
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), nil,
+            { _, _, _, _, _ in
+                DispatchQueue.main.async { NotificationCenter.default.post(name: .flykSettingsChanged, object: nil) }
+            },
+            SettingsStore.changeNotification as CFString, nil, .deliverImmediately
+        )
+    }
+
+    /// Somewhere to keep recents and learned words when the App Group isn't available (for
+    /// example an unsigned simulator build).
+    private static func fallbackContainer() -> URL? {
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        let folder = support.appendingPathComponent("flykType", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+}
+
+// MARK: - Key area
+
+extension KeyboardController: KeyAreaViewDelegate {
+    func keyArea(_ keyArea: KeyAreaView, didUpdate frames: [KeyFrame]) {
+        engine.updateLayout(frames: frames)
+    }
+
+    func keyAreaBeganTouch(_ keyArea: KeyAreaView) {
+        // Typing anything brings the suggestions back.
+        root.strip.setMode(.suggestions, animated: true, slidingLeft: false)
+    }
+
+    func keyArea(_ keyArea: KeyAreaView, tapped key: KeyFrame, at point: CGPoint) {
+        if searchQuery != nil {
+            searchTapped(key, at: point)
+            return
+        }
+        switch key.key.kind {
+        case .emoji: setEmojiPanel(visible: true)
+        case .nextKeyboard: break
+        default: engine.tap(at: point)
+        }
+    }
+
+    func keyArea(_ keyArea: KeyAreaView, swiped direction: SwipeDirection) {
+        if searchQuery != nil {
+            if direction == .left {
+                searchQuery = ""
+                updateSearch()
+            }
+            return
+        }
+        engine.swipe(direction)
+    }
+
+    func keyAreaSwipedSpaceBar(_ keyArea: KeyAreaView, direction: SwipeDirection) {
+        guard searchQuery == nil else { return }
+        engine.cycleLanguage(forward: direction == .right)
+    }
+
+    func keyAreaBeganCursorMovement(_ keyArea: KeyAreaView) {
+        guard searchQuery == nil else { return }
+        engine.beginCursorMovement()
+    }
+
+    func keyArea(_ keyArea: KeyAreaView, movedCursorBy characters: Int) {
+        guard searchQuery == nil else { return }
+        engine.moveCursor(by: characters)
+    }
+
+    func keyArea(_ keyArea: KeyAreaView, backspace wholeWord: Bool) {
+        if var query = searchQuery {
+            if !query.isEmpty { query.removeLast() }
+            searchQuery = query
+            updateSearch()
+            return
+        }
+        if wholeWord {
+            isRepeatingWordDelete = true
+            engine.swipe(.left)
+            isRepeatingWordDelete = false
+        } else {
+            engine.backspace()
+        }
+    }
+
+    func keyArea(_ keyArea: KeyAreaView, choseAlternate text: String) {
+        if searchQuery != nil {
+            searchQuery? += text
+            updateSearch()
+            return
+        }
+        engine.insertAlternate(text)
+    }
+
+    func keyArea(_ keyArea: KeyAreaView, globeTouchedWith event: UIEvent?) {
+        guard let event else { return }
+        host?.handleInputModeList(from: keyArea, with: event)
+    }
+}
+
+// MARK: - Emoji panel
+
+extension KeyboardController: EmojiPanelViewDelegate {
+    func emojiPanel(_ panel: EmojiPanelView, chose emoji: String) {
+        insertEmoji(emoji)
+    }
+
+    func emojiPanelBackspace(_ panel: EmojiPanelView) {
+        engine.backspace()
+    }
+
+    func emojiPanelShowLetters(_ panel: EmojiPanelView) {
+        setEmojiPanel(visible: false)
+    }
+
+    func emojiPanelBeginSearch(_ panel: EmojiPanelView) {
+        beginSearch()
+    }
+}

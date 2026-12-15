@@ -1,0 +1,411 @@
+import KeyboardCore
+import UIKit
+
+/// What the key area reports. The controller decides what each one means (normal typing or
+/// typing into the emoji search).
+@MainActor
+protocol KeyAreaViewDelegate: AnyObject {
+    /// Key frames were recomputed for a new size or layout, in this view's coordinates.
+    func keyArea(_ keyArea: KeyAreaView, didUpdate frames: [KeyFrame])
+    /// A finger touched down on a key.
+    func keyAreaBeganTouch(_ keyArea: KeyAreaView)
+    /// A key was tapped. For letters, `point` is where the finger landed.
+    func keyArea(_ keyArea: KeyAreaView, tapped key: KeyFrame, at point: CGPoint)
+    func keyArea(_ keyArea: KeyAreaView, swiped direction: SwipeDirection)
+    func keyAreaSwipedSpaceBar(_ keyArea: KeyAreaView, direction: SwipeDirection)
+    func keyAreaBeganCursorMovement(_ keyArea: KeyAreaView)
+    func keyArea(_ keyArea: KeyAreaView, movedCursorBy characters: Int)
+    /// Backspace pressed or still held. `wholeWord` once it has been held a while.
+    func keyArea(_ keyArea: KeyAreaView, backspace wholeWord: Bool)
+    func keyArea(_ keyArea: KeyAreaView, choseAlternate text: String)
+    /// A touch on the globe key, to pass to `handleInputModeList(from:with:)`.
+    func keyArea(_ keyArea: KeyAreaView, globeTouchedWith event: UIEvent?)
+}
+
+/// Draws the keys and turns touches into taps, swipes, long-presses and space-bar gestures.
+/// Each finger has its own `TouchTracker`; a display link drives the trackers while any finger
+/// is down, so a still finger can become a long-press or start cursor mode.
+final class KeyAreaView: UIView {
+    weak var delegate: KeyAreaViewDelegate?
+    /// The view popups and alternates are drawn in. It covers the suggestion strip too, so a
+    /// top-row popup can rise above the keys and still stay inside the keyboard.
+    weak var overlay: UIView?
+
+    private(set) var frames: [KeyFrame] = []
+    private var keyboardLayout: KeyboardLayout?
+    private var layoutMetrics = LayoutMetrics.standard
+    private var framesSize: CGSize = .zero
+    private var keyViews: [KeyCapView] = []
+    private var state = TypingState()
+    private var style: KeyboardStyle?
+    var showsKeyPopups = true
+    /// When false, nothing animates on its own (Reduce Motion).
+    var animatesInk = true
+    /// Makes the key area non-interactive, for the settings preview.
+    var isStatic = false
+
+    private let inkView = UIView()
+    private var inkLayers: [CAShapeLayer] = []
+    private lazy var popupView = KeyPopupView()
+    private lazy var alternatesView = AlternatesBubbleView()
+
+    private var records: [ObjectIdentifier: TouchRecord] = [:]
+    private var displayLink: CADisplayLink?
+    private var isInCursorMode = false {
+        didSet { if isInCursorMode != oldValue { refreshKeys() } }
+    }
+    private let selectionFeedback = UISelectionFeedbackGenerator()
+    var allowsHaptics = false
+
+    static let backspaceRepeatDelay: TimeInterval = 0.4
+    static let backspaceRepeatInterval: TimeInterval = 0.08
+    static let backspaceWordDelay: TimeInterval = 1.5
+    static let backspaceWordInterval: TimeInterval = 0.2
+
+    private final class TouchRecord {
+        var tracker: TouchTracker
+        let key: KeyFrame
+        var path: [CGPoint]
+        /// Already acted on (an earlier tap finished early by a later finger).
+        var isFinished = false
+        var showsAlternates = false
+        var nextBackspace: TimeInterval = 0
+
+        init(tracker: TouchTracker, key: KeyFrame) {
+            self.tracker = tracker
+            self.key = key
+            self.path = [tracker.start.point]
+        }
+
+        var isStillTapLike: Bool {
+            tracker.maxDistance < tracker.thresholds.tapMaxMovement && !tracker.isLongPress && !tracker.isInCursorMode
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        isExclusiveTouch = false
+        inkView.isUserInteractionEnabled = false
+        addSubview(inkView)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    // MARK: Content
+
+    func setLayout(_ layout: KeyboardLayout, metrics: LayoutMetrics) {
+        guard layout != keyboardLayout || metrics != layoutMetrics else { return }
+        keyboardLayout = layout
+        layoutMetrics = metrics
+        cancelAllTouches()
+        rebuildFrames()
+    }
+
+    func apply(state: TypingState, style: KeyboardStyle) {
+        let languageChanged = state.language != self.state.language
+        self.state = state
+        self.style = style
+        backgroundColor = .clear
+        refreshKeys()
+        if languageChanged, case .languageChanged? = state.notice,
+           let space = keyViews.first(where: { $0.definition?.kind == .space }) {
+            space.crossFadeLabel(animated: animatesInk)
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        inkView.frame = bounds
+        if bounds.size != framesSize { rebuildFrames() }
+    }
+
+    private func rebuildFrames() {
+        framesSize = bounds.size
+        guard let keyboardLayout, bounds.width > 0, bounds.height > 0 else { return }
+        frames = LayoutGeometry.frames(for: keyboardLayout, in: bounds.size, metrics: layoutMetrics)
+        while keyViews.count < frames.count {
+            let view = KeyCapView()
+            insertSubview(view, belowSubview: inkView)
+            keyViews.append(view)
+        }
+        while keyViews.count > frames.count {
+            keyViews.removeLast().removeFromSuperview()
+        }
+        for (view, frame) in zip(keyViews, frames) {
+            view.frame = frame.frame
+        }
+        refreshKeys()
+        delegate?.keyArea(self, didUpdate: frames)
+    }
+
+    private func refreshKeys() {
+        guard let style else { return }
+        for (view, frame) in zip(keyViews, frames) {
+            view.configure(frame.key, state: state, style: style, dimLetters: isInCursorMode)
+        }
+    }
+
+    private func keyView(for key: KeyFrame) -> KeyCapView? {
+        guard let index = frames.firstIndex(of: key), keyViews.indices.contains(index) else { return nil }
+        return keyViews[index]
+    }
+
+    // MARK: Touches
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !isStatic else { return }
+        for touch in touches {
+            let point = touch.location(in: self)
+            guard let key = LayoutGeometry.key(at: point, in: frames) else { continue }
+            // A new finger finishes earlier taps straight away, so fast typing stays in order.
+            finishPendingTaps()
+            let tracker = TouchTracker(
+                start: TouchSample(point, touch.timestamp),
+                startedOnSpaceBar: key.key.kind == .space
+            )
+            let record = TouchRecord(tracker: tracker, key: key)
+            records[ObjectIdentifier(touch)] = record
+            keyView(for: key)?.isPressed = true
+            delegate?.keyAreaBeganTouch(self)
+
+            switch key.key.kind {
+            case .backspace:
+                delegate?.keyArea(self, backspace: false)
+                record.nextBackspace = touch.timestamp + Self.backspaceRepeatDelay
+            case .nextKeyboard:
+                delegate?.keyArea(self, globeTouchedWith: event)
+            case .character, .period:
+                showPopup(for: key)
+            default:
+                break
+            }
+        }
+        if !records.isEmpty { startDisplayLink() }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            guard let record = records[ObjectIdentifier(touch)], !record.isFinished else { continue }
+            let samples = event?.coalescedTouches(for: touch) ?? [touch]
+            for sample in samples {
+                let point = sample.location(in: self)
+                record.path.append(point)
+                handle(record.tracker.move(to: TouchSample(point, sample.timestamp)), for: record)
+            }
+            if record.key.key.kind == .nextKeyboard {
+                delegate?.keyArea(self, globeTouchedWith: event)
+            }
+            if record.showsAlternates {
+                alternatesView.track(x: touch.location(in: overlay ?? self).x)
+            } else if !record.isStillTapLike && !record.tracker.isInCursorMode {
+                // The finger is swiping: let go of the key.
+                keyView(for: record.key)?.isPressed = false
+                hidePopup()
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            guard let record = records.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
+            keyView(for: record.key)?.isPressed = false
+            if record.key.key.kind == .nextKeyboard {
+                delegate?.keyArea(self, globeTouchedWith: event)
+            }
+            guard !record.isFinished else { continue }
+            let point = touch.location(in: self)
+            record.path.append(point)
+            let result = record.tracker.end(at: TouchSample(point, touch.timestamp))
+            finish(record, with: result)
+        }
+        if records.isEmpty { stopDisplayLink() }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            guard let record = records.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
+            keyView(for: record.key)?.isPressed = false
+            if record.tracker.isInCursorMode { isInCursorMode = false }
+        }
+        hidePopup()
+        alternatesView.isHidden = true
+        if records.isEmpty { stopDisplayLink() }
+    }
+
+    /// Ends every touch without acting on it (the layout changed under the fingers).
+    func cancelAllTouches() {
+        for record in records.values { keyView(for: record.key)?.isPressed = false }
+        records.removeAll()
+        isInCursorMode = false
+        hidePopup()
+        alternatesView.isHidden = true
+        stopDisplayLink()
+    }
+
+    private func finishPendingTaps() {
+        for record in records.values where !record.isFinished && record.isStillTapLike {
+            switch record.key.key.kind {
+            case .character, .period:
+                record.isFinished = true
+                keyView(for: record.key)?.isPressed = false
+                hidePopup()
+                delegate?.keyArea(self, tapped: record.key, at: record.tracker.start.point)
+            default:
+                break
+            }
+        }
+    }
+
+    /// Events that happen while a finger is still down.
+    private func handle(_ events: [GestureEvent], for record: TouchRecord) {
+        for event in events {
+            switch event {
+            case .longPress:
+                showAlternatesIfAny(for: record)
+            case .spaceCursorModeBegan:
+                isInCursorMode = true
+                delegate?.keyAreaBeganCursorMovement(self)
+                if allowsHaptics { selectionFeedback.prepare() }
+            case .spaceCursorDrag(let delta) where delta != 0:
+                delegate?.keyArea(self, movedCursorBy: delta)
+                if allowsHaptics { selectionFeedback.selectionChanged() }
+            default:
+                break
+            }
+        }
+    }
+
+    private func finish(_ record: TouchRecord, with result: GestureEvent) {
+        hidePopup()
+        if record.showsAlternates {
+            alternatesView.isHidden = true
+            if let text = alternatesView.selectedAlternate {
+                delegate?.keyArea(self, choseAlternate: text)
+            }
+            return
+        }
+        switch record.key.key.kind {
+        case .backspace, .nextKeyboard:
+            return
+        default:
+            break
+        }
+        switch result {
+        case .tap, .longPress:
+            delegate?.keyArea(self, tapped: record.key, at: record.tracker.start.point)
+        case .swipe(let direction, _):
+            drawInk(record.path)
+            delegate?.keyArea(self, swiped: direction)
+        case .spaceQuickSwipe(let direction):
+            drawInk(record.path)
+            delegate?.keyAreaSwipedSpaceBar(self, direction: direction)
+        case .spaceCursorDrag(let delta):
+            if delta != 0 { delegate?.keyArea(self, movedCursorBy: delta) }
+            isInCursorMode = false
+        case .spaceCursorModeBegan, .none:
+            if record.tracker.isInCursorMode { isInCursorMode = false }
+        }
+    }
+
+    // MARK: Timing
+
+    private func startDisplayLink() {
+        guard displayLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(tick))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func tick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        for record in records.values where !record.isFinished {
+            if let event = record.tracker.tick(at: now) {
+                handle([event], for: record)
+            }
+            if record.key.key.kind == .backspace, now >= record.nextBackspace {
+                let wholeWord = now - record.tracker.start.time >= Self.backspaceWordDelay
+                delegate?.keyArea(self, backspace: wholeWord)
+                record.nextBackspace = now + (wholeWord ? Self.backspaceWordInterval : Self.backspaceRepeatInterval)
+            }
+        }
+    }
+
+    // MARK: Popups
+
+    private var overlayContainer: CGRect { (overlay ?? self).bounds }
+
+    private func showPopup(for key: KeyFrame) {
+        guard showsKeyPopups, let style, let overlay, let view = keyView(for: key), let text = view.displayedText else { return }
+        if popupView.superview !== overlay { overlay.addSubview(popupView) }
+        popupView.show(text, above: convert(key.frame, to: overlay), within: overlayContainer, style: style)
+    }
+
+    private func hidePopup() {
+        popupView.isHidden = true
+    }
+
+    private func showAlternatesIfAny(for record: TouchRecord) {
+        guard let style, let overlay, !record.key.key.alternates.isEmpty else { return }
+        var alternates = record.key.key.alternates
+        if record.key.key.isLetter && state.shift != .off {
+            alternates = alternates.map { $0.uppercased() }
+        }
+        hidePopup()
+        keyView(for: record.key)?.isPressed = false
+        if alternatesView.superview !== overlay { overlay.addSubview(alternatesView) }
+        alternatesView.show(alternates, above: convert(record.key.frame, to: overlay), within: overlayContainer, style: style)
+        record.showsAlternates = true
+        if allowsHaptics { selectionFeedback.selectionChanged() }
+    }
+
+    // MARK: Gesture ink
+
+    /// Leaves a short fading stroke along a recognised swipe.
+    private func drawInk(_ points: [CGPoint]) {
+        guard animatesInk, let style, points.count > 1 else { return }
+        let layer = inkLayers.popLast() ?? {
+            let shape = CAShapeLayer()
+            shape.lineWidth = 3
+            shape.lineCap = .round
+            shape.lineJoin = .round
+            shape.fillColor = nil
+            return shape
+        }()
+        let path = UIBezierPath()
+        path.move(to: points[0])
+        for point in points.dropFirst() { path.addLine(to: point) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.path = path.cgPath
+        layer.strokeColor = style.accent.cgColor
+        layer.opacity = 0
+        layer.strokeStart = 1
+        inkView.layer.addSublayer(layer)
+        CATransaction.commit()
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.9
+        fade.toValue = 0
+        let tail = CABasicAnimation(keyPath: "strokeStart")
+        tail.fromValue = 0
+        tail.toValue = 1
+        let group = CAAnimationGroup()
+        group.animations = [fade, tail]
+        group.duration = 0.3
+        group.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, weak layer] in
+            guard let self, let layer else { return }
+            layer.removeFromSuperlayer()
+            if self.inkLayers.count < 4 { self.inkLayers.append(layer) }
+        }
+        layer.add(group, forKey: "ink")
+        CATransaction.commit()
+    }
+}
