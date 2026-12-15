@@ -1,0 +1,1077 @@
+import CoreGraphics
+import Foundation
+
+/// The keyboard's brain: turns taps, keys and gestures into edits of a `TextDocument` and
+/// publishes a `TypingState` for the view.
+///
+/// While a word is being typed, the nearest-key letters go straight into the text and the
+/// decoder suggests what the taps probably meant. Accepting the word (space or swipe right)
+/// swaps in the selected suggestion. The word just accepted stays "live" so swipes can still
+/// change it until the user types on or moves the cursor.
+@MainActor
+public final class TypingEngine {
+    // MARK: Public surface
+
+    public private(set) var state = TypingState()
+    /// Called after every change with the new state.
+    public var onStateChange: ((TypingState) -> Void)?
+    /// Called at moments that deserve a haptic or click.
+    public var onFeedback: ((TypingFeedback) -> Void)?
+
+    public private(set) var document: (any TextDocument)?
+    public private(set) var language: KeyboardLanguage
+    public private(set) var settings: KeyboardSettings
+    public private(set) var page: KeyboardPage = .letters
+    public private(set) var shift: ShiftState = .off
+
+    /// Punctuation that swipe-down cycles through, in order.
+    public static let punctuationCycle = [".", ",", "?", "!", ":", ";"]
+    /// Most suggestions shown, including the letters as typed.
+    public static let maxSuggestions = 6
+    /// Two shift taps within this time turn on caps lock.
+    public static let capsLockInterval: TimeInterval = 0.3
+    /// Two space taps within this time type ". ".
+    public static let doubleSpaceInterval: TimeInterval = 0.45
+    /// Saved learning is written to disk after this many committed words.
+    public static let usesPerSave = 10
+
+    // MARK: Private state
+
+    private let resources: LanguageResourceProvider
+    private let clock: () -> TimeInterval
+    private var frames: [KeyFrame] = []
+    private var letterFrames: [KeyFrame] = []
+    private var decoders: [KeyboardLanguage: SpatialDecoder] = [:]
+    private var missingDictionaries: Set<KeyboardLanguage> = []
+
+    private var word: ActiveWord?
+    private var live: LiveWord?
+    private var livePunctuation: LivePunctuation?
+    /// The text ends with a space the engine added after a word or punctuation.
+    private var autoSpace = false
+    private var shiftIsAuto = false
+    private var lastShiftTap: TimeInterval?
+    private var lastSpaceTap: TimeInterval?
+    private var expectedAfterContext: String?
+    private var usesSinceSave = 0
+    private var pendingNotice: TypingNotice?
+
+    /// One typed character of the current word.
+    struct Part {
+        var text: String
+        /// Where it came from, for the decoder. Nil for apostrophes and hyphens.
+        var input: DecoderInput?
+        var autoCapitalised = false
+        var isAlternate = false
+    }
+
+    /// The word being typed.
+    struct ActiveWord {
+        var parts: [Part] = []
+        /// "." or ":" typed straight after the letters; kept as typed.
+        var suffix = ""
+        /// Set once the token stops being a plain word (an address, a number or symbols).
+        /// Holds everything typed for this token, exactly as typed.
+        var raw: String?
+        /// Non-space text that was already before the cursor when this token started.
+        var attachedPrefix = ""
+        /// What this token has put into the document so far.
+        var documentText = ""
+        var suggestions: [String] = []
+        /// The stored form of each suggestion (for learning); nil for the letters as typed.
+        var bases: [String?] = []
+        var selected = 0
+        /// The user picked a suggestion; don't change it on re-decoding.
+        var selectionLocked = false
+
+        var isRaw: Bool { raw != nil }
+        var letters: String { parts.map(\.text).joined() }
+        var literal: String { raw ?? letters + suffix }
+        var selectedText: String { isRaw ? literal : (suggestions.indices.contains(selected) ? suggestions[selected] : literal) }
+        var firstLetterAutoCapitalised: Bool { parts.first?.autoCapitalised ?? false }
+    }
+
+    /// The word just committed, which swipes can still change.
+    struct LiveWord {
+        var word: ActiveWord
+        var committed: String
+    }
+
+    /// Punctuation just typed with a space after it, which swipe-down can change.
+    struct LivePunctuation {
+        var mark: String
+    }
+
+    // MARK: Setup
+
+    /// - Parameters:
+    ///   - resources: supplies the dictionaries (bundled files in the app, fixtures in tests).
+    ///   - settings: the user's settings.
+    ///   - clock: seconds since any fixed point; used for double-taps. Tests pass their own.
+    public init(
+        resources: LanguageResourceProvider,
+        settings: KeyboardSettings = KeyboardSettings(),
+        clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.resources = resources
+        self.settings = settings
+        self.clock = clock
+        self.language = settings.currentLanguage
+        _ = decoder(for: language)
+        publish()
+    }
+
+    /// Starts editing a new document (or the same one after the keyboard reappears).
+    public func setDocument(_ document: any TextDocument) {
+        self.document = document
+        resetWordState()
+        shift = .off
+        shiftIsAuto = false
+        updateAutoShift()
+        publish()
+    }
+
+    /// Updates the settings the engine follows (autocorrect, auto-capitals, double-space full stop,
+    /// learning and the enabled languages).
+    public func updateSettings(_ settings: KeyboardSettings) {
+        self.settings = settings
+        if let word, !word.selectionLocked {
+            self.word = word
+            refreshSuggestions()
+        }
+        updateAutoShift()
+        publish()
+    }
+
+    /// The key frames currently on screen. Letter frames are kept for decoding even while
+    /// another page is showing.
+    public func updateLayout(frames: [KeyFrame]) {
+        self.frames = frames
+        let letters = frames.filter(\.key.isLetter)
+        guard !letters.isEmpty else { return }
+        if var word, !letterFrames.isEmpty, letters.map(\.frame) != letterFrames.map(\.frame) {
+            // Keep the word's taps meaningful on the new geometry: move each to its key's new centre.
+            for i in word.parts.indices {
+                if case .point(let p)? = word.parts[i].input,
+                   let old = LayoutGeometry.key(at: p, in: letterFrames),
+                   let new = letters.first(where: { $0.key == old.key }) {
+                    word.parts[i].input = .point(new.centre)
+                }
+            }
+            self.word = word
+        }
+        letterFrames = letters
+    }
+
+    /// Re-reads the user dictionary (for example after the app changed it).
+    public func reloadUserDictionary() {
+        resources.userDictionary(for: language)?.reload()
+        if word != nil { refreshSuggestions() }
+        publish()
+    }
+
+    /// Writes any learning not yet saved. Call when the keyboard goes away.
+    public func flush() {
+        resources.userDictionary(for: language)?.save()
+        usesSinceSave = 0
+    }
+
+    // MARK: Pages and languages
+
+    public func setPage(_ page: KeyboardPage) {
+        self.page = page
+        publish()
+    }
+
+    /// Switches language, loading its dictionary, and forgets the word in progress.
+    public func setLanguage(_ language: KeyboardLanguage) {
+        flush()
+        resetWordState()
+        self.language = language
+        _ = decoder(for: language)
+        updateAutoShift()
+        publish()
+    }
+
+    /// Moves to the next (or previous) language in `enabledLanguages`.
+    public func cycleLanguage(forward: Bool) {
+        let languages = settings.enabledLanguages.isEmpty ? [language] : settings.enabledLanguages
+        guard languages.count > 1 else { return }
+        let index = languages.firstIndex(of: language) ?? (forward ? languages.count - 1 : 0)
+        let next = languages[(index + (forward ? 1 : -1) + languages.count) % languages.count]
+        onFeedback?(.languageChanged)
+        pendingNotice = .languageChanged(next)
+        setLanguage(next)
+    }
+
+    // MARK: Taps and keys
+
+    /// Handles a finished gesture from `GestureClassifier` or `TouchTracker`.
+    public func handle(_ event: GestureEvent) {
+        switch event {
+        case .tap(let point): tap(at: point)
+        case .swipe(let direction, _): swipe(direction)
+        case .spaceQuickSwipe(let direction): cycleLanguage(forward: direction == .right)
+        case .spaceCursorModeBegan: beginCursorMovement()
+        case .spaceCursorDrag(let delta): if delta != 0 { moveCursor(by: delta) }
+        case .longPress, .none: break
+        }
+    }
+
+    /// A tap anywhere on the keyboard: finds the key and acts on it.
+    public func tap(at point: CGPoint) {
+        guard let key = LayoutGeometry.key(at: point, in: frames) else { return }
+        switch key.key.kind {
+        case .character(let c):
+            if key.key.isLetter { tapLetter(at: point) } else { insertCharacter(c) }
+        case .shift: shiftTapped()
+        case .backspace: backspace()
+        case .space: space()
+        case .returnKey: returnKey()
+        case .period: insertCharacter(".")
+        case .page(let p): setPage(p)
+        case .emoji, .nextKeyboard: break
+        }
+    }
+
+    /// A tap in the letter area: types the nearest letter and updates the suggestions.
+    public func tapLetter(at point: CGPoint) {
+        guard let key = LayoutGeometry.key(at: point, in: letterFrames), case .character(let c) = key.key.kind else { return }
+        lastSpaceTap = nil
+        onFeedback?(.keyTap)
+        appendLetter(c, input: .point(point), isAlternate: false)
+        publish()
+    }
+
+    /// A character chosen from a long-press (for example "ā" or ".co.nz").
+    public func insertAlternate(_ text: String) {
+        lastSpaceTap = nil
+        if text.count == 1, let c = text.first, c.isLetter {
+            onFeedback?(.keyTap)
+            appendLetter(text, input: .letter(text.lowercased().first ?? c), isAlternate: true)
+            publish()
+        } else if text.count == 1 {
+            insertCharacter(text)
+        } else {
+            onFeedback?(.keyTap)
+            insertLiteralText(text)
+            publish()
+        }
+    }
+
+    /// A non-letter key: punctuation, digits or symbols.
+    public func insertCharacter(_ text: String) {
+        lastSpaceTap = nil
+        onFeedback?(.keyTap)
+        defer { publish() }
+        guard text.count == 1, let c = text.first else {
+            insertLiteralText(text)
+            return
+        }
+        if Self.punctuationCycle.contains(text) {
+            insertPunctuation(text)
+        } else if c == "@" || c == "/" {
+            if word != nil { appendRaw(text) } else { insertPlain(text) }
+        } else if Self.wordJoiners.contains(c), var w = word, !w.isRaw, w.suffix.isEmpty, !w.parts.isEmpty {
+            ensureDocumentShowsLiteral()
+            w = word ?? w
+            w.parts.append(Part(text: text, input: nil))
+            w.documentText += text
+            word = w
+            document?.insertText(text)
+            refreshSuggestions()
+        } else if Self.closingCharacters.contains(c) {
+            insertClosing(text)
+        } else if word != nil {
+            appendRaw(text)
+        } else {
+            insertPlain(text)
+        }
+    }
+
+    /// Types an emoji, accepting the word in progress first.
+    public func insertEmoji(_ emoji: String) {
+        lastSpaceTap = nil
+        onFeedback?(.keyTap)
+        if word != nil { commitWord(trailingSpace: true) }
+        live = nil
+        livePunctuation = nil
+        document?.insertText(emoji)
+        autoSpace = false
+        afterEdit()
+        publish()
+    }
+
+    public func space() {
+        let now = clock()
+        onFeedback?(.keyTap)
+        defer { publish() }
+        if page != .letters { page = .letters }
+        if word != nil {
+            commitWord(trailingSpace: true)
+            lastSpaceTap = now
+            afterEdit()
+            return
+        }
+        if settings.doubleSpaceFullStop, !traits.isLiteral, let last = lastSpaceTap, now - last <= Self.doubleSpaceInterval,
+           let context = document?.documentContextBeforeInput, context.hasSuffix(" ") {
+            let beforeSpace = context.dropLast().last
+            if let beforeSpace, beforeSpace.isLetter || beforeSpace.isNumber {
+                document?.deleteBackward()
+                document?.insertText(". ")
+                live = nil
+                livePunctuation = LivePunctuation(mark: ".")
+                autoSpace = true
+                lastSpaceTap = nil
+                afterEdit()
+                return
+            }
+        }
+        live = nil
+        livePunctuation = nil
+        document?.insertText(" ")
+        autoSpace = false
+        lastSpaceTap = now
+        afterEdit()
+    }
+
+    public func returnKey() {
+        lastSpaceTap = nil
+        onFeedback?(.keyTap)
+        if word != nil { commitWord(trailingSpace: false) }
+        live = nil
+        livePunctuation = nil
+        document?.insertText("\n")
+        autoSpace = false
+        afterEdit()
+        publish()
+    }
+
+    /// Backspace: removes the last letter of the word in progress (and re-decodes), otherwise
+    /// one character.
+    public func backspace() {
+        lastSpaceTap = nil
+        onFeedback?(.delete)
+        defer { publish() }
+        if var w = word {
+            if let raw = w.raw {
+                guard !raw.isEmpty else { word = nil; return }
+                w.raw = String(raw.dropLast())
+                w.documentText = String(w.documentText.dropLast())
+                document?.deleteBackward()
+                word = w.raw!.isEmpty ? nil : w
+            } else {
+                ensureDocumentShowsLiteral()
+                w = word ?? w
+                if !w.suffix.isEmpty {
+                    w.suffix.removeLast()
+                } else if !w.parts.isEmpty {
+                    w.parts.removeLast()
+                }
+                w.documentText = String(w.documentText.dropLast())
+                document?.deleteBackward()
+                w.selectionLocked = false
+                word = (w.parts.isEmpty && w.suffix.isEmpty) ? nil : w
+                if word != nil { refreshSuggestions() }
+            }
+            afterEdit()
+            return
+        }
+        if let current = live, contextEnds(with: current.committed + " ") {
+            // Deleting the space after a word picks the word up again.
+            document?.deleteBackward()
+            word = reactivated(current)
+            live = nil
+            livePunctuation = nil
+            autoSpace = false
+            if word != nil { refreshSuggestions() }
+            afterEdit()
+            return
+        }
+        live = nil
+        livePunctuation = nil
+        autoSpace = false
+        document?.deleteBackward()
+        afterEdit()
+    }
+
+    public func shiftTapped() {
+        let now = clock()
+        lastSpaceTap = nil
+        onFeedback?(.keyTap)
+        if shift == .capsLock {
+            shift = .off
+        } else if let last = lastShiftTap, now - last <= Self.capsLockInterval {
+            shift = .capsLock
+        } else {
+            shift = shift == .off ? .on : .off
+        }
+        shiftIsAuto = false
+        lastShiftTap = now
+        publish()
+    }
+
+    // MARK: Gestures
+
+    public func swipe(_ direction: SwipeDirection) {
+        lastSpaceTap = nil
+        onFeedback?(.gesture)
+        switch direction {
+        case .right: acceptWord()
+        case .left: deleteWord()
+        case .down: cycle(by: 1)
+        case .up: cycle(by: -1)
+        }
+        publish()
+    }
+
+    /// Picks a suggestion by tapping it in the suggestion bar.
+    public func selectSuggestion(at index: Int) {
+        lastSpaceTap = nil
+        onFeedback?(.keyTap)
+        defer { publish() }
+        if var w = word, !w.isRaw, w.suggestions.indices.contains(index) {
+            w.selected = index
+            w.selectionLocked = true
+            word = w
+            commitWord(trailingSpace: true)
+            afterEdit()
+        } else if let current = live, current.word.suggestions.indices.contains(index) {
+            replaceLiveWord(current, with: index)
+        } else if livePunctuation != nil, Self.punctuationCycle.indices.contains(index) {
+            replaceLivePunctuation(with: Self.punctuationCycle[index])
+        }
+    }
+
+    /// The space bar went into cursor mode: the word in progress is left as typed.
+    public func beginCursorMovement() {
+        resetWordState()
+        publish()
+    }
+
+    /// Moves the cursor by `characters` (negative is left), leaving the word in progress as typed.
+    public func moveCursor(by characters: Int) {
+        guard characters != 0, let document else { return }
+        resetWordState()
+        var units = 0
+        if characters < 0 {
+            let context = Array(document.documentContextBeforeInput ?? "")
+            let count = -characters
+            let taken = context.suffix(count)
+            units = -(taken.reduce(0) { $0 + $1.utf16.count } + max(0, count - taken.count))
+        } else {
+            let context = Array(document.documentContextAfterInput ?? "")
+            let taken = context.prefix(characters)
+            units = taken.reduce(0) { $0 + $1.utf16.count } + max(0, characters - taken.count)
+        }
+        document.adjustTextPosition(byCharacterOffset: units)
+        afterEdit()
+        publish()
+    }
+
+    /// Call from the input view controller's `textDidChange` and `selectionDidChange`. Forgets
+    /// the word in progress if the text no longer matches what the engine last did.
+    public func documentDidChange() {
+        guard let document else { return }
+        let hasState = word != nil || live != nil || livePunctuation != nil || autoSpace
+        if hasState {
+            var consistent = true
+            if let selected = document.selectedText, !selected.isEmpty { consistent = false }
+            if document.documentContextBeforeInput == nil { consistent = false }
+            if let expected = expectedSuffix, !contextEnds(with: expected) { consistent = false }
+            if let expectedAfterContext, let after = document.documentContextAfterInput, after != expectedAfterContext {
+                consistent = false
+            }
+            if !consistent { resetWordState() }
+        }
+        updateAutoShift()
+        publish()
+    }
+
+    // MARK: Word handling
+
+    private var traits: TextFieldTraits { document?.traits ?? TextFieldTraits() }
+
+    private static let wordJoiners: Set<Character> = ["'", "\u{2019}", "-"]
+    private static let closingCharacters: Set<Character> = [")", "]", "}", "\u{201D}", "\u{00BB}"]
+    private static let openingCharacters: Set<Character> = ["(", "[", "{", "\"", "'", "\u{201C}", "\u{2018}", "\u{00AB}", "\u{201E}", "-", "\u{2014}", "\u{2013}"]
+
+    private func resetWordState() {
+        word = nil
+        live = nil
+        livePunctuation = nil
+        autoSpace = false
+    }
+
+    private func appendLetter(_ letter: String, input: DecoderInput, isAlternate: Bool) {
+        live = nil
+        livePunctuation = nil
+        autoSpace = false
+        let capital = shift != .off
+        let text = capital ? letter.uppercased() : letter
+        let autoCapitalised = capital && shift == .on && shiftIsAuto
+        if shift == .on {
+            shift = .off
+            shiftIsAuto = false
+        }
+
+        if word == nil { word = startWord() }
+        guard var w = word else { return }
+        if w.isRaw || !w.suffix.isEmpty {
+            appendRaw(text, recordPart: Part(text: text, input: input, autoCapitalised: autoCapitalised, isAlternate: isAlternate))
+            afterEdit()
+            return
+        }
+        ensureDocumentShowsLiteral()
+        w = word ?? w
+        w.parts.append(Part(text: text, input: input, autoCapitalised: autoCapitalised, isAlternate: isAlternate))
+        w.documentText += text
+        w.selectionLocked = false
+        word = w
+        document?.insertText(text)
+        refreshSuggestions()
+        afterEdit()
+    }
+
+    /// A new token. If the cursor sits right after other non-space text, the new letters join it
+    /// and are kept as typed.
+    private func startWord() -> ActiveWord {
+        var w = ActiveWord()
+        let context = document?.documentContextBeforeInput ?? ""
+        let token = String(context.reversed().prefix { !$0.isWhitespace }.reversed())
+        if !token.isEmpty && !token.allSatisfy({ Self.openingCharacters.contains($0) }) {
+            w.raw = ""
+            w.attachedPrefix = token
+        }
+        return w
+    }
+
+    /// Adds text to the token exactly as typed, turning it into a raw token if it wasn't one.
+    private func appendRaw(_ text: String, recordPart: Part? = nil) {
+        guard var w = word else { insertPlain(text); return }
+        if !w.isRaw {
+            ensureDocumentShowsLiteral()
+            w = word ?? w
+            w.raw = w.literal
+        }
+        if let recordPart { w.parts.append(recordPart) }
+        w.raw! += text
+        w.documentText += text
+        w.selectionLocked = false
+        document?.insertText(text)
+        // An address typed at the start of a sentence shouldn't keep its automatic capital.
+        if w.firstLetterAutoCapitalised, looksLikeAddress(w.attachedPrefix + w.raw!), let first = w.raw!.first {
+            let fixed = first.lowercased() + w.raw!.dropFirst()
+            if fixed != w.raw!, replaceBeforeCursor(w.documentText, with: fixed) {
+                w.raw = fixed
+                w.documentText = fixed
+            }
+            w.parts[0].autoCapitalised = false
+        }
+        w.suggestions = [w.raw!]
+        w.bases = [nil]
+        w.selected = 0
+        word = w
+        autoSpace = false
+    }
+
+    private func insertLiteralText(_ text: String) {
+        if word != nil { appendRaw(text) } else { insertPlain(text) }
+        afterEdit()
+    }
+
+    private func insertPlain(_ text: String) {
+        live = nil
+        livePunctuation = nil
+        document?.insertText(text)
+        autoSpace = false
+        afterEdit()
+    }
+
+    private func insertPunctuation(_ mark: String) {
+        if traits.isLiteral {
+            if word != nil { appendRaw(mark) } else { insertPlain(mark) }
+            afterEdit()
+            return
+        }
+        if var w = word {
+            if w.isRaw || !w.suffix.isEmpty && !(mark == "." && w.suffix.allSatisfy { $0 == "." }) {
+                appendRaw(mark)
+            } else if mark == "." || mark == ":" {
+                // Inside a token: keep it as typed for now; it may be an address.
+                ensureDocumentShowsLiteral()
+                w = word ?? w
+                w.suffix += mark
+                w.documentText += mark
+                w.selectionLocked = false
+                word = w
+                document?.insertText(mark)
+                refreshSuggestions()
+            } else {
+                commitWord(trailingSpace: false)
+                document?.insertText(mark + " ")
+                live = nil
+                livePunctuation = LivePunctuation(mark: mark)
+                autoSpace = true
+            }
+            afterEdit()
+            return
+        }
+        if autoSpace, contextEnds(with: " ") {
+            document?.deleteBackward()
+            document?.insertText(mark + " ")
+            live = nil
+            livePunctuation = LivePunctuation(mark: mark)
+            autoSpace = true
+            afterEdit()
+            return
+        }
+        let context = document?.documentContextBeforeInput ?? ""
+        let token = String(context.reversed().prefix { !$0.isWhitespace }.reversed())
+        if !token.isEmpty, !looksLikeAddress(token), mark != ".", mark != ":",
+           let last = token.last, last.isLetter || last.isNumber {
+            document?.insertText(mark + " ")
+            live = nil
+            livePunctuation = LivePunctuation(mark: mark)
+            autoSpace = true
+        } else {
+            insertPlain(mark)
+        }
+        afterEdit()
+    }
+
+    private func insertClosing(_ text: String) {
+        if let w = word {
+            if w.isRaw { appendRaw(text); afterEdit(); return }
+            commitWord(trailingSpace: false)
+            insertPlain(text)
+            return
+        }
+        if autoSpace, contextEnds(with: " ") {
+            document?.deleteBackward()
+            document?.insertText(text + " ")
+            live = nil
+            livePunctuation = nil
+            autoSpace = true
+            afterEdit()
+            return
+        }
+        insertPlain(text)
+    }
+
+    /// Swipe right: accept the word in progress, or add a space.
+    private func acceptWord() {
+        if word != nil {
+            commitWord(trailingSpace: true)
+        } else {
+            live = nil
+            livePunctuation = nil
+            document?.insertText(" ")
+            autoSpace = false
+        }
+        afterEdit()
+    }
+
+    /// Swipe left: delete the word in progress, or the previous word and the space after it.
+    private func deleteWord() {
+        defer { afterEdit() }
+        if let w = word {
+            if contextEnds(with: w.documentText) || document?.documentContextBeforeInput == nil {
+                for _ in 0..<w.documentText.count { document?.deleteBackward() }
+            }
+            word = nil
+            autoSpace = false
+            return
+        }
+        live = nil
+        livePunctuation = nil
+        autoSpace = false
+        guard let document else { return }
+        guard let context = document.documentContextBeforeInput else {
+            document.deleteBackward()
+            return
+        }
+        var chars = Array(context)
+        var count = 0
+        func take(while predicate: (Character) -> Bool) {
+            while let last = chars.last, predicate(last) {
+                chars.removeLast()
+                count += 1
+            }
+        }
+        take { $0.isWhitespace }
+        take { !$0.isWhitespace && !Self.isWordCharacter($0) }
+        take { Self.isWordCharacter($0) }
+        for _ in 0..<count { document.deleteBackward() }
+    }
+
+    private static func isWordCharacter(_ c: Character) -> Bool {
+        c.isLetter || c.isNumber || c == "'" || c == "\u{2019}" || c == "-" || c == "_"
+    }
+
+    /// Swipe down (+1) or up (-1).
+    private func cycle(by delta: Int) {
+        if var w = word {
+            guard !w.isRaw, !w.suggestions.isEmpty else { return }
+            if delta < 0 && w.selected == 0 {
+                toggleUserWord(w)
+                return
+            }
+            let next = (w.selected + delta + w.suggestions.count) % w.suggestions.count
+            guard next != w.selected else { return }
+            if replaceBeforeCursor(w.documentText, with: w.suggestions[next]) {
+                w.documentText = w.suggestions[next]
+                w.selected = next
+                w.selectionLocked = true
+                word = w
+            } else {
+                resetWordState()
+            }
+            afterEdit()
+            return
+        }
+        if let current = live {
+            guard contextEnds(with: current.committed + " ") else {
+                resetWordState()
+                return
+            }
+            if delta < 0 && current.word.selected == 0 {
+                toggleUserWord(current.word)
+                return
+            }
+            let count = current.word.suggestions.count
+            guard count > 1 else { return }
+            replaceLiveWord(current, with: (current.word.selected + delta + count) % count)
+            return
+        }
+        if let punctuation = livePunctuation {
+            let marks = Self.punctuationCycle
+            let index = marks.firstIndex(of: punctuation.mark) ?? 0
+            replaceLivePunctuation(with: marks[(index + delta + marks.count) % marks.count])
+        }
+    }
+
+    private func replaceLiveWord(_ current: LiveWord, with index: Int) {
+        let text = current.word.suggestions[index]
+        guard replaceBeforeCursor(current.committed + " ", with: text + " ") else {
+            resetWordState()
+            return
+        }
+        var updated = current
+        updated.word.selected = index
+        updated.word.documentText = text
+        updated.committed = text
+        live = updated
+        autoSpace = true
+        afterEdit()
+    }
+
+    private func replaceLivePunctuation(with mark: String) {
+        guard let current = livePunctuation, replaceBeforeCursor(current.mark + " ", with: mark + " ") else {
+            resetWordState()
+            return
+        }
+        livePunctuation = LivePunctuation(mark: mark)
+        autoSpace = true
+        afterEdit()
+    }
+
+    /// Swipe up on the letters as typed: add them to the user dictionary, or remove them if the
+    /// user added them before.
+    private func toggleUserWord(_ w: ActiveWord) {
+        guard let userDictionary = resources.userDictionary(for: language) else { return }
+        let candidate = learnableForm(of: w)
+        guard KeyForm.make(candidate, language: language) != nil else { return }
+        let notice: TypingNotice
+        if userDictionary.isAdded(candidate) {
+            userDictionary.remove(candidate)
+            notice = .wordRemoved(candidate)
+            onFeedback?(.wordRemoved)
+        } else {
+            userDictionary.add(candidate)
+            notice = .wordAdded(candidate)
+            onFeedback?(.wordAdded)
+        }
+        if word != nil {
+            word?.selectionLocked = true
+            refreshSuggestions()
+        }
+        pendingNotice = notice
+    }
+
+    /// The letters as typed, without an automatic capital and without trailing punctuation.
+    private func learnableForm(of w: ActiveWord) -> String {
+        let letters = w.letters
+        guard w.firstLetterAutoCapitalised, let first = letters.first else { return letters }
+        let rest = letters.dropFirst()
+        // Only undo the automatic capital if the rest of the word is lowercase.
+        guard rest == rest.lowercased() else { return letters }
+        return first.lowercased() + rest
+    }
+
+    /// Puts the selected suggestion into the text and ends the word.
+    private func commitWord(trailingSpace: Bool) {
+        guard var w = word else { return }
+        word = nil
+        let final = w.selectedText
+        if final != w.documentText {
+            guard replaceBeforeCursor(w.documentText, with: final) else {
+                // The text changed under us: leave it alone, but still type the space asked for.
+                resetWordState()
+                if trailingSpace { document?.insertText(" ") }
+                return
+            }
+        }
+        w.documentText = final
+        if trailingSpace {
+            document?.insertText(" ")
+            autoSpace = true
+        } else {
+            autoSpace = false
+        }
+        livePunctuation = nil
+        live = (trailingSpace && !w.isRaw) ? LiveWord(word: w, committed: final) : nil
+        if !w.isRaw { learn(w) }
+    }
+
+    private func learn(_ w: ActiveWord) {
+        guard settings.learnNewWords, let userDictionary = resources.userDictionary(for: language) else { return }
+        let base: String
+        if w.bases.indices.contains(w.selected), let stored = w.bases[w.selected] {
+            base = stored
+        } else {
+            base = learnableForm(of: w)
+        }
+        guard KeyForm.make(base, language: language) != nil else { return }
+        userDictionary.recordUse(base)
+        usesSinceSave += 1
+        if usesSinceSave >= Self.usesPerSave {
+            userDictionary.save()
+            usesSinceSave = 0
+        }
+    }
+
+    /// Turns a committed word back into a word in progress (after its space is deleted).
+    private func reactivated(_ current: LiveWord) -> ActiveWord? {
+        var w = current.word
+        w.documentText = current.committed
+        if current.committed == w.literal {
+            w.selected = 0
+            w.selectionLocked = true
+            return w
+        }
+        // The text now shows a suggestion: treat its letters as typed exactly.
+        var parts: [Part] = []
+        var suffix = ""
+        for c in current.committed {
+            if c.isLetter, suffix.isEmpty {
+                parts.append(Part(text: String(c), input: .letter(Character(c.lowercased()))))
+            } else if Self.wordJoiners.contains(c), suffix.isEmpty {
+                parts.append(Part(text: String(c), input: nil))
+            } else if c == "." || c == ":" {
+                suffix.append(c)
+            } else {
+                return nil
+            }
+        }
+        var fresh = ActiveWord()
+        fresh.parts = parts
+        fresh.suffix = suffix
+        fresh.documentText = current.committed
+        fresh.selectionLocked = true
+        return fresh
+    }
+
+    // MARK: Suggestions
+
+    private func decoder(for language: KeyboardLanguage) -> SpatialDecoder? {
+        if let existing = decoders[language] { return existing }
+        guard !missingDictionaries.contains(language) else { return nil }
+        guard let dictionary = resources.dictionary(for: language) else {
+            missingDictionaries.insert(language)
+            return nil
+        }
+        let decoder = SpatialDecoder(dictionary: dictionary, language: language)
+        decoders[language] = decoder
+        return decoder
+    }
+
+    private func refreshSuggestions() {
+        guard var w = word, !w.isRaw else { return }
+        let literal = w.literal
+        var suggestions = [literal]
+        var bases: [String?] = [nil]
+        var bestIndex: Int?
+
+        let inputs = w.parts.compactMap(\.input)
+        if let decoder = decoder(for: language), !inputs.isEmpty, !letterFrames.isEmpty || inputs.allSatisfy({ if case .letter = $0 { true } else { false } }) {
+            if let userDictionary = resources.userDictionary(for: language) {
+                decoder.applyUserDictionary(userDictionary.snapshot)
+            }
+            let candidates = decoder.decode(inputs, keyFrames: letterFrames, maxResults: Self.maxSuggestions)
+            let letterParts = w.parts.filter { $0.input != nil }
+            let allCaps = letterParts.count >= 2 && letterParts.allSatisfy { $0.text != $0.text.lowercased() }
+            let firstCap = letterParts.first.map { $0.text != $0.text.lowercased() } ?? false
+            for (rank, candidate) in candidates.enumerated() {
+                let shown = Self.applyCase(candidate.word, allCaps: allCaps, firstCapital: firstCap) + w.suffix
+                if rank == 0 { bestIndex = shown == literal ? 0 : nil }
+                if let existing = suggestions.firstIndex(of: shown) {
+                    if existing > 0 { continue }
+                    bases[0] = candidate.word
+                    continue
+                }
+                guard suggestions.count < Self.maxSuggestions else { break }
+                suggestions.append(shown)
+                bases.append(candidate.word)
+                if rank == 0 { bestIndex = suggestions.count - 1 }
+            }
+        }
+
+        let previous = w.selectedText
+        w.suggestions = suggestions
+        w.bases = bases
+        if w.selectionLocked, let kept = suggestions.firstIndex(of: previous) {
+            w.selected = kept
+        } else if autocorrectApplies(to: w), let bestIndex {
+            w.selected = bestIndex
+            w.selectionLocked = false
+        } else {
+            w.selected = 0
+        }
+        word = w
+    }
+
+    private func autocorrectApplies(to w: ActiveWord) -> Bool {
+        settings.autocorrect
+            && !traits.isLiteral
+            && !w.isRaw
+            && !w.parts.contains(where: \.isAlternate)
+            && !looksLikeAddress(w.attachedPrefix + w.literal)
+    }
+
+    static func applyCase(_ word: String, allCaps: Bool, firstCapital: Bool) -> String {
+        if allCaps { return word.uppercased() }
+        if firstCapital, let first = word.first { return first.uppercased() + word.dropFirst() }
+        return word
+    }
+
+    // MARK: Helpers
+
+    /// True for text that looks like a web or email address.
+    public static func looksLikeAddress(_ token: String) -> Bool {
+        if token.contains("://") || token.lowercased().contains("www.") || token.contains("@") { return true }
+        var previousWasDot = false
+        for c in token {
+            if previousWasDot && c.isLetter { return true }
+            previousWasDot = c == "."
+        }
+        return false
+    }
+
+    private func looksLikeAddress(_ token: String) -> Bool { Self.looksLikeAddress(token) }
+
+    /// The text the engine expects right before the cursor.
+    private var expectedSuffix: String? {
+        if let word { return word.documentText.isEmpty ? nil : word.documentText }
+        if let live { return live.committed + " " }
+        if let livePunctuation { return livePunctuation.mark + " " }
+        if autoSpace { return " " }
+        return nil
+    }
+
+    /// Checks the end of the text before the cursor. A context cut short by the host is checked
+    /// as far as it goes; a missing context counts as a match.
+    private func contextEnds(with text: String) -> Bool {
+        guard let context = document?.documentContextBeforeInput else { return true }
+        if context.count < text.count { return !context.isEmpty && text.hasSuffix(context) }
+        return context.hasSuffix(text)
+    }
+
+    /// Replaces `old` (just before the cursor) with `new`, deleting only what differs.
+    @discardableResult
+    private func replaceBeforeCursor(_ old: String, with new: String) -> Bool {
+        guard let document else { return false }
+        guard contextEnds(with: old) else { return false }
+        let oldChars = Array(old)
+        let newChars = Array(new)
+        var common = 0
+        while common < oldChars.count, common < newChars.count, oldChars[common] == newChars[common] { common += 1 }
+        for _ in common..<oldChars.count { document.deleteBackward() }
+        if common < newChars.count { document.insertText(String(newChars[common...])) }
+        return true
+    }
+
+    private func ensureDocumentShowsLiteral() {
+        guard var w = word, !w.isRaw, w.documentText != w.literal else { return }
+        if replaceBeforeCursor(w.documentText, with: w.literal) {
+            w.documentText = w.literal
+            word = w
+        }
+    }
+
+    private func afterEdit() {
+        updateAutoShift()
+        expectedAfterContext = document?.documentContextAfterInput
+    }
+
+    private func updateAutoShift() {
+        guard shift != .capsLock else { return }
+        if shouldAutoCapitalise() {
+            if shift == .off {
+                shift = .on
+                shiftIsAuto = true
+            }
+        } else if shift == .on && shiftIsAuto {
+            shift = .off
+            shiftIsAuto = false
+        }
+    }
+
+    private func shouldAutoCapitalise() -> Bool {
+        guard settings.autoCapitalise, let document, !traits.isAddressField else { return false }
+        if word != nil && traits.autocapitalisation != .allCharacters { return false }
+        guard let context = document.documentContextBeforeInput else { return false }
+        switch traits.autocapitalisation {
+        case .none:
+            return false
+        case .allCharacters:
+            return true
+        case .words:
+            return context.isEmpty || context.last!.isWhitespace
+        case .sentences:
+            let trimmed = context.reversed().drop { $0 == " " || $0 == "\t" }
+            guard let last = trimmed.first else { return true }
+            if last.isNewline { return true }
+            let endsWithSpace = context.last.map { $0 == " " || $0 == "\t" } ?? false
+            return endsWithSpace && (last == "." || last == "!" || last == "?" || last == "\u{2026}")
+        }
+    }
+
+    private func publish() {
+        let notice = pendingNotice
+        pendingNotice = nil
+        var s = TypingState()
+        s.page = page
+        s.language = language
+        s.shift = shift
+        s.traits = traits
+        s.notice = notice
+        if let word {
+            s.suggestions = word.isRaw ? [word.literal] : word.suggestions
+            s.selectedIndex = s.suggestions.isEmpty ? nil : (word.isRaw ? 0 : word.selected)
+            s.suggestionKind = .word
+            s.literalIsUserWord = !word.isRaw && (resources.userDictionary(for: language)?.isAdded(learnableForm(of: word)) ?? false)
+        } else if let live {
+            s.suggestions = live.word.suggestions
+            s.selectedIndex = live.word.selected
+            s.suggestionKind = .committedWord
+            s.literalIsUserWord = resources.userDictionary(for: language)?.isAdded(learnableForm(of: live.word)) ?? false
+        } else if let livePunctuation {
+            s.suggestions = Self.punctuationCycle
+            s.selectedIndex = Self.punctuationCycle.firstIndex(of: livePunctuation.mark)
+            s.suggestionKind = .punctuation
+        }
+        state = s
+        onStateChange?(s)
+    }
+}

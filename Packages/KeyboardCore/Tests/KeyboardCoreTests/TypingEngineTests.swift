@@ -1,0 +1,663 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import KeyboardCore
+
+@MainActor
+@Suite struct TypingEngineWordTests {
+    @Test func tappedLettersAppearAsTypedWhileSuggestionsUpdate() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        #expect(h.text == "so tge")
+        #expect(h.state.suggestionKind == .word)
+        #expect(h.state.suggestions.first == "tge")
+        #expect(h.state.suggestions.contains("the"))
+        #expect(h.state.selectedIndex == 1)
+        #expect(h.state.suggestions[1] == "the")
+    }
+
+    @Test func spaceAcceptsTheSelectedSuggestion() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge ")
+        #expect(h.text == "so the ")
+    }
+
+    @Test func swipeRightAcceptsTheWordOrAddsASpace() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        h.engine.swipe(.right)
+        #expect(h.text == "so the ")
+        h.engine.swipe(.right)
+        #expect(h.text == "so the  ")
+        #expect(h.feedback.contains(.gesture))
+    }
+
+    @Test func exactWordStaysAsTyped() {
+        let h = EngineHarness(text: "so ")
+        h.type("help ")
+        #expect(h.text == "so help ")
+    }
+
+    @Test func swipeDownAndUpCycleTheWordInProgress() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        let suggestions = h.state.suggestions
+        #expect(suggestions.count >= 3)
+        h.engine.swipe(.down)
+        #expect(h.state.selectedIndex == 2)
+        #expect(h.text == "so " + suggestions[2])
+        h.engine.swipe(.up)
+        #expect(h.text == "so the")
+        h.engine.swipe(.up)
+        #expect(h.text == "so tge")
+        #expect(h.state.selectedIndex == 0)
+        // Cycling then accepting keeps the choice.
+        h.engine.swipe(.down)
+        h.engine.space()
+        #expect(h.text == "so the ")
+    }
+
+    @Test func committedWordStaysLiveForSwipes() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge ")
+        #expect(h.state.suggestionKind == .committedWord)
+        let suggestions = h.state.suggestions
+        h.engine.swipe(.down)
+        #expect(h.text == "so \(suggestions[2]) ")
+        h.engine.swipe(.up)
+        h.engine.swipe(.up)
+        #expect(h.text == "so tge ")
+        // Typing a new letter ends the live word.
+        h.type("a")
+        #expect(h.state.suggestionKind == .word)
+        h.engine.swipe(.left)
+        #expect(h.text == "so tge ")
+    }
+
+    @Test func swipeUpOnTheLiteralAddsThenRemovesTheWord() throws {
+        let h = EngineHarness(text: "kia ora ")
+        h.type("ponga")
+        if h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        #expect(h.state.selectedIndex == 0)
+        #expect(h.text == "kia ora ponga")
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .wordAdded("ponga"))
+        #expect(h.feedback.contains(.wordAdded))
+        #expect(h.resources.userDictionary(for: .enNZ)?.isAdded("ponga") == true)
+        #expect(h.state.literalIsUserWord)
+        #expect(h.text == "kia ora ponga")
+
+        // Now it's suggested and accepted as typed.
+        h.engine.space()
+        h.type("ponga ")
+        #expect(h.text == "kia ora ponga ponga ")
+
+        // Swiping up on the live word's literal removes it again.
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .wordRemoved("ponga"))
+        #expect(h.resources.userDictionary(for: .enNZ)?.isAdded("ponga") == false)
+    }
+
+    @Test func automaticCapitalIsNotStoredWhenAddingAWord() {
+        let h = EngineHarness()
+        h.type("ponga", matchCase: false)
+        #expect(h.text.hasPrefix("P"))
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .wordAdded("ponga"))
+    }
+
+    @Test func backspaceRemovesTheLastTapAndRedecodes() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        h.engine.backspace()
+        #expect(h.text == "so tg")
+        #expect(h.state.suggestions.first == "tg")
+        h.engine.backspace()
+        h.engine.backspace()
+        #expect(h.text == "so ")
+        #expect(h.state.suggestionKind == .none)
+        h.engine.backspace()
+        #expect(h.text == "so")
+    }
+
+    @Test func backspaceDeletesWholeEmoji() {
+        let h = EngineHarness(text: "hi 👍🏽")
+        h.engine.backspace()
+        #expect(h.text == "hi ")
+        let family = EngineHarness(text: "x👨‍👩‍👧")
+        family.engine.backspace()
+        #expect(family.text == "x")
+    }
+
+    @Test func backspaceAfterAWordPicksItUpAgain() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge ")
+        h.engine.backspace()
+        #expect(h.text == "so the")
+        #expect(h.state.suggestionKind == .word)
+        h.type("y ")
+        #expect(h.text == "so they ")
+    }
+
+    @Test func swipeLeftDeletesWords() {
+        let h = EngineHarness(text: "Hello there ")
+        h.type("tge")
+        h.engine.swipe(.left)
+        #expect(h.text == "Hello there ")
+        h.engine.swipe(.left)
+        #expect(h.text == "Hello ")
+        h.engine.swipe(.left)
+        #expect(h.text == "")
+        h.engine.swipe(.left)
+        #expect(h.text == "")
+
+        let p = EngineHarness(text: "Kia ora, world. ")
+        p.engine.swipe(.left)
+        #expect(p.text == "Kia ora, ")
+        p.engine.swipe(.left)
+        #expect(p.text == "Kia ")
+    }
+
+    @Test func swipeLeftAfterACommittedWordDeletesIt() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge ")
+        h.engine.swipe(.left)
+        #expect(h.text == "so ")
+    }
+
+    @Test func tappingASuggestionAcceptsIt() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        let third = h.state.suggestions[2]
+        h.engine.selectSuggestion(at: 2)
+        #expect(h.text == "so \(third) ")
+        h.engine.selectSuggestion(at: 0)
+        #expect(h.text == "so tge ")
+    }
+
+    @Test func autocorrectSettingOffKeepsLetters() {
+        var settings = KeyboardSettings()
+        settings.autocorrect = false
+        let h = EngineHarness(text: "so ", settings: settings)
+        h.type("tge")
+        #expect(h.state.selectedIndex == 0)
+        #expect(h.state.suggestions.contains("the"))
+        h.engine.space()
+        #expect(h.text == "so tge ")
+    }
+
+    @Test func learningRecordsCommittedWords() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge the ")
+        #expect(h.resources.userDictionary(for: .enNZ)?.info(for: "the")?.uses == 2)
+        h.engine.flush()
+        #expect(UserDictionary(folder: h.resources.folder, language: .enNZ).info(for: "the")?.uses == 2)
+
+        var settings = KeyboardSettings()
+        settings.learnNewWords = false
+        let off = EngineHarness(text: "so ", settings: settings)
+        off.type("the ")
+        #expect(off.resources.userDictionary(for: .enNZ)?.info(for: "the") == nil)
+    }
+
+    @Test func apostrophesJoinWords() {
+        let h = EngineHarness(text: "I ")
+        h.type("dont ")
+        #expect(h.text == "I don't ")
+        let typed = EngineHarness(text: "I ")
+        typed.type("don't ")
+        #expect(typed.text == "I don't ")
+    }
+
+    @Test func longPressAlternatesStayInTheWord() {
+        let h = EngineHarness(text: "my ")
+        h.type("wh")
+        h.engine.insertAlternate("ā")
+        h.type("nau")
+        #expect(h.text == "my whānau")
+        #expect(h.state.suggestions.first == "whānau")
+        #expect(h.state.selectedIndex == 0)
+        h.engine.space()
+        #expect(h.text == "my whānau ")
+
+        let capital = EngineHarness(text: "so ")
+        capital.engine.shiftTapped()
+        capital.engine.insertAlternate("ā")
+        #expect(capital.text == "so Ā")
+    }
+
+    @Test func emojiAcceptsTheWordFirst() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        h.engine.insertEmoji("😀")
+        #expect(h.text == "so the 😀")
+    }
+
+    @Test func returnKeyAcceptsTheWordAndCapitalisesTheNextLine() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        h.engine.returnKey()
+        #expect(h.text == "so the\n")
+        #expect(h.engine.shift == .on)
+    }
+
+    @Test func worksOnTheProMaxWidth() {
+        let h = EngineHarness(text: "so ", size: Fixtures.proMaxSize)
+        h.type("tge morning ")
+        #expect(h.text == "so the morning ")
+    }
+
+    @Test func rotatingMidWordKeepsTheTaps() {
+        let h = EngineHarness(text: "so ")
+        h.type("tg")
+        h.size = CGSize(width: 874, height: 160)
+        h.engine.updateLayout(frames: Fixtures.frames(.enNZ, size: h.size))
+        h.type("e ")
+        #expect(h.text == "so the ")
+    }
+
+    @Test func tapResolvesKeysFromFrames() {
+        let h = EngineHarness(text: "so ")
+        let frames = Fixtures.frames(.enNZ)
+        func centre(_ kind: KeyDefinition.Kind) -> CGPoint { frames.first { $0.key.kind == kind }!.centre }
+        h.engine.tap(at: Fixtures.centre(of: "t", in: frames)!)
+        h.engine.tap(at: Fixtures.centre(of: "g", in: frames)!)
+        h.engine.tap(at: Fixtures.centre(of: "e", in: frames)!)
+        h.engine.tap(at: centre(.space))
+        #expect(h.text == "so the ")
+        h.engine.tap(at: centre(.period))
+        #expect(h.text == "so the. ")
+        h.engine.tap(at: centre(.backspace))
+        h.engine.tap(at: centre(.page(.symbols)))
+        #expect(h.state.page == .symbols)
+        h.engine.handle(.tap(centre(.space)))
+        #expect(h.state.page == .letters)
+    }
+}
+
+@MainActor
+@Suite struct TypingEnginePunctuationTests {
+    @Test func normalSentencesGetAFullStopAndCapital() {
+        let h = EngineHarness(text: "I typed a ")
+        h.type("word")
+        h.engine.space()
+        h.engine.insertCharacter(".")
+        #expect(h.text == "I typed a word. ")
+        #expect(h.engine.shift == .on)
+        h.type("next ", matchCase: false)
+        #expect(h.text == "I typed a word. Next ")
+    }
+
+    @Test func fullStopStraightAfterAWordAlsoWorks() {
+        let h = EngineHarness(text: "I typed a ")
+        h.type("wprd.")
+        #expect(h.text == "I typed a wprd.")
+        h.engine.space()
+        #expect(h.text == "I typed a word. ")
+        h.type("next ", matchCase: false)
+        #expect(h.text == "I typed a word. Next ")
+    }
+
+    @Test func commaAndQuestionMarkMoveTheSpace() {
+        let h = EngineHarness(text: "so ")
+        h.type("hello")
+        h.engine.insertCharacter(",")
+        #expect(h.text == "so hello, ")
+        h.type("mate ")
+        h.engine.insertCharacter("?")
+        #expect(h.text == "so hello, mate? ")
+        #expect(h.engine.shift == .on)
+        h.engine.insertCharacter("!")
+        #expect(h.text == "so hello, mate?! ")
+    }
+
+    @Test func swipeDownCyclesPunctuation() {
+        let h = EngineHarness(text: "so ")
+        h.type("hello ")
+        h.engine.insertCharacter(".")
+        #expect(h.state.suggestionKind == .punctuation)
+        h.engine.swipe(.down)
+        #expect(h.text == "so hello, ")
+        h.engine.swipe(.down)
+        #expect(h.text == "so hello? ")
+        h.engine.swipe(.up)
+        h.engine.swipe(.up)
+        #expect(h.text == "so hello. ")
+        h.engine.swipe(.up)
+        #expect(h.text == "so hello; ")
+    }
+
+    @Test func doubleSpaceTypesAFullStop() {
+        let h = EngineHarness(text: "so ")
+        h.type("hello")
+        h.clock.step = 0.1
+        h.engine.space()
+        h.engine.space()
+        #expect(h.text == "so hello. ")
+        #expect(h.engine.shift == .on)
+        // Not after punctuation.
+        h.engine.space()
+        #expect(h.text == "so hello.  ")
+    }
+
+    @Test func slowSpacesStayAsSpaces() {
+        let h = EngineHarness(text: "so ")
+        h.type("hello  ")
+        #expect(h.text == "so hello  ")
+    }
+
+    @Test func doubleSpaceCanBeTurnedOff() {
+        var settings = KeyboardSettings()
+        settings.doubleSpaceFullStop = false
+        let h = EngineHarness(text: "so ", settings: settings)
+        h.type("hello")
+        h.clock.step = 0.1
+        h.engine.space()
+        h.engine.space()
+        #expect(h.text == "so hello  ")
+    }
+
+    @Test func fieldsWithAutocorrectOffTypePunctuationLiterally() {
+        let h = EngineHarness(text: "so ", traits: TextFieldTraits(autocorrection: .no))
+        h.type("tge,")
+        #expect(h.text == "so tge,")
+        h.engine.space()
+        #expect(h.text == "so tge, ")
+        h.engine.insertCharacter(".")
+        #expect(h.text == "so tge, .")
+    }
+
+    @Test func closingBracketHugsTheWord() {
+        let h = EngineHarness(text: "so ")
+        h.type("(hello ")
+        h.engine.insertCharacter(")")
+        #expect(h.text == "so (hello) ")
+    }
+
+    @Test func digitsAreTypedAsIs() {
+        let h = EngineHarness(text: "in ")
+        h.type("2026 ")
+        #expect(h.text == "in 2026 ")
+        h.type("3d ")
+        #expect(h.text == "in 2026 3d ")
+    }
+}
+
+@MainActor
+@Suite struct TypingEngineAddressTests {
+    nonisolated static let addresses = ["google.co.nz", "example@test.co.nz", "https://nzherald.co.nz/", "www.rnz.co.nz", "kia.ora@whanau.nz"]
+
+    nonisolated static let fields: [(String, TextFieldTraits)] = [
+        ("default", TextFieldTraits()),
+        ("url", TextFieldTraits(keyboardType: .url, autocapitalisation: .none)),
+        ("email", TextFieldTraits(keyboardType: .emailAddress, autocapitalisation: .none)),
+        ("web search", TextFieldTraits(keyboardType: .webSearch)),
+        ("autocorrect off", TextFieldTraits(autocorrection: .no)),
+    ]
+
+    @Test(arguments: addresses)
+    func addressesAreTypedExactlyMidSentence(_ address: String) {
+        for (name, traits) in Self.fields {
+            let h = EngineHarness(text: "see ", traits: traits)
+            h.type(address)
+            #expect(h.text == "see " + address, "\(name) field")
+            h.engine.space()
+            #expect(h.text == "see \(address) ", "\(name) field")
+        }
+    }
+
+    @Test(arguments: addresses)
+    func addressesAreTypedExactlyAtTheStart(_ address: String) {
+        for (name, traits) in Self.fields {
+            let h = EngineHarness(traits: traits)
+            // The user doesn't fight the automatic capital; an address loses it by itself.
+            h.type(address, matchCase: false)
+            #expect(h.text == address, "\(name) field")
+        }
+    }
+
+    @Test func noAutoCapitalsOrAutoSpaceInAddressFields() {
+        let h = EngineHarness(traits: TextFieldTraits(keyboardType: .url, autocapitalisation: .sentences))
+        #expect(h.engine.shift == .off)
+        h.type("tge")
+        #expect(h.state.selectedIndex == 0)
+        h.engine.insertCharacter(",")
+        #expect(h.text == "tge,")
+    }
+
+    @Test func addressLookingTokensAreNeverAutocorrected() {
+        #expect(TypingEngine.looksLikeAddress("www.thing"))
+        #expect(TypingEngine.looksLikeAddress("a@b"))
+        #expect(TypingEngine.looksLikeAddress("http://"))
+        #expect(TypingEngine.looksLikeAddress("rnz.co"))
+        #expect(!TypingEngine.looksLikeAddress("hello."))
+        #expect(!TypingEngine.looksLikeAddress("3.5"))
+
+        let h = EngineHarness(text: "see ")
+        h.type("www.")
+        #expect(h.state.selectedIndex == 0)
+        h.engine.space()
+        #expect(h.text == "see www. ")
+    }
+
+    @Test func lettersAfterExistingTextJoinIt() {
+        // The cursor sits after "google." with no state (for example after reopening the keyboard).
+        let h = EngineHarness(text: "go to google.")
+        h.type("com ")
+        #expect(h.text == "go to google.com ")
+    }
+
+    @Test func colonInsideAWordIsKept() {
+        let h = EngineHarness(text: "time ")
+        h.type("wprd:")
+        #expect(h.text == "time wprd:")
+        h.engine.space()
+        #expect(h.text == "time word: ")
+    }
+}
+
+@MainActor
+@Suite struct TypingEngineShiftTests {
+    @Test func capitalisesTheStartOfSentences() {
+        let h = EngineHarness()
+        #expect(h.engine.shift == .on)
+        h.type("hello ", matchCase: false)
+        #expect(h.text == "Hello ")
+        #expect(h.engine.shift == .off)
+    }
+
+    @Test func followsTheFieldsCapitalisationType() {
+        let none = EngineHarness(traits: TextFieldTraits(autocapitalisation: .none))
+        #expect(none.engine.shift == .off)
+        let words = EngineHarness(text: "kia ", traits: TextFieldTraits(autocapitalisation: .words))
+        #expect(words.engine.shift == .on)
+        words.type("ora ", matchCase: false)
+        #expect(words.text == "kia Ora ")
+        let all = EngineHarness(traits: TextFieldTraits(autocapitalisation: .allCharacters))
+        all.type("nz", matchCase: false)
+        #expect(all.text == "NZ")
+    }
+
+    @Test func autoCapitalSettingOff() {
+        var settings = KeyboardSettings()
+        settings.autoCapitalise = false
+        let h = EngineHarness(settings: settings)
+        #expect(h.engine.shift == .off)
+    }
+
+    @Test func singleShiftCapitalisesOneLetter() {
+        let h = EngineHarness(text: "so ")
+        h.engine.shiftTapped()
+        #expect(h.engine.shift == .on)
+        h.type("he", matchCase: false)
+        #expect(h.text == "so He")
+        #expect(h.engine.shift == .off)
+    }
+
+    @Test func doubleTapShiftIsCapsLock() {
+        let h = EngineHarness(text: "so ")
+        h.clock.step = 0.1
+        h.engine.shiftTapped()
+        h.engine.shiftTapped()
+        #expect(h.engine.shift == .capsLock)
+        h.type("tge", matchCase: false)
+        #expect(h.text == "so TGE")
+        #expect(h.state.suggestions.contains("THE"))
+        h.engine.space()
+        #expect(h.text == "so THE ")
+        #expect(h.engine.shift == .capsLock)
+        h.engine.shiftTapped()
+        #expect(h.engine.shift == .off)
+    }
+
+    @Test func suggestionsFollowAnInitialCapital() {
+        let h = EngineHarness(text: "so ")
+        h.engine.shiftTapped()
+        h.type("tge", matchCase: false)
+        #expect(h.state.suggestions.prefix(2) == ["Tge", "The"])
+        h.engine.space()
+        #expect(h.text == "so The ")
+    }
+
+    @Test func properNounsKeepTheirCapitals() {
+        let h = EngineHarness(text: "in ")
+        h.type("auckland ")
+        #expect(h.text == "in Auckland ")
+    }
+}
+
+@MainActor
+@Suite struct TypingEngineDocumentTests {
+    @Test func cursorDragForgetsTheWordAndMoves() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        h.engine.handle(.spaceCursorModeBegan)
+        h.engine.handle(.spaceCursorDrag(deltaCharacters: -2))
+        #expect(h.document.before == "so t")
+        #expect(h.document.after == "ge")
+        #expect(h.state.suggestionKind == .none)
+        h.engine.moveCursor(by: 1)
+        #expect(h.document.before == "so tg")
+    }
+
+    @Test func cursorMovesOverEmojiAsOneCharacter() {
+        let h = EngineHarness(text: "a👍🏽b")
+        h.engine.moveCursor(by: -2)
+        #expect(h.document.before == "a")
+        h.engine.moveCursor(by: 1)
+        #expect(h.document.before == "a👍🏽")
+    }
+
+    @Test func externalChangesResetTheWord() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        h.document.replaceAll(with: "something else")
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .none)
+        h.engine.space()
+        #expect(h.text == "something else ")
+    }
+
+    @Test func movingTheCursorInTheTextResetsTheWord() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        h.document.setCursor(characterIndex: 1)
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .none)
+    }
+
+    @Test func ownEditsDoNotResetTheWord() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .word)
+        h.engine.space()
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .committedWord)
+    }
+
+    @Test func missingContextNeverCrashes() {
+        let h = EngineHarness(text: "so ")
+        h.document.hidesContext = true
+        h.type("tge")
+        h.engine.documentDidChange()
+        h.engine.swipe(.left)
+        h.engine.swipe(.down)
+        h.engine.swipe(.up)
+        h.type("tge ")
+        h.engine.insertCharacter(".")
+        h.engine.moveCursor(by: -3)
+        h.engine.backspace()
+        #expect(!h.text.isEmpty)
+    }
+
+    @Test func truncatedContextStillReplacesWords() {
+        let h = EngineHarness(text: "a long sentence before the word ")
+        h.document.contextLimit = 3
+        h.type("keyboaed ")
+        #expect(h.text == "a long sentence before the word keyboard ")
+    }
+
+    @Test func emptyDocumentEdgeCases() {
+        let h = EngineHarness()
+        h.engine.backspace()
+        h.engine.swipe(.left)
+        h.engine.swipe(.down)
+        h.engine.swipe(.up)
+        h.engine.insertCharacter(".")
+        #expect(h.text == ".")
+    }
+}
+
+@MainActor
+@Suite struct TypingEngineLanguageTests {
+    @Test func quickSwipeOnSpaceCyclesLanguages() {
+        let h = EngineHarness(text: "so ")
+        h.engine.handle(.spaceQuickSwipe(.right))
+        #expect(h.engine.language == .ruRU)
+        #expect(h.state.language == .ruRU)
+        #expect(h.notices.last == .languageChanged(.ruRU))
+        #expect(h.resources.dictionaryRequests.contains(.ruRU))
+        h.engine.handle(.spaceQuickSwipe(.left))
+        #expect(h.engine.language == .enNZ)
+    }
+
+    @Test func singleEnabledLanguageDoesNotSwitch() {
+        var settings = KeyboardSettings()
+        settings.enabledLanguages = [.enNZ]
+        let h = EngineHarness(settings: settings)
+        h.engine.cycleLanguage(forward: true)
+        #expect(h.engine.language == .enNZ)
+    }
+
+    @Test func russianTyping() {
+        let h = EngineHarness(text: "да ", language: .ruRU)
+        h.type("спасиьо ")
+        #expect(h.text == "да спасибо ")
+        h.type("елка ")
+        #expect(h.text == "да спасибо ёлка ")
+        h.engine.insertCharacter(".")
+        h.type("привет", matchCase: false)
+        #expect(h.text == "да спасибо ёлка. Привет")
+    }
+
+    @Test func switchingLanguageForgetsTheWord() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        h.useLanguage(.ruRU)
+        #expect(h.state.suggestionKind == .none)
+        #expect(h.text == "so tge")
+        h.type(" привет ")
+        #expect(h.text == "so tge привет ")
+    }
+
+    @Test func missingDictionaryStillTypesLetters() {
+        let resources = FixtureResources()
+        resources.dictionaries[.ruRU] = nil
+        let h = EngineHarness(text: "", language: .ruRU, resources: resources)
+        h.type("абв ", matchCase: false)
+        #expect(h.text == "Абв ")
+    }
+}

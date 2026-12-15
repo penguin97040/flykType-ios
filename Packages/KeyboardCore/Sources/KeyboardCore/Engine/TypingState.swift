@@ -1,0 +1,96 @@
+import Foundation
+
+/// The shift key's state.
+public enum ShiftState: String, Hashable, Sendable {
+    case off
+    /// The next letter is a capital.
+    case on
+    /// Every letter is a capital until shift is tapped again.
+    case capsLock
+}
+
+/// What the suggestion bar is showing.
+public enum SuggestionKind: Hashable, Sendable {
+    case none
+    /// Words for the word being typed. Index 0 is always the letters exactly as typed.
+    case word
+    /// Words for the word just committed; swipes still change it.
+    case committedWord
+    /// Punctuation marks that swipes cycle through.
+    case punctuation
+}
+
+/// A short message for the UI to flash, published once.
+public enum TypingNotice: Hashable, Sendable {
+    case wordAdded(String)
+    case wordRemoved(String)
+    case languageChanged(KeyboardLanguage)
+}
+
+/// Moments the UI may want to mark with a haptic or a sound.
+public enum TypingFeedback: Hashable, Sendable {
+    case keyTap
+    case delete
+    case gesture
+    case wordAdded
+    case wordRemoved
+    case languageChanged
+}
+
+/// Everything the keyboard view needs to draw.
+public struct TypingState: Hashable, Sendable {
+    public var suggestions: [String] = []
+    /// Which suggestion is in the text (or will be when the word is accepted).
+    public var selectedIndex: Int? = nil
+    public var suggestionKind: SuggestionKind = .none
+    public var shift: ShiftState = .off
+    public var page: KeyboardPage = .letters
+    public var language: KeyboardLanguage = .enNZ
+    /// The field's traits, so the view can choose URL-friendly keys and the return key label.
+    public var traits = TextFieldTraits()
+    /// The leftmost suggestion (the letters as typed) is in the user's dictionary as an added
+    /// word, so swiping up on it removes it.
+    public var literalIsUserWord = false
+    /// Set for a single publish after a word is added or removed or the language changes.
+    public var notice: TypingNotice? = nil
+
+    public init() {}
+}
+
+/// Supplies dictionaries for each language. The engine asks when a language is first used.
+@MainActor
+public protocol LanguageResourceProvider: AnyObject {
+    func dictionary(for language: KeyboardLanguage) -> WordDictionary?
+    func userDictionary(for language: KeyboardLanguage) -> UserDictionary?
+}
+
+/// Loads bundled dictionaries from `<bundle>/<subdirectory>/<language>.fkd` and keeps user
+/// dictionaries in `containerURL` (the App Group container).
+@MainActor
+public final class BundleLanguageResources: LanguageResourceProvider {
+    public let bundle: Bundle
+    public let subdirectory: String?
+    public let containerURL: URL?
+    private var userDictionaries: [KeyboardLanguage: UserDictionary] = [:]
+
+    public init(bundle: Bundle = .main, subdirectory: String? = "Assets/Dictionaries", containerURL: URL?) {
+        self.bundle = bundle
+        self.subdirectory = subdirectory
+        self.containerURL = containerURL
+    }
+
+    public func dictionary(for language: KeyboardLanguage) -> WordDictionary? {
+        guard let url = bundle.url(forResource: language.dictionaryResourceName, withExtension: "fkd", subdirectory: subdirectory)
+            ?? bundle.url(forResource: language.dictionaryResourceName, withExtension: "fkd")
+        else { return nil }
+        return try? WordDictionary(contentsOf: url)
+    }
+
+    public func userDictionary(for language: KeyboardLanguage) -> UserDictionary? {
+        if let existing = userDictionaries[language] { return existing }
+        guard let containerURL else { return nil }
+        let dictionary = UserDictionary(folder: containerURL, language: language)
+        userDictionaries[language] = dictionary
+        return dictionary
+    }
+}

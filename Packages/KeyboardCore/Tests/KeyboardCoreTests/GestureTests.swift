@@ -1,0 +1,128 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import KeyboardCore
+
+@Suite struct GestureClassifierTests {
+    /// Samples every 10 ms along a straight line.
+    static func path(from a: CGPoint, to b: CGPoint, duration: TimeInterval, start: TimeInterval = 0) -> [TouchSample] {
+        let steps = max(1, Int(duration / 0.01))
+        return (0...steps).map { i in
+            let t = Double(i) / Double(steps)
+            return TouchSample(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t), start + duration * t)
+        }
+    }
+
+    let origin = CGPoint(x: 200, y: 100)
+
+    @Test func shortStillTouchIsATap() {
+        let samples = Self.path(from: origin, to: CGPoint(x: 205, y: 104), duration: 0.12)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .tap(origin))
+        #expect(GestureClassifier.classify([TouchSample(origin, 0)], startedOnSpaceBar: false) == .tap(origin))
+    }
+
+    @Test func swipesInEachDirection() {
+        let cases: [(CGPoint, SwipeDirection)] = [
+            (CGPoint(x: 260, y: 100), .right), (CGPoint(x: 140, y: 100), .left),
+            (CGPoint(x: 200, y: 160), .down), (CGPoint(x: 200, y: 40), .up),
+        ]
+        for (end, direction) in cases {
+            let samples = Self.path(from: origin, to: end, duration: 0.15)
+            #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .swipe(direction, fingers: 1))
+        }
+    }
+
+    @Test func slightlyDiagonalSwipesStillCount() {
+        // About 25 degrees off horizontal and off vertical.
+        let right = Self.path(from: origin, to: CGPoint(x: 260, y: 128), duration: 0.15)
+        #expect(GestureClassifier.classify(right, startedOnSpaceBar: false) == .swipe(.right, fingers: 1))
+        let down = Self.path(from: origin, to: CGPoint(x: 172, y: 160), duration: 0.15)
+        #expect(GestureClassifier.classify(down, startedOnSpaceBar: false) == .swipe(.down, fingers: 1))
+    }
+
+    @Test func fortyFiveDegreeSwipeIsAmbiguous() {
+        let samples = Self.path(from: origin, to: CGPoint(x: 240, y: 140), duration: 0.15)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .none)
+    }
+
+    @Test func movementBetweenTapAndSwipeIsIgnored() {
+        let samples = Self.path(from: origin, to: CGPoint(x: 224, y: 100), duration: 0.1)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .none)
+    }
+
+    @Test func slowSwipeIsStillASwipe() {
+        let samples = Self.path(from: origin, to: CGPoint(x: 300, y: 100), duration: 0.6)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .swipe(.right, fingers: 1))
+    }
+
+    @Test func multiFingerSwipe() {
+        let samples = Self.path(from: origin, to: CGPoint(x: 120, y: 100), duration: 0.15)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false, touchCount: 2) == .swipe(.left, fingers: 2))
+    }
+
+    @Test func holdingStillIsALongPress() {
+        let samples = Self.path(from: origin, to: CGPoint(x: 203, y: 101), duration: 0.6)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .longPress(origin))
+    }
+
+    @Test func longPressFiresFromTheTimer() {
+        var tracker = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: false)
+        #expect(tracker.tick(at: 0.2) == nil)
+        #expect(tracker.tick(at: 0.36) == .longPress(origin))
+        #expect(tracker.tick(at: 0.5) == nil)
+        // Sliding to pick an alternate keeps it a long-press.
+        _ = tracker.move(to: TouchSample(CGPoint(x: 260, y: 60), 0.7))
+        #expect(tracker.end(at: TouchSample(CGPoint(x: 262, y: 60), 0.8)) == .longPress(origin))
+    }
+
+    @Test func tapOnSpaceBar() {
+        let samples = Self.path(from: origin, to: CGPoint(x: 202, y: 100), duration: 0.1)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: true) == .tap(origin))
+    }
+
+    @Test func quickSwipeOnSpaceSwitchesLanguage() {
+        let right = Self.path(from: origin, to: CGPoint(x: 270, y: 102), duration: 0.15)
+        #expect(GestureClassifier.classify(right, startedOnSpaceBar: true) == .spaceQuickSwipe(.right))
+        let left = Self.path(from: origin, to: CGPoint(x: 130, y: 98), duration: 0.15)
+        #expect(GestureClassifier.classify(left, startedOnSpaceBar: true) == .spaceQuickSwipe(.left))
+        // Up from the space bar is an ordinary swipe.
+        let up = Self.path(from: origin, to: CGPoint(x: 200, y: 40), duration: 0.15)
+        #expect(GestureClassifier.classify(up, startedOnSpaceBar: true) == .swipe(.up, fingers: 1))
+    }
+
+    @Test func holdThenDragOnSpaceMovesTheCursor() {
+        var samples = Self.path(from: origin, to: CGPoint(x: 202, y: 100), duration: 0.35)
+        samples += Self.path(from: CGPoint(x: 202, y: 100), to: CGPoint(x: 247, y: 104), duration: 0.3, start: 0.36)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: true) == .spaceCursorDrag(deltaCharacters: 5))
+
+        var back = Self.path(from: origin, to: origin, duration: 0.4)
+        back += Self.path(from: origin, to: CGPoint(x: 173, y: 100), duration: 0.2, start: 0.41)
+        #expect(GestureClassifier.classify(back, startedOnSpaceBar: true) == .spaceCursorDrag(deltaCharacters: -3))
+    }
+
+    @Test func cursorDragReportsIncrementally() {
+        var tracker = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: true)
+        #expect(tracker.tick(at: 0.1) == nil)
+        #expect(tracker.tick(at: 0.31) == .spaceCursorModeBegan)
+        #expect(tracker.isInCursorMode)
+        #expect(tracker.move(to: TouchSample(CGPoint(x: 205, y: 100), 0.4)) == [])
+        #expect(tracker.move(to: TouchSample(CGPoint(x: 210, y: 100), 0.45)) == [.spaceCursorDrag(deltaCharacters: 1)])
+        #expect(tracker.move(to: TouchSample(CGPoint(x: 230, y: 100), 0.5)) == [.spaceCursorDrag(deltaCharacters: 2)])
+        #expect(tracker.move(to: TouchSample(CGPoint(x: 190, y: 100), 0.6)) == [.spaceCursorDrag(deltaCharacters: -4)])
+        #expect(tracker.cursorCharacters == -1)
+        #expect(tracker.end(at: TouchSample(CGPoint(x: 190, y: 100), 0.7)) == .spaceCursorDrag(deltaCharacters: 0))
+    }
+
+    @Test func movingBeforeTheHoldPreventsCursorMode() {
+        var tracker = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: true)
+        _ = tracker.move(to: TouchSample(CGPoint(x: 225, y: 100), 0.1))
+        #expect(tracker.tick(at: 0.5) == nil)
+        #expect(tracker.end(at: TouchSample(CGPoint(x: 260, y: 100), 0.6)) == .spaceQuickSwipe(.right))
+    }
+
+    @Test func sparseSamplesDoNotTurnASwipeIntoAHold() {
+        let samples = [TouchSample(origin, 0), TouchSample(CGPoint(x: 300, y: 100), 0.5)]
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .swipe(.right, fingers: 1))
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: true) == .spaceQuickSwipe(.right))
+    }
+}

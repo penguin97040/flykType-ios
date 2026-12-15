@@ -1,0 +1,200 @@
+import CoreGraphics
+import Foundation
+
+public enum SwipeDirection: String, Hashable, Sendable, CaseIterable {
+    case left, right, up, down
+}
+
+/// One position of a touch, with the time it was seen (seconds, any fixed origin).
+public struct TouchSample: Hashable, Sendable {
+    public var point: CGPoint
+    public var time: TimeInterval
+
+    public init(_ point: CGPoint, _ time: TimeInterval) {
+        self.point = point
+        self.time = time
+    }
+
+    public init(x: CGFloat, y: CGFloat, time: TimeInterval) {
+        self.init(CGPoint(x: x, y: y), time)
+    }
+}
+
+/// What a touch meant.
+public enum GestureEvent: Hashable, Sendable {
+    /// A tap at the touch-down point.
+    case tap(CGPoint)
+    case swipe(SwipeDirection, fingers: Int)
+    /// The touch was held still. The point is where the touch went down.
+    case longPress(CGPoint)
+    /// A quick sideways swipe on the space bar (switches language).
+    case spaceQuickSwipe(SwipeDirection)
+    /// The space bar was held and the cursor-moving mode started.
+    case spaceCursorModeBegan
+    /// Move the cursor by this many characters (negative is left).
+    case spaceCursorDrag(deltaCharacters: Int)
+    /// Nothing recognisable (too far for a tap, too short or too diagonal for a swipe).
+    case none
+}
+
+/// Distances in points and times in seconds used to tell gestures apart.
+public struct GestureThresholds: Hashable, Sendable {
+    /// A tap moves less than this.
+    public var tapMaxMovement: CGFloat = 18
+    /// A tap is shorter than this; holding still for this long is a long-press.
+    public var tapMaxDuration: TimeInterval = 0.35
+    /// A swipe covers at least this distance.
+    public var swipeMinDistance: CGFloat = 30
+    /// The largest angle from the nearest axis for a swipe to count, in degrees.
+    public var swipeMaxAngle: Double = 35
+    /// Holding the space bar this long without moving starts cursor mode.
+    public var cursorHoldDuration: TimeInterval = 0.3
+    /// Horizontal drag per character in cursor mode.
+    public var cursorPointsPerCharacter: CGFloat = 9
+
+    public init() {}
+    public static let standard = GestureThresholds()
+}
+
+/// Follows one touch as it happens. Feed it samples from `touchesBegan`, `touchesMoved` and
+/// `touchesEnded`, and call `tick` from a timer so a still touch can become a long-press or
+/// enter cursor mode without moving.
+public struct TouchTracker: Sendable {
+    public let thresholds: GestureThresholds
+    public let startedOnSpaceBar: Bool
+    public private(set) var touchCount: Int
+    public private(set) var start: TouchSample
+    public private(set) var last: TouchSample
+    /// Furthest the touch has been from where it started.
+    public private(set) var maxDistance: CGFloat = 0
+    public private(set) var isLongPress = false
+    public private(set) var isInCursorMode = false
+    private var cursorAnchorX: CGFloat = 0
+    private var cursorReported = 0
+    /// Total characters moved in cursor mode so far.
+    public var cursorCharacters: Int { cursorReported }
+
+    public init(start: TouchSample, startedOnSpaceBar: Bool, touchCount: Int = 1, thresholds: GestureThresholds = .standard) {
+        self.thresholds = thresholds
+        self.startedOnSpaceBar = startedOnSpaceBar
+        self.touchCount = max(1, touchCount)
+        self.start = start
+        self.last = start
+    }
+
+    /// More fingers joined the touch.
+    public mutating func updateTouchCount(_ count: Int) {
+        touchCount = max(touchCount, count)
+    }
+
+    /// Call when time passes without movement. Returns `.longPress` or `.spaceCursorModeBegan`
+    /// once, at the moment the hold is recognised.
+    public mutating func tick(at time: TimeInterval) -> GestureEvent? {
+        let held = time - start.time
+        guard maxDistance < thresholds.tapMaxMovement, touchCount == 1 else { return nil }
+        if startedOnSpaceBar {
+            if !isInCursorMode && held >= thresholds.cursorHoldDuration {
+                isInCursorMode = true
+                cursorAnchorX = last.point.x
+                return .spaceCursorModeBegan
+            }
+        } else if !isLongPress && held >= thresholds.tapMaxDuration {
+            isLongPress = true
+            return .longPress(start.point)
+        }
+        return nil
+    }
+
+    /// Call for each new position. Returns any events that happen now: a hold being recognised,
+    /// or cursor movement while in cursor mode.
+    public mutating func move(to sample: TouchSample) -> [GestureEvent] {
+        var events: [GestureEvent] = []
+        // A hold is only recognised if the touch is still close to where it started; if it has
+        // moved away, it could have started moving any time since the last sample.
+        if Self.distance(start.point, sample.point) < thresholds.tapMaxMovement, let held = tick(at: sample.time) {
+            events.append(held)
+        }
+        last = sample
+        maxDistance = max(maxDistance, Self.distance(start.point, sample.point))
+        if isInCursorMode {
+            let characters = Int(((sample.point.x - cursorAnchorX) / thresholds.cursorPointsPerCharacter).rounded(.towardZero))
+            if characters != cursorReported {
+                events.append(.spaceCursorDrag(deltaCharacters: characters - cursorReported))
+                cursorReported = characters
+            }
+        }
+        return events
+    }
+
+    /// Call when the touch lifts. Returns the final meaning of the touch. In cursor mode this is
+    /// `.spaceCursorDrag` with any movement not yet reported (often zero).
+    public mutating func end(at sample: TouchSample) -> GestureEvent {
+        let moveEvents = move(to: sample)
+        if isInCursorMode {
+            let pending = moveEvents.reduce(0) { sum, event in
+                if case .spaceCursorDrag(let d) = event { return sum + d }
+                return sum
+            }
+            return .spaceCursorDrag(deltaCharacters: pending)
+        }
+        if isLongPress { return .longPress(start.point) }
+
+        let duration = sample.time - start.time
+        let dx = sample.point.x - start.point.x
+        let dy = sample.point.y - start.point.y
+        let distance = Self.distance(start.point, sample.point)
+
+        if maxDistance < thresholds.tapMaxMovement {
+            if duration < thresholds.tapMaxDuration { return .tap(start.point) }
+            // Held still but no timer fired: still a long-press (or cursor mode on space, which
+            // with no movement does nothing).
+            if startedOnSpaceBar { return .spaceCursorDrag(deltaCharacters: 0) }
+            return .longPress(start.point)
+        }
+        guard distance >= thresholds.swipeMinDistance, let direction = Self.direction(dx: dx, dy: dy, maxAngle: thresholds.swipeMaxAngle) else {
+            return .none
+        }
+        if startedOnSpaceBar && touchCount == 1 && (direction == .left || direction == .right) {
+            return .spaceQuickSwipe(direction)
+        }
+        return .swipe(direction, fingers: touchCount)
+    }
+
+    /// The swipe direction, or nil if the movement is too diagonal.
+    static func direction(dx: CGFloat, dy: CGFloat, maxAngle: Double) -> SwipeDirection? {
+        let ax = abs(Double(dx)), ay = abs(Double(dy))
+        let angleFromHorizontal = atan2(ay, ax) * 180 / .pi
+        if angleFromHorizontal <= maxAngle { return dx > 0 ? .right : .left }
+        if 90 - angleFromHorizontal <= maxAngle { return dy > 0 ? .down : .up }
+        return nil
+    }
+
+    static func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        hypot(b.x - a.x, b.y - a.y)
+    }
+}
+
+/// Turns a finished touch into a gesture.
+public enum GestureClassifier {
+    /// Classifies a whole touch from its samples (first sample is touch-down, last is lift-off).
+    /// A still hold counts as if a timer had ticked at every sample.
+    public static func classify(
+        _ samples: [TouchSample],
+        startedOnSpaceBar: Bool,
+        touchCount: Int = 1,
+        thresholds: GestureThresholds = .standard
+    ) -> GestureEvent {
+        guard let first = samples.first else { return .none }
+        var tracker = TouchTracker(start: first, startedOnSpaceBar: startedOnSpaceBar, touchCount: touchCount, thresholds: thresholds)
+        guard samples.count > 1 else { return tracker.end(at: first) }
+        var cursorTotal = 0
+        for sample in samples.dropFirst().dropLast() {
+            for event in tracker.move(to: sample) {
+                if case .spaceCursorDrag(let d) = event { cursorTotal += d }
+            }
+        }
+        let final = tracker.end(at: samples[samples.count - 1])
+        if case .spaceCursorDrag(let d) = final { return .spaceCursorDrag(deltaCharacters: cursorTotal + d) }
+        return final
+    }
+}
