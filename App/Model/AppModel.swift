@@ -17,7 +17,15 @@ final class AppModel {
     init() {
         let store = SettingsStore(appGroupID: SettingsStore.bundleAppGroupID)
         self.store = store
-        self.settings = store.load()
+        var loaded = store.load()
+        // `-flykSampleQuickInserts YES` fills in two example items for screenshots.
+        if UserDefaults.standard.bool(forKey: "flykSampleQuickInserts") {
+            loaded.quickInserts = [
+                QuickInsert(label: "Email", text: "someone@example.co.nz"),
+                QuickInsert(label: "Mobile", text: "021 000 0000"),
+            ]
+        }
+        self.settings = loaded
     }
 
     /// The folder for user dictionaries. Falls back to the app's own folder when the App Group

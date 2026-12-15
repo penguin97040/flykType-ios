@@ -1,12 +1,16 @@
 import SwiftUI
 import KeyboardCore
 
+enum TypingRoute: Hashable { case quickInserts }
+
 struct TypingView: View {
     @Environment(AppModel.self) private var model
+    /// `-flykQuickInserts YES` opens the quick inserts screen straight away, for screenshots.
+    @State private var path: [TypingRoute] = UserDefaults.standard.bool(forKey: "flykQuickInserts") ? [.quickInserts] : []
 
     var body: some View {
         @Bindable var model = model
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 Section {
                     ForEach(model.settings.enabledLanguages, id: \.self) { language in
@@ -43,9 +47,18 @@ struct TypingView: View {
                 } footer: {
                     Text("Haptic feedback needs Full Access. Turn it on in Settings, General, Keyboard, Keyboards, flykType.")
                 }
+
+                Section {
+                    NavigationLink(value: TypingRoute.quickInserts) {
+                        LabeledContent("Quick inserts", value: model.settings.quickInserts.isEmpty ? "None" : "\(model.settings.quickInserts.count)")
+                    }
+                } footer: {
+                    Text("Swipe sideways on the suggestion bar to type these in one tap. They're stored only on this iPhone.")
+                }
             }
             .environment(\.editMode, .constant(.active))
             .navigationTitle("Typing")
+            .navigationDestination(for: TypingRoute.self) { _ in QuickInsertsView() }
         }
     }
 }
