@@ -32,11 +32,13 @@ final class KeyPopupView: UIView {
         backgroundColor = style.key
         layer.borderColor = style.accent.withAlphaComponent(0.55).cgColor
         layer.shadowColor = UIColor.black.cgColor
-        label.font = style.font(.medium, 32)
+        // Grows gently with the key size, so it stays bigger than the letter on the key.
+        let grow = style.functionSize(1)
+        label.font = style.font(.medium, 32 * grow)
         label.textColor = style.text
         label.text = text
         let width = max(keyRect.width + 16, 44)
-        let height: CGFloat = 52
+        let height = (52 * grow).rounded()
         var rect = CGRect(x: keyRect.midX - width / 2, y: keyRect.minY - height - 4, width: width, height: height)
         rect.origin.x = min(max(rect.minX, container.minX + 2), container.maxX - width - 2)
         rect.origin.y = max(rect.minY, container.minY + 1)

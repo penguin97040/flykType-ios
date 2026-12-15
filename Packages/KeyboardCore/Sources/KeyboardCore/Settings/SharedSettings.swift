@@ -4,6 +4,58 @@ public enum AppearanceMode: String, Codable, CaseIterable, Sendable {
     case system, light, dark
 }
 
+/// How keys are drawn. Touch areas are the same in every style.
+public enum KeyStyle: String, Codable, CaseIterable, Sendable {
+    /// Rounded key caps with gaps between them.
+    case separate
+    /// Square keys that touch, divided by hairlines.
+    case joined
+    /// No key caps at all: letters sit straight on the board.
+    case outlineFree
+
+    public var displayName: String {
+        switch self {
+        case .separate: "Separate"
+        case .joined: "Joined"
+        case .outlineFree: "No outlines"
+        }
+    }
+}
+
+/// Named key sizes offered above the key size slider. They are values of `keyScale`, not a
+/// setting of their own: a scale between them is simply a custom size.
+public enum KeySizePreset: String, CaseIterable, Sendable, Identifiable {
+    case compact, standard, large, extraLarge, huge
+
+    public var id: String { rawValue }
+
+    public var scale: Double {
+        switch self {
+        case .compact: 0.9
+        case .standard: 1.0
+        case .large: 1.1
+        case .extraLarge: 1.25
+        case .huge: 1.4
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .compact: "Compact"
+        case .standard: "Standard"
+        case .large: "Large"
+        case .extraLarge: "Extra large"
+        case .huge: "Huge"
+        }
+    }
+
+    /// The preset a key scale corresponds to, allowing for rounding (such as a slider's steps),
+    /// or nil for a custom size.
+    public static func matching(_ scale: Double, tolerance: Double = 0.005) -> KeySizePreset? {
+        allCases.first { abs($0.scale - scale) <= tolerance }
+    }
+}
+
 /// Every user setting, shared between the app and the keyboard through the App Group.
 public struct KeyboardSettings: Codable, Hashable, Sendable {
     /// Languages the space-bar swipe cycles through, in order.
@@ -11,6 +63,11 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
     /// Language shown when the keyboard opens.
     public var currentLanguage: KeyboardLanguage = .enNZ
     public var showNumberRow = false
+    /// How big keys are, as a multiple of the base size. Always within `keyScaleRange`.
+    public var keyScale: Double = KeyboardSettings.defaultKeyScale {
+        didSet { keyScale = Self.clampedKeyScale(keyScale) }
+    }
+    public var keyStyle: KeyStyle = .separate
     public var appearance: AppearanceMode = .system
     public var themeID: String = KeyboardTheme.defaultTheme.id
     /// A theme the user built themselves. Used when `themeID == "custom"`.
@@ -32,8 +89,18 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
 
     public init() {}
 
+    /// The Large preset.
+    public static let defaultKeyScale = KeySizePreset.large.scale
+    public static let keyScaleRange: ClosedRange<Double> = 0.85...1.4
+
+    /// Keeps a key scale within `keyScaleRange`; anything unusable becomes the default.
+    public static func clampedKeyScale(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultKeyScale }
+        return min(max(value, keyScaleRange.lowerBound), keyScaleRange.upperBound)
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case enabledLanguages, currentLanguage, showNumberRow, appearance, themeID, customTheme, font
+        case enabledLanguages, currentLanguage, showNumberRow, keyScale, keyStyle, appearance, themeID, customTheme, font
         case autocorrect, autoCapitalise, doubleSpaceFullStop, hapticFeedback, keyClickSound, keyPopups
         case learnNewWords, quickInserts
     }
@@ -51,6 +118,8 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
         enabledLanguages = languages.isEmpty ? d.enabledLanguages : languages
         currentLanguage = value(.currentLanguage, d.currentLanguage)
         showNumberRow = value(.showNumberRow, d.showNumberRow)
+        keyScale = Self.clampedKeyScale(value(.keyScale, d.keyScale))
+        keyStyle = value(.keyStyle, d.keyStyle)
         appearance = value(.appearance, d.appearance)
         themeID = value(.themeID, d.themeID)
         customTheme = value(.customTheme, d.customTheme)

@@ -37,6 +37,28 @@ Typing a full stop must not break web addresses or email addresses.
 - In ordinary fields, a full stop tapped **inside** a token (no space before it) keeps the token as typed and does not add a space or commit an autocorrection. So do `@`, `/` and `:`. A token that looks like an address (contains `://`, `www.`, `@`, or a dot followed by letters) is never autocorrected.
 - Long-press on the full stop key in URL and email fields offers `.co.nz`, `.nz`, `.com` and similar.
 
+## Look
+
+### Suggestion strip
+
+The suggestions sit in a row with the letters as typed first. When the row fits, it is centred on the strip (or as near as it can be without reaching the page dots at the right edge) and doesn't scroll. When it doesn't fit, it scrolls in code so the selected word is at the strip's centre, clamped so it never scrolls past either end. Swiping down or up moves the accent capsule and scrolls the row with the same spring, so the words roll through a fixed point; with Reduce Motion both move instantly. Quick inserts are centred only when they all fit.
+
+### Key size and style
+
+`KeyboardSettings.keyScale` (0.85–1.4, default 1.1; out-of-range values are clamped when set or decoded) multiplies the row pitch (54 pt portrait, 40 pt landscape at 1.0), the letter labels (23 pt at 1.0) and, more gently, function-key symbols, small labels and the key popup. It never changes the keyboard's width, the strip height or which rows are shown. The Look tab offers named sizes (`KeySizePreset`: Compact 90%, Standard 100%, Large 110%, Extra large 125%, Huge 140%) above a slider in 5% steps; a preset is only a value of `keyScale`, and any other value is shown as a custom size. The whole keyboard (strip and keys) is capped at 48% of the screen height in portrait and 55% in landscape; if the setting would go past that, a smaller scale is used (`KeyboardMetrics.effectiveKeyScale`).
+
+`KeyboardSettings.keyStyle`:
+
+| Style | Drawing | Layout metrics |
+|---|---|---|
+| Separate | Rounded caps with a thin edge underneath. | Standard gaps and insets. |
+| Joined | Square caps that fill each key's whole touch area (so short rows such as a–l reach the screen edges), divided by one-pixel lines in the board colour. Labels stay centred on the key's own frame. Function keys keep their own fill, so the grid has two tones. | No gaps and no insets. |
+| No outlines | No caps: labels sit on the board. Function keys show only a dimmed symbol, the space bar only its language. The active shift, action return key and a pressed key still get a fill, and popups still show. | Standard gaps and insets. |
+
+The bottom row is built on the columns of the row above it, so its edges line up with that row's in every style: en-NZ is `123` 1.5, emoji 1, space 5, full stop 1, return 1.5 (with a globe key: 123 1.5, globe 1, emoji 1, space 4, full stop 1, return 1.5); ru-RU is 1, 1, 7, 1, 1 (with a globe: 1, 1, 1, 6, 1, 1). The symbol pages use the same bottom row.
+
+Whatever the style, `LayoutGeometry` makes touch areas tile the whole key area, and the frames the view draws are the frames passed to `TypingEngine.updateLayout`, so decoding always matches what is on screen.
+
 ## Data formats
 
 ### Dictionary file (`.fkd`, little-endian, version 1)

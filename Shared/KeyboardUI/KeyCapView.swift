@@ -1,14 +1,24 @@
 import KeyboardCore
 import UIKit
 
-/// One drawn key. Flat, rounded, with a thin darker edge along the bottom. Touches are handled
-/// by `KeyAreaView`, so this view ignores them.
+/// One drawn key. Touches are handled by `KeyAreaView`, so this view ignores them.
+///
+/// - Separate: flat and rounded, with a thin darker edge along the bottom.
+/// - Joined: square, filling its cell; `KeyAreaView` draws the hairlines between keys.
+/// - No outlines: no fill or edge, only the label or symbol (accent fills for an active shift
+///   or action return key, and a faint fill while pressed).
 final class KeyCapView: UIView {
     private let label = UILabel()
     private let symbol = UIImageView()
     private(set) var definition: KeyDefinition?
     private var baseColour: UIColor = .clear
     private var pressedColour: UIColor = .clear
+    private var cornerRadius = KeyboardMetrics.keyCornerRadius
+    /// Where the label and symbol are centred, in this view's coordinates. Nil for the whole
+    /// view; a joined cap can be wider than its key, but its label stays over the key.
+    var contentRect: CGRect? {
+        didSet { if contentRect != oldValue { setNeedsLayout() } }
+    }
 
     var isPressed = false {
         didSet {
@@ -38,9 +48,10 @@ final class KeyCapView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        label.frame = bounds.insetBy(dx: 2, dy: 0)
-        symbol.frame = bounds
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: KeyboardMetrics.keyCornerRadius).cgPath
+        let content = contentRect ?? bounds
+        label.frame = content.insetBy(dx: 2, dy: 0)
+        symbol.frame = content
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: cornerRadius).cgPath
     }
 
     /// Text shown on the key, for the key popup.
@@ -49,9 +60,8 @@ final class KeyCapView: UIView {
     /// Sets the key's look from the layout, the engine state and the style.
     func configure(_ key: KeyDefinition, state: TypingState, style: KeyboardStyle, dimLetters: Bool) {
         definition = key
-        layer.shadowColor = style.keyEdge.cgColor
         var text: String?
-        var font = style.font(.medium, 23)
+        var font = style.font(.medium, style.letterSize)
         var symbolName: String?
         var isFunction = true
         var foreground = style.text
@@ -65,7 +75,7 @@ final class KeyCapView: UIView {
                 text = state.shift == .off ? c : c.uppercased()
             } else {
                 text = key.label.isEmpty ? c : key.label
-                font = style.font(.regular, 22)
+                font = style.font(.regular, 22 * style.keyScale)
             }
             if dimLetters { alpha = 0.25 }
         case .shift:
@@ -79,7 +89,7 @@ final class KeyCapView: UIView {
         case .space:
             isFunction = false
             text = state.language.displayName
-            font = style.font(.regular, 14)
+            font = style.font(.regular, style.functionSize(14))
             alpha = 0.55
         case .returnKey:
             let (name, isAction) = Self.returnSymbol(for: state.traits.returnKey)
@@ -91,17 +101,22 @@ final class KeyCapView: UIView {
             if dimLetters { alpha = 0.25 }
         case .page:
             text = key.label
-            font = style.font(.medium, 16)
+            font = style.font(.medium, style.functionSize(16))
         case .emoji:
             symbolName = "face.smiling"
         case .nextKeyboard:
             symbolName = "globe"
         }
 
+        let outlineFree = style.keyStyle == .outlineFree
         if useAccent {
             baseColour = style.accent
             pressedColour = KeyboardStyle.blend(style.accent, with: style.board, amount: 0.3)
             foreground = style.onAccent
+        } else if outlineFree {
+            baseColour = .clear
+            pressedColour = style.text.withAlphaComponent(style.isDark ? 0.14 : 0.1)
+            if isFunction { alpha = 0.7 }
         } else if isFunction {
             baseColour = style.functionKey
             pressedColour = style.functionKeyPressed
@@ -111,10 +126,20 @@ final class KeyCapView: UIView {
         }
         backgroundColor = isPressed ? pressedColour : baseColour
 
+        // Joined keys are square and edgeless; the hairlines between them do the work.
+        let radius = style.keyStyle == .joined ? 0 : KeyboardMetrics.keyCornerRadius
+        if radius != cornerRadius {
+            cornerRadius = radius
+            layer.cornerRadius = radius
+            setNeedsLayout()
+        }
+        layer.shadowOpacity = style.keyStyle == .separate ? 1 : 0
+        layer.shadowColor = style.keyEdge.cgColor
+
         if let symbolName {
-            let configuration = UIImage.SymbolConfiguration(pointSize: 18, weight: .regular)
+            let configuration = UIImage.SymbolConfiguration(pointSize: style.functionSize(18), weight: .regular)
             symbol.image = UIImage(systemName: symbolName, withConfiguration: configuration)
-            symbol.tintColor = foreground
+            symbol.tintColor = foreground.withAlphaComponent(alpha)
             symbol.isHidden = false
             label.isHidden = true
         } else {

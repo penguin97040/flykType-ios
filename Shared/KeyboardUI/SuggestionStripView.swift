@@ -3,8 +3,10 @@ import UIKit
 
 /// The row above the keys. It has two pages, switched by a sideways swipe on the strip:
 ///
-/// - **Suggestions:** words left to right with the letters as typed first; the selected one sits
-///   in an accent capsule that slides when the selection changes.
+/// - **Suggestions:** words left to right with the letters as typed first, centred as a group
+///   when they fit. The selected one sits in an accent capsule; when the words don't fit, the
+///   row scrolls with the capsule so the selection stays at the strip's centre, like words
+///   rolling past a fixed point.
 /// - **Quick inserts:** the user's saved snippets (email, phone number and so on).
 ///
 /// It also shows brief "added"/"removed" confirmations, and the query and results while
@@ -121,13 +123,13 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         if quickPage.transform == .identity { quickPage.frame = page }
         scrollView.frame = suggestionsPage.bounds
         quickScroll.frame = quickPage.bounds
-        quickEmptyLabel.frame = quickPage.bounds.insetBy(dx: 12, dy: 0)
+        // Inset by the dots' width on both sides, so the message is centred on the strip.
+        quickEmptyLabel.frame = quickPage.bounds.inset(by: UIEdgeInsets(top: 0, left: Self.dotsWidth + 6, bottom: 0, right: 6))
         pageDots.frame = CGRect(x: page.maxX, y: 0, width: Self.dotsWidth, height: bounds.height)
         noticeView.frame = bounds
         searchView.frame = bounds
         layoutItems()
-        placeCapsule(animated: false)
-        scrollSelectionIntoView(animated: false)
+        moveSelection(animated: false)
         layoutQuickInserts()
         layoutNotice()
         layoutSearch()
@@ -151,11 +153,9 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         if !sameWords {
             rebuildLabels()
             layoutItems()
-            placeCapsule(animated: false)
-            scrollSelectionIntoView(animated: false)
+            moveSelection(animated: false)
         } else if oldSelection != selectedIndex {
-            placeCapsule(animated: animates && oldSelection != nil && selectedIndex != nil)
-            scrollSelectionIntoView(animated: animates)
+            moveSelection(animated: animates && oldSelection != nil && selectedIndex != nil)
         }
         colourLabels()
         if styleChanged || languageChanged { rebuildQuickInserts() }
@@ -197,15 +197,34 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    /// The strip's centre, in the scroll view's frame coordinates. The page stops short of the
+    /// dots on the right, so this is right of the page's own centre.
+    private var centreX: CGFloat { bounds.width / 2 }
+
+    /// Lays the words out in a row. When the whole row fits, it doesn't scroll and is centred on
+    /// the strip, or as near as it can be without reaching the dots; otherwise it starts at the
+    /// left and scrolls to follow the selection.
     private func layoutItems() {
-        var x = Self.horizontalInset
         let height = bounds.height
+        var widths: [CGFloat] = []
         for (index, label) in labels.enumerated() where index < suggestions.count {
             let width = ceil(label.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: height)).width) + Self.itemPadding * 2
-            label.frame = CGRect(x: x, y: 0, width: max(width, 40), height: height)
-            x += label.frame.width + Self.itemSpacing
+            widths.append(max(width, 40))
         }
-        scrollView.contentSize = CGSize(width: x + Self.horizontalInset, height: height)
+        let rowWidth = widths.reduce(0, +) + Self.itemSpacing * CGFloat(max(0, widths.count - 1))
+        let pageWidth = scrollView.bounds.width
+        let fits = rowWidth <= pageWidth - 2 * Self.horizontalInset
+        var x = Self.horizontalInset
+        if fits {
+            let centred = centreX - rowWidth / 2
+            x = min(max(Self.horizontalInset, centred), pageWidth - Self.horizontalInset - rowWidth).rounded()
+        }
+        for (label, width) in zip(labels, widths) {
+            label.frame = CGRect(x: x, y: 0, width: width, height: height)
+            x += width + Self.itemSpacing
+        }
+        let contentWidth = fits ? scrollView.bounds.width : rowWidth + Self.horizontalInset * 2
+        scrollView.contentSize = CGSize(width: max(contentWidth, scrollView.bounds.width), height: height)
     }
 
     private func capsuleFrame() -> CGRect? {
@@ -215,38 +234,32 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         return CGRect(x: label.minX, y: (bounds.height - height) / 2, width: label.width, height: height)
     }
 
-    private func placeCapsule(animated: Bool) {
-        guard let target = capsuleFrame() else {
-            capsule.isHidden = true
-            return
-        }
-        capsule.layer.cornerRadius = target.height / 2
-        if animated && !capsule.isHidden {
-            UIView.animate(withDuration: 0.25, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
-                self.capsule.frame = target
-            }
-        } else {
-            capsule.layer.removeAllAnimations()
-            capsule.frame = target
-        }
-        capsule.isHidden = false
+    /// The scroll offset that puts the selected word at the strip's centre, clamped so the row
+    /// never scrolls past either end. Zero when the row fits without scrolling.
+    private func targetOffset(for capsule: CGRect?) -> CGFloat {
+        let maxOffset = max(0, scrollView.contentSize.width - scrollView.bounds.width)
+        guard let capsule, maxOffset > 0 else { return 0 }
+        return min(max(0, (capsule.midX - centreX).rounded()), maxOffset)
     }
 
-    /// Scrolls (in code only) so the selected suggestion is in view.
-    private func scrollSelectionIntoView(animated: Bool) {
-        let visibleWidth = scrollView.bounds.width
-        let maxOffset = max(0, scrollView.contentSize.width - visibleWidth)
-        guard let target = capsuleFrame(), visibleWidth > 0 else {
-            if scrollView.contentOffset != .zero { scrollView.setContentOffset(.zero, animated: false) }
-            return
+    /// Moves the capsule to the selected word and scrolls (in code only) to keep it centred.
+    /// Both move with the same spring, so the words appear to roll through the centre.
+    private func moveSelection(animated: Bool) {
+        let target = capsuleFrame()
+        let offset = CGPoint(x: targetOffset(for: target), y: 0)
+        let apply = {
+            if let target { self.capsule.frame = target }
+            self.scrollView.contentOffset = offset
         }
-        var offset = scrollView.contentOffset.x
-        if target.minX - 24 < offset { offset = target.minX - 24 }
-        if target.maxX + 24 > offset + visibleWidth { offset = target.maxX + 24 - visibleWidth }
-        offset = min(max(0, offset), maxOffset)
-        if offset != scrollView.contentOffset.x {
-            scrollView.setContentOffset(CGPoint(x: offset, y: 0), animated: animated)
+        if let target { capsule.layer.cornerRadius = target.height / 2 }
+        if animated && target != nil && !capsule.isHidden {
+            UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.84, initialSpringVelocity: 0, options: [.allowUserInteraction, .beginFromCurrentState], animations: apply)
+        } else {
+            capsule.layer.removeAllAnimations()
+            scrollView.layer.removeAllAnimations()
+            apply()
         }
+        capsule.isHidden = target == nil
     }
 
     @objc private func tapped(_ recogniser: UITapGestureRecognizer) {
@@ -301,13 +314,16 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             widths[index] = width
             remaining -= width
         }
-        var x = Self.horizontalInset
+        // Centred on the strip when they all fit clear of the dots; otherwise from the left.
+        let rowWidth = widths.map { min($0, available) }.reduce(0, +) + spacing * CGFloat(quickButtons.count - 1)
+        let fits = rowWidth <= bounds.width - 2 * (Self.dotsWidth + Self.horizontalInset)
+        var x = fits ? (bounds.width / 2 - rowWidth / 2).rounded() : Self.horizontalInset
         let capsuleHeight = min(34, height - 8)
         for (button, width) in zip(quickButtons, widths) {
             button.frame = CGRect(x: x, y: (height - capsuleHeight) / 2, width: min(width, available), height: capsuleHeight)
             x += button.frame.width + spacing
         }
-        quickScroll.contentSize = CGSize(width: x - spacing + Self.horizontalInset, height: height)
+        quickScroll.contentSize = fits ? quickScroll.bounds.size : CGSize(width: x - spacing + Self.horizontalInset, height: height)
     }
 
     /// Switches between suggestions and quick inserts, sliding in the direction of the swipe.

@@ -11,6 +11,10 @@ import UIKit
 /// - `-flykEmojiPanel YES`: opens the emoji panel.
 /// - `-flykSampleQuickInserts YES`: shows made-up quick inserts (not saved to settings).
 /// - `-flykQuickInsertStrip YES`: starts with the strip showing quick inserts.
+/// - `-flykPlaygroundTaps "<letters>"`: taps these letters' key centres once the keyboard is up,
+///   so there's a word in progress and suggestions showing. Each `>` swipes down once.
+/// - `-flykKeyScale <0.85…1.4>`, `-flykKeyStyle separate|joined|outlineFree` and
+///   `-flykLanguage en-NZ|ru-RU`: change the keys here and in the app without saving anything.
 struct PlaygroundView: View {
     /// `UserDefaults` keys set by launch arguments.
     static let launchKey = "flykPlayground"
@@ -18,6 +22,26 @@ struct PlaygroundView: View {
     static let emojiPanelKey = "flykEmojiPanel"
     static let sampleQuickInsertsKey = "flykSampleQuickInserts"
     static let quickInsertStripKey = "flykQuickInsertStrip"
+    static let tapsKey = "flykPlaygroundTaps"
+    static let keyScaleKey = "flykKeyScale"
+    static let keyStyleKey = "flykKeyStyle"
+    static let languageKey = "flykLanguage"
+
+    /// True when a launch argument overrides the key size, style or language.
+    static var hasAppearanceOverrides: Bool {
+        [keyScaleKey, keyStyleKey, languageKey].contains { UserDefaults.standard.object(forKey: $0) != nil }
+    }
+
+    /// Applies `-flykKeyScale`, `-flykKeyStyle` and `-flykLanguage`, if given. Never saved.
+    static func applyAppearanceOverrides(to settings: inout KeyboardSettings) {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: keyScaleKey) != nil { settings.keyScale = defaults.double(forKey: keyScaleKey) }
+        if let raw = defaults.string(forKey: keyStyleKey), let style = KeyStyle(rawValue: raw) { settings.keyStyle = style }
+        if let raw = defaults.string(forKey: languageKey), let language = KeyboardLanguage(rawValue: raw) {
+            settings.currentLanguage = language
+            if !settings.enabledLanguages.contains(language) { settings.enabledLanguages.append(language) }
+        }
+    }
 
     /// Obviously fake values, for screenshots.
     static let sampleQuickInserts = [
@@ -41,7 +65,8 @@ struct PlaygroundView: View {
                 initialText: UserDefaults.standard.string(forKey: Self.textKey) ?? "",
                 opensEmojiPanel: UserDefaults.standard.bool(forKey: Self.emojiPanelKey),
                 quickInserts: UserDefaults.standard.bool(forKey: Self.sampleQuickInsertsKey) ? Self.sampleQuickInserts : nil,
-                opensQuickInserts: UserDefaults.standard.bool(forKey: Self.quickInsertStripKey)
+                opensQuickInserts: UserDefaults.standard.bool(forKey: Self.quickInsertStripKey),
+                sampleTaps: UserDefaults.standard.string(forKey: Self.tapsKey) ?? ""
             )
             .padding(.horizontal, 14)
         }
@@ -57,6 +82,7 @@ private struct PlaygroundTextView: UIViewRepresentable {
     var opensEmojiPanel: Bool
     var quickInserts: [QuickInsert]?
     var opensQuickInserts: Bool
+    var sampleTaps: String
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -70,12 +96,22 @@ private struct PlaygroundTextView: UIViewRepresentable {
         textView.delegate = context.coordinator
         context.coordinator.attach(to: textView)
         context.coordinator.controller?.quickInsertsOverride = quickInserts
+        if PlaygroundView.hasAppearanceOverrides {
+            context.coordinator.controller?.settingsAdjustment = { PlaygroundView.applyAppearanceOverrides(to: &$0) }
+        }
         let opensEmojiPanel = opensEmojiPanel
         let opensQuickInserts = opensQuickInserts
+        let sampleTaps = sampleTaps
         DispatchQueue.main.async {
             textView.becomeFirstResponder()
             if opensEmojiPanel { context.coordinator.controller?.setEmojiPanel(visible: true) }
             if opensQuickInserts { context.coordinator.controller?.showQuickInserts() }
+        }
+        if !sampleTaps.isEmpty {
+            // After the keyboard has been laid out, so the taps land on real key frames.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                context.coordinator.controller?.tapKeyCentres(for: sampleTaps)
+            }
         }
         return textView
     }

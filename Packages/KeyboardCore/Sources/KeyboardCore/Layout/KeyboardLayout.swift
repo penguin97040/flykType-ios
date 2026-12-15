@@ -205,23 +205,29 @@ public enum LayoutProvider {
         ]
     }
 
+    /// The bottom row, built on the letter row above it: the page key sits under shift, the emoji
+    /// key under the first letter, the space bar spans whole letter keys, the full stop sits
+    /// under the last letter and return under backspace. Every edge lines up with an edge in the
+    /// row above (for every page, so the row doesn't move when the page changes).
     static func bottomRow(language: KeyboardLanguage, page: KeyboardPage, options: LayoutOptions, unitsWide: Double) -> KeyboardRow {
+        // The width of shift and backspace on the letters page.
+        let side: Double = language == .ruRU ? 1 : 1.5
         let pageKey: KeyDefinition = page == .letters
-            ? KeyDefinition(.page(.symbols), label: "123", width: 1.25)
-            : KeyDefinition(.page(.letters), label: language == .ruRU ? "АБВ" : "ABC", width: 1.25)
+            ? KeyDefinition(.page(.symbols), label: "123", width: side)
+            : KeyDefinition(.page(.letters), label: language == .ruRU ? "АБВ" : "ABC", width: side)
         let period = KeyDefinition(
-            .period, label: ".", width: 1.25,
+            .period, label: ".", width: 1,
             alternates: options.isURLOrEmailField ? urlPeriodAlternates : periodAlternates
         )
         var keys: [KeyDefinition] = [pageKey]
         if options.needsNextKeyboardKey {
             keys.append(KeyDefinition(.nextKeyboard, width: 1))
         }
-        keys.append(KeyDefinition(.emoji, width: 1.25))
+        keys.append(KeyDefinition(.emoji, width: 1))
+        let used = keys.reduce(0) { $0 + $1.width } + period.width + side
+        keys.append(KeyDefinition(.space, label: language.displayName, width: max(3, unitsWide - used)))
         keys.append(period)
-        keys.append(KeyDefinition(.returnKey, width: 1.25))
-        let used = keys.reduce(0) { $0 + $1.width }
-        keys.insert(KeyDefinition(.space, label: language.displayName, width: max(3, unitsWide - used)), at: keys.count - 2)
+        keys.append(KeyDefinition(.returnKey, width: side))
         return KeyboardRow(keys)
     }
 }

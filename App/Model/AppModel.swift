@@ -10,7 +10,16 @@ final class AppModel {
     var settings: KeyboardSettings {
         didSet {
             guard settings != oldValue, !isReloading else { return }
-            store.save(settings)
+            var toSave = settings
+            // Launch-argument overrides are for screenshots only: save what was stored before.
+            if PlaygroundView.hasAppearanceOverrides {
+                let stored = store.load()
+                toSave.keyScale = stored.keyScale
+                toSave.keyStyle = stored.keyStyle
+                toSave.currentLanguage = stored.currentLanguage
+                toSave.enabledLanguages = stored.enabledLanguages
+            }
+            store.save(toSave)
         }
     }
 
@@ -25,6 +34,7 @@ final class AppModel {
         var merged = stored
         // Keep the screenshot sample items, which are never saved.
         if UserDefaults.standard.bool(forKey: "flykSampleQuickInserts") { merged.quickInserts = settings.quickInserts }
+        PlaygroundView.applyAppearanceOverrides(to: &merged)
         settings = merged
         isReloading = false
     }
@@ -40,6 +50,8 @@ final class AppModel {
                 QuickInsert(label: "Mobile", text: "021 000 0000"),
             ]
         }
+        // `-flykKeyScale` and `-flykKeyStyle` change the key look without saving it.
+        PlaygroundView.applyAppearanceOverrides(to: &loaded)
         self.settings = loaded
     }
 

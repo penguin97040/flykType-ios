@@ -54,6 +54,21 @@ final class KeyboardController {
         var page: KeyboardPage
         var options: LayoutOptions
         var landscape: Bool
+        var keyScale: Double
+        var keyStyle: KeyStyle
+        var screenHeight: CGFloat?
+    }
+    /// The key scale in use after the screen-height cap; set with the layout.
+    private var effectiveKeyScale: CGFloat = 1
+    /// Adjusts settings after every load, without saving (the playground's launch arguments).
+    var settingsAdjustment: ((inout KeyboardSettings) -> Void)? {
+        didSet {
+            settings = settingsStore.load()
+            settingsAdjustment?(&settings)
+            engine.updateSettings(settings)
+            if engine.language != settings.currentLanguage { engine.setLanguage(settings.currentLanguage) }
+            refreshAppearance()
+        }
     }
 
     init(document: any TextDocument, host: KeyboardHost) {
@@ -71,6 +86,7 @@ final class KeyboardController {
         engine = TypingEngine(resources: resources, settings: settings)
         style = KeyboardStyle(settings: settings, isDark: false)
 
+        inputView.onWindowChange = { [weak self] in self?.refreshAppearance() }
         root.keyArea.delegate = self
         root.strip.onSelectSuggestion = { [weak self] index in self?.engine.selectSuggestion(at: index) }
         root.strip.onSelectEmoji = { [weak self] emoji in self?.insertEmoji(emoji) }
@@ -132,7 +148,8 @@ final class KeyboardController {
     }
 
     func reloadSettings() {
-        let latest = settingsStore.load()
+        var latest = settingsStore.load()
+        settingsAdjustment?(&latest)
         guard latest != settings else { return }
         let languageChanged = latest.currentLanguage != settings.currentLanguage
         settings = latest
@@ -181,22 +198,42 @@ final class KeyboardController {
             isURLOrEmailField: state.traits.isAddressField
         )
         let page = searchQuery != nil ? .letters : state.page
-        let key = LayoutKey(language: state.language, page: page, options: options, landscape: isLandscape)
-        guard key != layoutKey else { return }
+        let landscape = isLandscape
+        let key = LayoutKey(
+            language: state.language, page: page, options: options, landscape: landscape,
+            keyScale: settings.keyScale, keyStyle: settings.keyStyle, screenHeight: Self.screenHeight(of: inputView, landscape: landscape)
+        )
+        guard key != layoutKey else {
+            style.keyScale = effectiveKeyScale
+            return
+        }
         layoutKey = key
         let layout = LayoutProvider.layout(for: state.language, page: page, options: options)
         // Keep the height steady across pages: size it for the letters page.
         let letterRows = LayoutProvider.layout(for: state.language, page: .letters, options: options).rows.count
-        root.stripHeight = KeyboardMetrics.stripHeight(landscape: key.landscape)
-        root.keyArea.setLayout(layout, metrics: KeyboardMetrics.layoutMetrics(landscape: key.landscape))
-        let height = root.stripHeight + KeyboardMetrics.keyAreaHeight(rows: letterRows, landscape: key.landscape)
+        effectiveKeyScale = KeyboardMetrics.effectiveKeyScale(
+            key.keyScale, rows: letterRows, landscape: landscape, style: key.keyStyle, screenHeight: key.screenHeight
+        )
+        style.keyScale = effectiveKeyScale
+        root.stripHeight = KeyboardMetrics.stripHeight(landscape: landscape)
+        root.keyArea.setLayout(layout, metrics: KeyboardMetrics.layoutMetrics(landscape: landscape, style: key.keyStyle))
+        let height = root.stripHeight + KeyboardMetrics.keyAreaHeight(rows: letterRows, landscape: landscape, style: key.keyStyle, scale: effectiveKeyScale)
         inputView.setContentHeight(height)
     }
 
-    /// Total height for the current settings (portrait), for hosts that need it up front.
-    static func preferredHeight(for settings: KeyboardSettings, landscape: Bool = false) -> CGFloat {
+    /// The height of the screen the view is on, in the current orientation, if it is on one.
+    static func screenHeight(of view: UIView, landscape: Bool) -> CGFloat? {
+        guard let size = view.window?.windowScene?.screen.bounds.size, size.width > 0 else { return nil }
+        return landscape ? min(size.width, size.height) : max(size.width, size.height)
+    }
+
+    /// Total height for the given settings, for hosts that need it up front. The key scale is
+    /// capped for `screenHeight` when given.
+    static func preferredHeight(for settings: KeyboardSettings, landscape: Bool = false, screenHeight: CGFloat? = nil) -> CGFloat {
         let rows = LayoutProvider.layout(for: settings.currentLanguage, page: .letters, options: LayoutOptions(showNumberRow: settings.showNumberRow)).rows.count
-        return KeyboardMetrics.stripHeight(landscape: landscape) + KeyboardMetrics.keyAreaHeight(rows: rows, landscape: landscape)
+        let scale = KeyboardMetrics.effectiveKeyScale(settings.keyScale, rows: rows, landscape: landscape, style: settings.keyStyle, screenHeight: screenHeight)
+        return KeyboardMetrics.stripHeight(landscape: landscape)
+            + KeyboardMetrics.keyAreaHeight(rows: rows, landscape: landscape, style: settings.keyStyle, scale: scale)
     }
 
     // MARK: Feedback
@@ -212,6 +249,31 @@ final class KeyboardController {
         }
         if settings.keyClickSound, feedback == .keyTap || feedback == .delete {
             UIDevice.current.playInputClick()
+        }
+    }
+
+    /// Taps the centre of each letter's key in turn, for screenshots of a word in progress.
+    /// A `>` swipes down to the next suggestion instead. Waits (up to about five seconds) for
+    /// the keys to be laid out first.
+    func tapKeyCentres(for letters: String, attempts: Int = 25) {
+        guard !root.keyArea.frames.isEmpty else {
+            guard attempts > 0 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                self?.tapKeyCentres(for: letters, attempts: attempts - 1)
+            }
+            return
+        }
+        for letter in letters {
+            if letter == ">" {
+                engine.swipe(.down)
+                continue
+            }
+            let wanted = String(letter).lowercased()
+            guard let key = root.keyArea.frames.first(where: { frame in
+                if case .character(let c) = frame.key.kind { return c == wanted }
+                return false
+            }) else { continue }
+            engine.tap(at: key.centre)
         }
     }
 

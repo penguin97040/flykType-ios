@@ -71,6 +71,10 @@ struct KeyboardStyle {
     var functionKeyPressed: UIColor
     var isDark: Bool
     var font: KeyboardFont
+    var keyStyle: KeyStyle
+    /// The key scale in use, after any cap for the screen height (see `KeyboardMetrics`).
+    /// Labels and symbols are sized by it.
+    var keyScale: CGFloat
 
     init(settings: KeyboardSettings, isDark: Bool) {
         let palette = settings.theme.palette(dark: isDark)
@@ -85,7 +89,15 @@ struct KeyboardStyle {
         functionKeyPressed = Self.blend(palette.functionKey.uiColor, with: palette.key.uiColor, amount: 0.75)
         self.isDark = isDark
         font = settings.font
+        keyStyle = settings.keyStyle
+        keyScale = CGFloat(settings.keyScale)
     }
+
+    /// A letter label's point size.
+    var letterSize: CGFloat { 23 * keyScale }
+
+    /// Sizes for function-key symbols and small labels, which grow more gently than letters.
+    func functionSize(_ base: CGFloat) -> CGFloat { base * (1 + (keyScale - 1) * 0.6) }
 
     /// Whether to use the dark palette, given the setting and what the host asks for.
     static func isDark(_ appearance: AppearanceMode, hostIsDark: Bool) -> Bool {
@@ -117,19 +129,39 @@ struct KeyboardStyle {
 /// Sizes shared by the keyboard's parts.
 enum KeyboardMetrics {
     static func stripHeight(landscape: Bool) -> CGFloat { landscape ? 36 : 44 }
-    static func rowPitch(landscape: Bool) -> CGFloat { landscape ? 40 : 54 }
+    /// Row height (key plus the gap below it) at a key scale of 1.
+    static func baseRowPitch(landscape: Bool) -> CGFloat { landscape ? 40 : 54 }
     static let keyCornerRadius: CGFloat = 7
+    /// The most of the screen's height the whole keyboard may take.
+    static func maximumHeightFraction(landscape: Bool) -> CGFloat { landscape ? 0.55 : 0.48 }
 
-    /// Layout spacing for the key area. Landscape keys sit closer together.
-    static func layoutMetrics(landscape: Bool) -> LayoutMetrics {
-        landscape
+    /// Layout spacing for the key area. Landscape keys sit closer together; joined keys have
+    /// no gaps at all. Touch areas tile the key area in every case.
+    static func layoutMetrics(landscape: Bool, style: KeyStyle = .separate) -> LayoutMetrics {
+        if style == .joined {
+            return LayoutMetrics(horizontalGap: 0, verticalGap: 0, edgeInsets: 0, topInset: 0, bottomInset: 0)
+        }
+        return landscape
             ? LayoutMetrics(horizontalGap: 6, verticalGap: 7, edgeInsets: 3, topInset: 4, bottomInset: 3)
             : LayoutMetrics(horizontalGap: 6, verticalGap: 10, edgeInsets: 3, topInset: 6, bottomInset: 4)
     }
 
-    /// Height of the key area for this many rows.
-    static func keyAreaHeight(rows: Int, landscape: Bool) -> CGFloat {
-        let m = layoutMetrics(landscape: landscape)
-        return CGFloat(rows) * rowPitch(landscape: landscape) + m.topInset + m.bottomInset
+    /// The key scale to draw with: the user's setting, reduced if the keyboard would otherwise
+    /// be taller than its share of the screen. With no screen height known, the setting as is.
+    static func effectiveKeyScale(_ scale: Double, rows: Int, landscape: Bool, style: KeyStyle, screenHeight: CGFloat?) -> CGFloat {
+        let requested = CGFloat(KeyboardSettings.clampedKeyScale(scale))
+        guard let screenHeight, screenHeight > 0, rows > 0 else { return requested }
+        let m = layoutMetrics(landscape: landscape, style: style)
+        let limit = screenHeight * maximumHeightFraction(landscape: landscape)
+        let forRows = limit - stripHeight(landscape: landscape) - m.topInset - m.bottomInset
+        let largest = forRows / (CGFloat(rows) * baseRowPitch(landscape: landscape))
+        return max(0.5, min(requested, largest))
+    }
+
+    /// Height of the key area for this many rows at an (effective) key scale.
+    static func keyAreaHeight(rows: Int, landscape: Bool, style: KeyStyle, scale: CGFloat) -> CGFloat {
+        let m = layoutMetrics(landscape: landscape, style: style)
+        // Whole points, so rows don't drift onto half pixels as the scale changes.
+        return (CGFloat(rows) * baseRowPitch(landscape: landscape) * scale).rounded() + m.topInset + m.bottomInset
     }
 }

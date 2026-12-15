@@ -44,6 +44,8 @@ final class KeyAreaView: UIView {
     /// Makes the key area non-interactive, for the settings preview.
     var isStatic = false
 
+    /// Hairlines between keys, for the Joined key style.
+    private let dividers = CAShapeLayer()
     private let inkView = UIView()
     private var inkLayers: [CAShapeLayer] = []
     private lazy var popupView = KeyPopupView()
@@ -88,6 +90,8 @@ final class KeyAreaView: UIView {
         isExclusiveTouch = false
         inkView.isUserInteractionEnabled = false
         addSubview(inkView)
+        dividers.fillColor = nil
+        dividers.actions = ["path": NSNull(), "strokeColor": NSNull(), "lineWidth": NSNull()]
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -104,10 +108,13 @@ final class KeyAreaView: UIView {
 
     func apply(state: TypingState, style: KeyboardStyle) {
         let languageChanged = state.language != self.state.language
+        let styleChanged = self.style?.keyStyle != style.keyStyle
         self.state = state
         self.style = style
         backgroundColor = .clear
+        if styleChanged { placeKeyViews() }
         refreshKeys()
+        updateDividers()
         if languageChanged, case .languageChanged? = state.notice,
            let space = keyViews.first(where: { $0.definition?.kind == .space }) {
             space.crossFadeLabel(animated: animatesInk)
@@ -132,11 +139,27 @@ final class KeyAreaView: UIView {
         while keyViews.count > frames.count {
             keyViews.removeLast().removeFromSuperview()
         }
-        for (view, frame) in zip(keyViews, frames) {
-            view.frame = frame.frame
-        }
+        placeKeyViews()
         refreshKeys()
+        updateDividers()
         delegate?.keyArea(self, didUpdate: frames)
+    }
+
+    /// What a key's cap covers. Joined caps fill the key's whole touch area, so rows narrower
+    /// than the keyboard (such as a–l) reach the edges with no board showing; other styles draw
+    /// the key's own frame.
+    private func capRect(for key: KeyFrame) -> CGRect {
+        style?.keyStyle == .joined ? key.hitFrame : key.frame
+    }
+
+    /// Sizes the caps and keeps each label centred on the key's own frame, which is where the
+    /// autocorrect expects fingers to aim.
+    private func placeKeyViews() {
+        for (view, key) in zip(keyViews, frames) {
+            let cap = capRect(for: key)
+            view.frame = cap
+            view.contentRect = key.frame.offsetBy(dx: -cap.minX, dy: -cap.minY)
+        }
     }
 
     private func refreshKeys() {
@@ -144,6 +167,45 @@ final class KeyAreaView: UIView {
         for (view, frame) in zip(keyViews, frames) {
             view.configure(frame.key, state: state, style: style, dimLetters: isInCursorMode)
         }
+    }
+
+    /// Draws a one-pixel line along every edge where two joined keys meet, snapped to the
+    /// pixel grid so the lines stay crisp. Hidden for the other styles.
+    private func updateDividers() {
+        guard let style, style.keyStyle == .joined, !frames.isEmpty else {
+            dividers.removeFromSuperlayer()
+            return
+        }
+        // Re-inserted each time so keys added since stay underneath.
+        layer.insertSublayer(dividers, below: inkView.layer)
+        let scale = max(traitCollection.displayScale, 1)
+        let pixel = 1 / scale
+        // The line fills the one pixel just after the shared edge, rounded to the pixel grid.
+        func snap(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale + pixel / 2 }
+        let path = UIBezierPath()
+        let rows = Dictionary(grouping: frames, by: \.row)
+        for (row, keys) in rows {
+            let sorted = keys.sorted { $0.column < $1.column }
+            let caps = sorted.map(capRect(for:))
+            for (a, b) in zip(caps, caps.dropFirst()) where abs(a.maxX - b.minX) < 0.5 {
+                let x = snap(a.maxX)
+                path.move(to: CGPoint(x: x, y: a.minY))
+                path.addLine(to: CGPoint(x: x, y: a.maxY))
+            }
+            // Along the top of this row, wherever a key of the row above sits over it.
+            guard let above = rows[row - 1]?.map(capRect(for:)), let first = caps.first, let last = caps.last else { continue }
+            let y = snap(first.minY)
+            let left = max(first.minX, above.map(\.minX).min() ?? 0)
+            let right = min(last.maxX, above.map(\.maxX).max() ?? 0)
+            if right > left {
+                path.move(to: CGPoint(x: left, y: y))
+                path.addLine(to: CGPoint(x: right, y: y))
+            }
+        }
+        dividers.frame = bounds
+        dividers.path = path.cgPath
+        dividers.lineWidth = pixel
+        dividers.strokeColor = style.board.cgColor
     }
 
     private func keyView(for key: KeyFrame) -> KeyCapView? {

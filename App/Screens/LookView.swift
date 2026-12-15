@@ -25,6 +25,8 @@ struct LookView: View {
                     customColours
                 }
 
+                keys
+
                 Section {
                     ForEach(KeyboardFont.allCases, id: \.self) { font in
                         Button {
@@ -70,7 +72,7 @@ struct LookView: View {
 
     private var previewPanel: some View {
         VStack(spacing: 10) {
-            KeyboardPreview(settings: model.settings, colourScheme: scheme)
+            KeyboardPreview(settings: model.settings, colourScheme: scheme, maximumHeight: Self.previewMaximumHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .accessibilityLabel("Keyboard preview")
             Picker("Preview", selection: Binding(get: { scheme }, set: { previewScheme = $0 })) {
@@ -82,6 +84,53 @@ struct LookView: View {
         .padding(.horizontal)
         .padding(.vertical, 10)
         .background(.bar)
+    }
+
+    /// Larger keyboards are shown shrunk to this height, so the settings below keep their room.
+    static let previewMaximumHeight: CGFloat = 270
+
+    // MARK: Keys
+
+    private var keyScalePercent: Int { Int((model.settings.keyScale * 100).rounded()) }
+    private var keySizePreset: KeySizePreset? { KeySizePreset.matching(model.settings.keyScale) }
+
+    private var keys: some View {
+        @Bindable var model = model
+        return Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Key size")
+                    Spacer()
+                    Text(keySizePreset == nil ? "Custom · \(keyScalePercent)%" : "\(keyScalePercent)%")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 6) {
+                    ForEach(KeySizePreset.allCases) { preset in
+                        SizeChip(preset: preset, selected: keySizePreset == preset) {
+                            model.settings.keyScale = preset.scale
+                        }
+                    }
+                }
+                Slider(value: $model.settings.keyScale, in: KeyboardSettings.keyScaleRange, step: 0.05) {
+                    Text("Key size")
+                } minimumValueLabel: {
+                    Image(systemName: "textformat.size.smaller").accessibilityHidden(true)
+                } maximumValueLabel: {
+                    Image(systemName: "textformat.size.larger").accessibilityHidden(true)
+                }
+                .accessibilityValue(keySizePreset.map { "\($0.displayName), \(keyScalePercent) percent" } ?? "Custom, \(keyScalePercent) percent")
+            }
+            .padding(.vertical, 4)
+            Picker("Key style", selection: $model.settings.keyStyle) {
+                ForEach(KeyStyle.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }
+            .pickerStyle(.segmented)
+        } header: {
+            SectionTitle("Keys")
+        } footer: {
+            Text("Bigger keys make the keyboard taller, never wider. It stops growing before it covers half the screen.")
+        }
     }
 
     // MARK: Swatches
@@ -150,6 +199,40 @@ private struct ContrastWarning: View {
         } icon: {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
         }
+    }
+}
+
+/// One named key size. All five share the row's width equally.
+private struct SizeChip: View {
+    let preset: KeySizePreset
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 1) {
+                Text(preset.displayName)
+                    .font(.geist(.caption, weight: selected ? .semiBold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Text("\(Int((preset.scale * 100).rounded()))%")
+                    .font(.custom(KeyboardFont.geistSans.postScriptName(weight: .regular), size: 11, relativeTo: .caption2))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(selected ? Color.primary : Color.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .padding(.horizontal, 2)
+            .background(selected ? AnyShapeStyle(.tint.opacity(0.16)) : AnyShapeStyle(.fill.quaternary), in: .rect(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear), lineWidth: 1.5)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(preset.displayName), \(Int((preset.scale * 100).rounded())) percent")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

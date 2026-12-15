@@ -25,6 +25,15 @@ final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
 
     var enableInputClicksWhenVisible: Bool { true }
 
+    /// Called when the view moves to a window (or off one), so the height cap can use the
+    /// screen's size.
+    var onWindowChange: (() -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onWindowChange?()
+    }
+
     private var contentHeight: CGFloat = 0
 
     /// Sets the height of the strip and keys. Any bottom safe area inside this view (the home
