@@ -1,0 +1,6 @@
+// Copy to Config/Local.xcconfig (ignored by Git) and fill in.
+// Your Team ID is in the Apple Developer portal under Membership details.
+DEVELOPMENT_TEAM = YOURTEAMID
+// Only change these if the default bundle ID is already taken.
+// FLYK_BUNDLE_ID = app.flyktype.ios
+// FLYK_APP_GROUP = group.app.flyktype.shared

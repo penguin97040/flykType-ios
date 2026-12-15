@@ -1,0 +1,115 @@
+# flykType architecture
+
+flykType is a gesture-driven iOS keyboard: you tap roughly where letters are and the spatial autocorrect works out the word, then swipe to accept, delete or change it. It is an original, clean-room implementation. No code, artwork, data or text from any other keyboard is used.
+
+## Parts
+
+| Path | What it is |
+|---|---|
+| `Packages/KeyboardCore` | Swift package with all logic that doesn't need UIKit: layouts, key geometry, gesture classification, dictionaries, the spatial decoder, the typing engine, emoji data and settings. Tested with `swift test` on the Mac. |
+| `Keyboard/` | The keyboard extension (UIKit). Draws keys, turns touches into gestures and passes them to the typing engine. |
+| `App/` | The container app (SwiftUI): setup guide, settings, colours and font, learned words. |
+| `Assets/` | Bundled into both the app and the extension: `Dictionaries/`, `Emoji/`, `Fonts/`, `Licences/`. (A top-level folder named `Resources` breaks iOS bundles, so it is `Assets`.) |
+| `Tools/` | Python scripts that build the dictionary and emoji files from open data. Run by hand, not at build time; their output is committed. |
+| `project.yml` | XcodeGen spec. `FlykType.xcodeproj` is generated and not committed. |
+
+## Gestures
+
+Swipes are made anywhere over the letter keys. A touch is a **tap** if it moves less than about 18 pt and lasts less than 350 ms; otherwise a movement of 30 pt or more in one clear direction is a **swipe**.
+
+| Gesture | Effect |
+|---|---|
+| Tap a letter area | Adds a tap point to the current word. The word shown is the decoder's best guess. |
+| Swipe right | Accepts the current suggestion and adds a space. With no word in progress, adds a space. |
+| Swipe left | Deletes the word in progress; with none, deletes the previous word (and the space before it). Each further swipe deletes one more word. |
+| Swipe down | Next suggestion (replaces the word in the text). After punctuation, cycles through common punctuation. |
+| Swipe up | Previous suggestion. When the selection is already on the exact letters typed (the leftmost item), swipe up **adds that word to the user dictionary**, or **removes it** if the user added it before. |
+| Quick swipe on the space bar | Switches language (left or right through `enabledLanguages`). |
+| Touch and hold the space bar, then drag | Moves the cursor one character per ~9 pt of drag. |
+| Long-press a key | Shows its alternates (for example ā ē ī ō ū, ё, ъ). |
+| Double-tap space | Types ". " when enabled. |
+
+### URLs, emails and full stops
+
+Typing a full stop must not break web addresses or email addresses.
+
+- In URL, email and web-search fields (`UIKeyboardType.URL`, `.emailAddress`, `.webSearch`), and whenever autocorrect is off for the field: no autocorrect, no auto-space, no auto-capitalising, and the full stop is typed as is.
+- In ordinary fields, a full stop tapped **inside** a token (no space before it) keeps the token as typed and does not add a space or commit an autocorrection. So do `@`, `/` and `:`. A token that looks like an address (contains `://`, `www.`, `@`, or a dot followed by letters) is never autocorrected.
+- Long-press on the full stop key in URL and email fields offers `.co.nz`, `.nz`, `.com` and similar.
+
+## Data formats
+
+### Dictionary file (`.fkd`, little-endian, version 1)
+
+One file per language, `Assets/Dictionaries/<language>.fkd` (`en-NZ.fkd`, `ru-RU.fkd`). It is designed to be memory-mapped, so the keyboard opens it with no parsing. A keyboard extension is killed above roughly 60 MB of memory.
+
+**Key form:** the word lowercased, with diacritics folded to the base key (`ā→a`, `é→e`, `ё→е`, `ъ→ь`), and apostrophes and hyphens removed (`don't→dont`, `whānau→whanau`). Only letters on that language's layout remain. Words whose key form contains other characters are left out.
+
+```
+Header, 64 bytes
+  0   4  magic "FKD1"
+  4   4  u32 version = 1
+  8   4  u32 wordCount
+ 12   4  u32 maxKeyLength          (in Unicode scalars)
+ 16   4  u32 lengthIndexOffset
+ 20   4  u32 entriesOffset
+ 24   4  u32 sortedIndexOffset
+ 28   4  u32 stringPoolOffset
+ 32   4  u32 stringPoolSize
+ 36  16  locale, UTF-8, zero-padded ("en-NZ")
+ 52  12  reserved, zero
+
+Length index: (maxKeyLength + 1) × { u32 firstEntry, u32 count }
+  Entries are grouped by key-form length. Within a length, highest frequency first.
+
+Entries: wordCount × 12 bytes
+  u32 displayOffset   into the string pool (UTF-8, as shown to the user: "don't", "Māori")
+  u32 keyOffset       into the string pool (UTF-8 key form: "dont", "maori")
+  u8  displayLength   bytes
+  u8  keyLength       bytes
+  u8  frequency       0–255, logarithmic; 255 = most common
+  u8  flags           bit 0: has capital letters in display form (proper noun or acronym)
+                      bit 1: offensive; only offered when it is an exact match of the taps
+                      bit 2: NZ-specific addition
+
+Sorted index: wordCount × u32 entry numbers, ordered by key-form bytes then frequency (desc),
+  for binary-search lookup of exact key forms.
+
+String pool: UTF-8 bytes.
+```
+
+Several entries may share a key form (`dont` → "dont", "don't"; `maori` → "Māori"). Frequency for a given word is the number of times in a large corpus mapped to `round(255 × log(count) / log(maxCount))`, minimum 1.
+
+### User dictionary
+
+Learned and user-added words, per language, as JSON in the App Group container: `UserDictionary/<language>.json` → `{"version":1,"words":{"<display form>":{"added":bool,"blocked":bool,"uses":int,"lastUsed":<unix seconds>}}}`. `added` words are suggested even if missing from the bundled dictionary; `blocked` words are never suggested. Both the app and the keyboard read and write it, with file coordination.
+
+### Emoji file (`Assets/Emoji/emoji.json`)
+
+```json
+{
+  "emojiVersion": "17.0",
+  "groups": [
+    {
+      "id": "smileys_emotion",
+      "name": {"en": "Smileys & emotion", "ru": "Смайлики и эмоции"},
+      "emojis": [
+        {"e": "😀", "v": "1.0", "n": "grinning face",
+         "k": {"en": ["face", "grin"], "ru": ["лицо", "улыбка"]},
+         "t": true}
+      ]
+    }
+  ]
+}
+```
+
+`e` is the fully-qualified sequence, `v` the emoji version it arrived in, `n` the CLDR short name, `k` search keywords per language and `t` whether it takes skin tones (`"t": true` → the keyboard builds the five toned variants with U+1F3FB–U+1F3FF). The keyboard hides any emoji the system font cannot draw, so newer emojis appear by themselves as iOS adds them. Recently used emojis are kept in the App Group container.
+
+## Typing engine contract (KeyboardCore)
+
+The extension talks to the engine through these types (exact names in the source):
+
+- `TextDocument` protocol: mirrors the parts of `UITextDocumentProxy` the engine needs (`documentContextBeforeInput`, `documentContextAfterInput`, `insertText`, `deleteBackward`, `adjustTextPosition`) plus field traits (keyboard type, autocorrect and autocapitalisation types, return key type). The extension adapts the real proxy; tests use an in-memory document.
+- `TypingEngine`: takes key frames (`LayoutGeometry`), taps, key actions and gestures, edits the `TextDocument`, and publishes a `TypingState` (suggestions, selected index, shift state, current page and language) for the view to draw.
+- `GestureClassifier`: turns raw touch samples into taps, swipes, long-presses and space-bar gestures. Pure and tested.
+- `SpatialDecoder`: scores dictionary words against tap positions using key-centre distance (Gaussian), word frequency, the user dictionary and a small allowance for an extra or missing tap.

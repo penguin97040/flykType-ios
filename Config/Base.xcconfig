@@ -1,0 +1,13 @@
+// Shared build settings. Personal values (team ID, a different bundle ID)
+// go in Config/Local.xcconfig, which is ignored by Git.
+FLYK_BUNDLE_ID = app.flyktype.ios
+FLYK_APP_GROUP = group.app.flyktype.shared
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+SWIFT_VERSION = 6.0
+IPHONEOS_DEPLOYMENT_TARGET = 26.0
+TARGETED_DEVICE_FAMILY = 1
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+
+#include? "Local.xcconfig"
