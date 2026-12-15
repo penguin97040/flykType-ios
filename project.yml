@@ -15,6 +15,7 @@ targets:
     platform: iOS
     sources:
       - path: App
+      - path: Shared
       - path: Assets
         type: folder
         buildPhase: resources
@@ -35,6 +36,7 @@ targets:
     platform: iOS
     sources:
       - path: Keyboard
+      - path: Shared
       - path: Assets
         type: folder
         buildPhase: resources
