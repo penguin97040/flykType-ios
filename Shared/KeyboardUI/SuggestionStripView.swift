@@ -397,8 +397,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             displayTime = 1.2
         case .saveFailed:
             noticeLabel.text = russian
-                ? "Не удалось сохранить — включите полный доступ"
-                : "Couldn't save — turn on Full Access"
+                ? "Не удалось сохранить слово"
+                : "Couldn't save that word"
             symbolName = "exclamationmark.circle.fill"
             displayTime = 2.4
         }

@@ -9,6 +9,8 @@ final class WordsModel {
     private(set) var added: [UserDictionary.Item] = []
     private(set) var learned: [UserDictionary.Item] = []
     private(set) var blocked: [UserDictionary.Item] = []
+    /// Set when the word file can't be used, so changes aren't being saved.
+    private(set) var problem: UserDictionary.FileProblem?
 
     @ObservationIgnored private let folder: URL
     @ObservationIgnored private var dictionaries: [KeyboardLanguage: UserDictionary] = [:]
@@ -30,6 +32,7 @@ final class WordsModel {
     func reload() {
         let d = dictionary
         d.reload()
+        problem = d.fileProblem
         let items = d.items()
         blocked = items.filter { $0.info.blocked }
         added = items.filter { $0.info.added && !$0.info.blocked }

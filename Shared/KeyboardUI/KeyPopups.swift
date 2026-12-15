@@ -78,6 +78,7 @@ final class AlternatesBubbleView: UIView {
         self.alternates = alternates
         self.style = style
         selectedIndex = 0
+        anchorX = nil
         backgroundColor = style.key
         layer.borderColor = style.accent.withAlphaComponent(0.55).cgColor
         layer.shadowColor = UIColor.black.cgColor
@@ -115,11 +116,18 @@ final class AlternatesBubbleView: UIView {
         updateSelection()
     }
 
-    /// Picks the alternate under `x` (in the overlay's coordinates).
+    /// Where the finger was when tracking began. Selection follows how far the finger has moved
+    /// from here, so the first item stays chosen until the finger slides, even when the bubble
+    /// had to be shifted to fit at the screen edge.
+    private var anchorX: CGFloat?
+
+    /// Picks the alternate the finger has slid to (`x` in the overlay's coordinates).
     func track(x: CGFloat) {
         guard !alternates.isEmpty else { return }
-        let local = x - frame.minX - 4
-        let index = min(max(Int(local / cellWidth), 0), alternates.count - 1)
+        guard let anchorX else { anchorX = x; return }
+        let moved = x - anchorX
+        let steps = moved < cellWidth / 2 ? 0 : Int((moved + cellWidth / 2) / cellWidth)
+        let index = min(max(steps, 0), alternates.count - 1)
         if index != selectedIndex {
             selectedIndex = index
             updateSelection()

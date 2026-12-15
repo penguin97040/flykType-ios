@@ -46,6 +46,13 @@ struct WordsView: View {
                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             }
 
+            if let problem = words.problem {
+                Section {
+                    Label(Self.message(for: problem), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+            }
+
             Section {
                 HStack {
                     TextField("New word", text: $newWord)
@@ -128,5 +135,14 @@ struct WordsView: View {
     private func addWord(_ words: WordsModel) {
         words.add(newWord)
         newWord = ""
+    }
+
+    static func message(for problem: UserDictionary.FileProblem) -> String {
+        switch problem {
+        case .unreadable:
+            "The word list for this language can't be read, so changes here aren't being saved. Your words on file are left as they are."
+        case .newerVersion:
+            "The word list was saved by a newer version of flykType. Update the app to change it; nothing here is being saved."
+        }
     }
 }

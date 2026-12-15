@@ -9,15 +9,24 @@ final class AppModel {
 
     var settings: KeyboardSettings {
         didSet {
-            guard settings != oldValue else { return }
-            var saved = settings
-            // The keyboard saves the language picked on its space bar; don't put back an old one.
-            if settings.currentLanguage == oldValue.currentLanguage {
-                let stored = store.load().currentLanguage
-                if saved.enabledLanguages.contains(stored) { saved.currentLanguage = stored }
-            }
-            store.save(saved)
+            guard settings != oldValue, !isReloading else { return }
+            store.save(settings)
         }
+    }
+
+    @ObservationIgnored private var isReloading = false
+
+    /// Picks up changes the keyboard saved (such as the language chosen on the space bar).
+    /// Called whenever the app comes to the front, so the app never writes back stale values.
+    func reloadFromStore() {
+        let stored = store.load()
+        guard stored != settings else { return }
+        isReloading = true
+        var merged = stored
+        // Keep the screenshot sample items, which are never saved.
+        if UserDefaults.standard.bool(forKey: "flykSampleQuickInserts") { merged.quickInserts = settings.quickInserts }
+        settings = merged
+        isReloading = false
     }
 
     init() {

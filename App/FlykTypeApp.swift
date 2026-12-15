@@ -8,6 +8,7 @@ enum AppTab: String, Hashable {
 @main
 struct FlykTypeApp: App {
     @State private var model = AppModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         GeistSetup.prepare()
@@ -17,6 +18,9 @@ struct FlykTypeApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { model.reloadFromStore() }
         }
     }
 }

@@ -295,9 +295,18 @@ public final class UserDictionary: @unchecked Sendable {
 
     private var timestamp: Int { Int(now().timeIntervalSince1970) }
 
+    /// Most unsaved changes kept while the file can't be written. Beyond this, the oldest
+    /// usage counts are dropped first; explicit adds, removes and blocks are kept.
+    static let maximumPending = 2000
+
     private func mutate(_ op: Operation) {
         lock.withLock {
             pending.append(op)
+            if pending.count > Self.maximumPending, let oldestUse = pending.firstIndex(where: {
+                if case .use = $0 { true } else { false }
+            }) {
+                pending.remove(at: oldestUse)
+            }
             Self.apply(op, to: &words)
             revisionCounter += 1
         }
