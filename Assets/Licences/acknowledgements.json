@@ -1,0 +1,37 @@
+[
+  {
+    "name": "Geist and Geist Mono",
+    "use": "Keyboard and app typefaces",
+    "licence": "SIL Open Font License 1.1",
+    "url": "https://github.com/vercel/geist-font",
+    "file": "Geist-OFL.txt"
+  },
+  {
+    "name": "SCOWL (Spell Checker Oriented Word Lists)",
+    "use": "English (New Zealand) word list, from the Australian and British variant lists",
+    "licence": "SCOWL licence (permissive, MIT-style)",
+    "url": "https://wordlist.aspell.net",
+    "file": "SCOWL.txt"
+  },
+  {
+    "name": "Russian spelling dictionary (ru_RU) by Alexander I. Lebedev",
+    "use": "Russian word forms",
+    "licence": "BSD-style licence",
+    "url": "https://github.com/LibreOffice/dictionaries",
+    "file": "Russian-hunspell-BSD.txt"
+  },
+  {
+    "name": "FrequencyWords by Hermit Dave (OpenSubtitles)",
+    "use": "Word frequencies for English and Russian",
+    "licence": "Creative Commons Attribution-ShareAlike 4.0",
+    "url": "https://github.com/hermitdave/FrequencyWords",
+    "file": "FrequencyWords-CC-BY-SA-4.0.txt"
+  },
+  {
+    "name": "Unicode emoji data and CLDR annotations",
+    "use": "Emoji list, names and search keywords in English and Russian",
+    "licence": "Unicode License v3",
+    "url": "https://unicode.org/emoji/",
+    "file": "Unicode-License-v3.txt"
+  }
+]

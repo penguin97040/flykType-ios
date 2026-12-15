@@ -1,0 +1,32 @@
+# Russian words spelled with е that are real words in their own right, with a
+# different ё twin (все/всё, чем/чём). Both forms are kept in the dictionary.
+# For every other е/ё pair only the ё form is kept, so typing "еще" gives "ещё".
+# One lowercase word per line.
+все
+всем
+чем
+нем
+небо
+лет
+осел
+слез
+сел
+мел
+полет
+берет
+поем
+
+жены
+звезды
+сестры
+слезы
+колеса
+ведра
+весла
+гнезда
+стекла
+зерна
+ребра
+села
+сел
+стек
