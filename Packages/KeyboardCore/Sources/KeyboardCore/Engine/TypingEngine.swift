@@ -302,6 +302,21 @@ public final class TypingEngine {
         publish()
     }
 
+    /// Types a saved quick insert (an email address, phone number and so on) exactly as stored,
+    /// accepting the word in progress first. No autocorrect or auto-space is applied to it.
+    public func insertQuickInsert(_ text: String) {
+        guard !text.isEmpty else { return }
+        lastSpaceTap = nil
+        onFeedback?(.gesture)
+        if word != nil { commitWord(trailingSpace: true) }
+        live = nil
+        livePunctuation = nil
+        document?.insertText(text)
+        autoSpace = false
+        afterEdit()
+        publish()
+    }
+
     public func space() {
         let now = clock()
         onFeedback?(.keyTap)

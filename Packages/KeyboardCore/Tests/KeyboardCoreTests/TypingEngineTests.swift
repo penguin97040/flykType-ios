@@ -235,6 +235,15 @@ import Testing
         #expect(h.text == "so the 😀")
     }
 
+    @Test func quickInsertIsTypedExactlyAfterAcceptingTheWord() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge")
+        h.engine.insertQuickInsert("Someone@Example.co.nz")
+        #expect(h.text == "so the Someone@Example.co.nz")
+        h.engine.space()
+        #expect(h.text == "so the Someone@Example.co.nz ")
+    }
+
     @Test func returnKeyAcceptsTheWordAndCapitalisesTheNextLine() {
         let h = EngineHarness(text: "so ")
         h.type("tge")

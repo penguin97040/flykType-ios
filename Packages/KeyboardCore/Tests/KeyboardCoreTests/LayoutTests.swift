@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Testing
 @testable import KeyboardCore
 
@@ -35,5 +36,31 @@ import Testing
                 }
             }
         }
+    }
+}
+
+@Suite struct SettingsTests {
+    @Test func olderSettingsWithoutNewKeysStillLoad() throws {
+        let old = #"{"enabledLanguages":["ru-RU"],"themeID":"harbour","autocorrect":false}"#
+        let settings = try JSONDecoder().decode(KeyboardSettings.self, from: Data(old.utf8))
+        #expect(settings.enabledLanguages == [.ruRU])
+        #expect(settings.themeID == "harbour")
+        #expect(settings.autocorrect == false)
+        #expect(settings.quickInserts.isEmpty)
+        #expect(settings.font == .geistSans)
+    }
+
+    @Test func quickInsertsRoundTrip() throws {
+        var settings = KeyboardSettings()
+        settings.quickInserts = [QuickInsert(label: "Email", text: "someone@example.co.nz")]
+        let data = try JSONEncoder().encode(settings)
+        let back = try JSONDecoder().decode(KeyboardSettings.self, from: data)
+        #expect(back == settings)
+    }
+
+    @Test func unknownLanguageIsIgnored() throws {
+        let json = #"{"enabledLanguages":["xx-XX","en-NZ"]}"#
+        let settings = try JSONDecoder().decode(KeyboardSettings.self, from: Data(json.utf8))
+        #expect(settings.enabledLanguages == [.enNZ])
     }
 }

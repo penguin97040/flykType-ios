@@ -26,12 +26,63 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
     public var keyPopups = true
     /// Words the keyboard has learned. Off stops it learning new words.
     public var learnNewWords = true
+    /// Saved text (email address, phone number and so on) offered by swiping on the suggestion strip.
+    /// Stored only on the device, in the App Group.
+    public var quickInserts: [QuickInsert] = []
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case enabledLanguages, currentLanguage, showNumberRow, appearance, themeID, customTheme, font
+        case autocorrect, autoCapitalise, doubleSpaceFullStop, hapticFeedback, keyClickSound, keyPopups
+        case learnNewWords, quickInserts
+    }
+
+    /// Missing or unreadable values fall back to their defaults, so settings saved by an
+    /// older version keep working after new settings are added.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
+            (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback
+        }
+        let d = KeyboardSettings()
+        let languages = (try? c.decodeIfPresent([String].self, forKey: .enabledLanguages))?
+            .compactMap(KeyboardLanguage.init(rawValue:)) ?? d.enabledLanguages
+        enabledLanguages = languages.isEmpty ? d.enabledLanguages : languages
+        currentLanguage = value(.currentLanguage, d.currentLanguage)
+        showNumberRow = value(.showNumberRow, d.showNumberRow)
+        appearance = value(.appearance, d.appearance)
+        themeID = value(.themeID, d.themeID)
+        customTheme = value(.customTheme, d.customTheme)
+        font = value(.font, d.font)
+        autocorrect = value(.autocorrect, d.autocorrect)
+        autoCapitalise = value(.autoCapitalise, d.autoCapitalise)
+        doubleSpaceFullStop = value(.doubleSpaceFullStop, d.doubleSpaceFullStop)
+        hapticFeedback = value(.hapticFeedback, d.hapticFeedback)
+        keyClickSound = value(.keyClickSound, d.keyClickSound)
+        keyPopups = value(.keyPopups, d.keyPopups)
+        learnNewWords = value(.learnNewWords, d.learnNewWords)
+        quickInserts = value(.quickInserts, d.quickInserts)
+    }
 
     public var theme: KeyboardTheme {
         if themeID == "custom", let customTheme { return customTheme }
         return KeyboardTheme.presets.first { $0.id == themeID } ?? .defaultTheme
+    }
+}
+
+/// A piece of saved text the keyboard can type in one tap.
+public struct QuickInsert: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    /// Short name shown in the suggestion strip, such as "Email" or "Mobile".
+    public var label: String
+    /// The text typed, exactly as saved.
+    public var text: String
+
+    public init(id: UUID = UUID(), label: String, text: String) {
+        self.id = id
+        self.label = label
+        self.text = text
     }
 }
 
