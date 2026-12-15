@@ -34,6 +34,9 @@ public struct DecoderTuning: Hashable, Sendable {
     public var extraTapPenalty: Double = 5.0
     /// Cost of one letter that has no tap.
     public var missingLetterPenalty: Double = 5.5
+    /// Part of the missing-letter penalty given back when the missed letter is one of a
+    /// doubled pair ("helo" for "hello"), the most common way to drop a letter.
+    public var doubledLetterRefund: Double = 4.0
     /// Lowest score any single tap can contribute, so one wild tap can't rule a word out.
     public var floorPerTap: Double = -24
     /// Bonus for user-added words (in addition to a frequency of `userAddedFrequency`).
@@ -328,8 +331,9 @@ public final class SpatialDecoder {
                     if n + 1 <= dictionary.maxKeyLength {
                         let m = n + 1
                         let penalty = Float(tuning.missingLetterPenalty)
+                        let refund = Float(tuning.doubledLetterRefund)
                         scoreGroup(length: m, L: L, keys: keys, base: base, a: a, top: &top) { start, threshold in
-                            Self.bestSkippingLetter(L: L, keys: keys, start: start, n: n, a: a, threshold: threshold + penalty) - penalty
+                            Self.bestSkippingLetter(L: L, keys: keys, start: start, n: n, a: a, doubledRefund: refund, threshold: threshold + penalty) - penalty
                         } exactCheck: { _ in false }
                     }
                 }
@@ -349,7 +353,7 @@ public final class SpatialDecoder {
                 } - Float(tuning.extraTapPenalty)
             } else if m == n + 1 {
                 s = table.withUnsafeBufferPointer { L in
-                    user.keys.withUnsafeBufferPointer { k in Self.bestSkippingLetter(L: L, keys: k, start: 0, n: n, a: a) }
+                    user.keys.withUnsafeBufferPointer { k in Self.bestSkippingLetter(L: L, keys: k, start: 0, n: n, a: a, doubledRefund: Float(tuning.doubledLetterRefund)) }
                 } - Float(tuning.missingLetterPenalty)
             } else {
                 continue
@@ -420,14 +424,18 @@ public final class SpatialDecoder {
     }
 
     /// Best alignment of `n` taps to `n + 1` letters, leaving one letter without a tap.
+    /// Skipping the second letter of a doubled pair earns `doubledRefund`.
     @inline(__always)
-    static func bestSkippingLetter(L: UnsafeBufferPointer<Float>, keys: UnsafeBufferPointer<UInt8>, start: Int, n: Int, a: Int, threshold: Float = -.infinity) -> Float {
+    static func bestSkippingLetter(L: UnsafeBufferPointer<Float>, keys: UnsafeBufferPointer<UInt8>, start: Int, n: Int, a: Int, doubledRefund: Float = 0, threshold: Float = -.infinity) -> Float {
         // f0: no letter skipped (letter j uses tap j). f1: one letter skipped (letter j uses tap j - 1).
+        // The refund can still be earned later, so prune against the threshold less the refund.
+        let threshold = threshold - doubledRefund
         var f0: Float = 0
         var f1: Float = -.infinity
         for j in 0...n {
             let k = Int(keys[start + j])
-            let skipHere = f0
+            let doubled = j >= 1 && keys[start + j] == keys[start + j - 1]
+            let skipHere = doubled ? f0 + doubledRefund : f0
             let shifted = j >= 1 ? f1 + L[(j - 1) * a + k] : -.infinity
             f1 = max(shifted, skipHere)
             f0 = j < n ? f0 + L[j * a + k] : -.infinity

@@ -212,4 +212,19 @@ import Testing
             #expect(rate >= 0.9, "\(language) noisy top-1 \(rate)")
         }
     }
+
+    /// Dropping one letter of a doubled pair is the most common slip; the word should still be offered.
+    @Test func doubledLetterSlipsAreOfferedWithTheBundledDictionary() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Assets/Dictionaries/en-NZ.fkd")
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let decoder = SpatialDecoder(dictionary: try WordDictionary(contentsOf: url), language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        for (typed, intended) in [("helo", "hello"), ("leter", "letter"), ("aple", "apple"), ("ofice", "office"), ("tomorow", "tomorrow")] {
+            let words = decoder.decode(SpatialDecoderTests.taps(typed, frames: frames), keyFrames: frames, maxResults: 4).map(\.word)
+            #expect(words.contains(intended), "\(typed) gave \(words)")
+        }
+    }
 }
