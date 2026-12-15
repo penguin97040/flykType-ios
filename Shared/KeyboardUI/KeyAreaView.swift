@@ -160,9 +160,12 @@ final class KeyAreaView: UIView {
             guard let key = LayoutGeometry.key(at: point, in: frames) else { continue }
             // A new finger finishes earlier taps straight away, so fast typing stays in order.
             finishPendingTaps()
+            // Only keys with alternates turn a pause into a long-press; on any other key a
+            // pause followed by a swipe is still a swipe.
             let tracker = TouchTracker(
                 start: TouchSample(point, touch.timestamp),
-                startedOnSpaceBar: key.key.kind == .space
+                startedOnSpaceBar: key.key.kind == .space,
+                keyHasAlternates: !key.key.alternates.isEmpty
             )
             let record = TouchRecord(tracker: tracker, key: key)
             records[ObjectIdentifier(touch)] = record
@@ -280,7 +283,10 @@ final class KeyAreaView: UIView {
         hidePopup()
         if record.showsAlternates {
             alternatesView.isHidden = true
-            if let text = alternatesView.selectedAlternate {
+            if alternatesView.selectedIndex == 0 {
+                // Still on the key's own character: an ordinary (slow) tap, decoded like any other.
+                delegate?.keyArea(self, tapped: record.key, at: record.tracker.start.point)
+            } else if let text = alternatesView.selectedAlternate {
                 delegate?.keyArea(self, choseAlternate: text)
             }
             return
@@ -350,9 +356,17 @@ final class KeyAreaView: UIView {
         popupView.isHidden = true
     }
 
+    /// Shows the key's own character, selected, followed by its alternates. Letting go without
+    /// sliding types the key's own character as a normal tap.
     private func showAlternatesIfAny(for record: TouchRecord) {
         guard let style, let overlay, !record.key.key.alternates.isEmpty else { return }
-        var alternates = record.key.key.alternates
+        let own: String
+        switch record.key.key.kind {
+        case .character(let c): own = c
+        case .period: own = "."
+        default: own = record.key.key.label
+        }
+        var alternates = [own] + record.key.key.alternates.filter { $0 != own }
         if record.key.key.isLetter && state.shift != .off {
             alternates = alternates.map { $0.uppercased() }
         }

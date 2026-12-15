@@ -107,7 +107,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         backspaceButton.backgroundColor = style.functionKey
         backspaceButton.layer.cornerRadius = KeyboardMetrics.keyCornerRadius
         backspaceButton.layer.cornerCurve = .continuous
-        backspaceButton.accessibilityLabel = "Delete"
+        backspaceButton.accessibilityLabel = language == .ruRU ? "Удалить" : "Delete"
         loadingIndicator.color = style.text
         colourGroupButtons()
         collectionView.reloadData()
@@ -306,10 +306,18 @@ final class RepeatingButton: UIButton {
         repeating = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(KeyAreaView.backspaceRepeatDelay))
             while !Task.isCancelled {
-                self?.onRepeat?()
+                do {
+                    // Hold the button only while firing, not while sleeping.
+                    guard let self else { return }
+                    self.onRepeat?()
+                }
                 try? await Task.sleep(for: .seconds(KeyAreaView.backspaceRepeatInterval))
             }
         }
+    }
+
+    isolated deinit {
+        repeating?.cancel()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {

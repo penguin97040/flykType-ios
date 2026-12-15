@@ -10,7 +10,13 @@ final class AppModel {
     var settings: KeyboardSettings {
         didSet {
             guard settings != oldValue else { return }
-            store.save(settings)
+            var saved = settings
+            // The keyboard saves the language picked on its space bar; don't put back an old one.
+            if settings.currentLanguage == oldValue.currentLanguage {
+                let stored = store.load().currentLanguage
+                if saved.enabledLanguages.contains(stored) { saved.currentLanguage = stored }
+            }
+            store.save(saved)
         }
     }
 

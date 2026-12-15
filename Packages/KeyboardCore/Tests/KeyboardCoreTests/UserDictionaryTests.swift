@@ -95,14 +95,97 @@ import Testing
         #expect(user.items().isEmpty)
     }
 
-    @Test func ignoresAnUnreadableFile() throws {
+    @Test func anUnreadableFileIsNeverOverwritten() throws {
         let folder = Fixtures.temporaryFolder()
         let url = folder.appendingPathComponent("UserDictionary/en-NZ.json")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("not json".utf8).write(to: url)
+        let original = Data("not json".utf8)
+        try original.write(to: url)
         let user = UserDictionary(folder: folder, language: .enNZ)
         #expect(user.items().isEmpty)
-        user.add("ka pai")
-        #expect(UserDictionary(folder: folder, language: .enNZ).isAdded("ka pai"))
+        #expect(user.fileProblem == .unreadable)
+        #expect(!user.add("ka pai"))
+        // Kept in memory, but the file is untouched.
+        #expect(user.isAdded("ka pai"))
+        #expect(user.hasUnsavedChanges)
+        #expect(try Data(contentsOf: url) == original)
+        user.reload()
+        #expect(user.isAdded("ka pai"))
+        #expect(try Data(contentsOf: url) == original)
+    }
+
+    @Test func aFileFromANewerVersionIsNeverOverwritten() throws {
+        let folder = Fixtures.temporaryFolder()
+        let url = folder.appendingPathComponent("UserDictionary/en-NZ.json")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let original = Data(#"{"version":2,"words":{"kiwi":{"added":true,"blocked":false,"uses":3,"lastUsed":5}},"extra":[1]}"#.utf8)
+        try original.write(to: url)
+        let user = UserDictionary(folder: folder, language: .enNZ)
+        #expect(user.fileProblem == .newerVersion(2))
+        #expect(user.items().isEmpty)
+        #expect(!user.add("ka pai"))
+        user.recordUse("mate")
+        #expect(!user.save())
+        #expect(!user.deleteLearnedWords())
+        #expect(try Data(contentsOf: url) == original)
+        #expect(user.isAdded("ka pai"))
+    }
+
+    @Test func aBadEntryIsSkippedAndTheRestKept() throws {
+        let folder = Fixtures.temporaryFolder()
+        let url = folder.appendingPathComponent("UserDictionary/en-NZ.json")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let json = #"{"version":1,"words":{"kiwi":{"added":true,"blocked":false,"uses":3,"lastUsed":5},"broken":{"added":false,"blocked":false,"uses":1.5,"lastUsed":5},"heck":{"blocked":true}}}"#
+        try Data(json.utf8).write(to: url)
+        let user = UserDictionary(folder: folder, language: .enNZ)
+        #expect(user.fileProblem == nil)
+        #expect(user.isAdded("kiwi"))
+        #expect(user.info(for: "kiwi")?.uses == 3)
+        #expect(user.isBlocked("heck"))
+        #expect(user.info(for: "broken") == nil)
+        #expect(user.add("ka pai"))
+        let reopened = UserDictionary(folder: folder, language: .enNZ)
+        #expect(Set(reopened.items().map(\.word)) == ["kiwi", "heck", "ka pai"])
+    }
+
+    @Test func saveReportsAnUnwritableFolder() {
+        let user = UserDictionary(folder: Fixtures.unwritableFolder(), language: .enNZ)
+        #expect(!user.add("ponga"))
+        #expect(user.isAdded("ponga"))
+        #expect(user.hasUnsavedChanges)
+        user.recordUse("mate")
+        #expect(!user.save())
+        #expect(user.fileProblem == nil)
+    }
+
+    @Test func deleteLearnedWordsKeepsAddedAndBlockedWords() {
+        let folder = Fixtures.temporaryFolder()
+        let user = UserDictionary(folder: folder, language: .enNZ, now: { Date(timeIntervalSince1970: 100) })
+        user.add("kiwi")
+        user.recordUse("kiwi")
+        user.recordUse("kiwi")
+        user.block("heck")
+        user.recordUse("heck")
+        user.recordUse("mate")
+        user.recordUse("sweet")
+        user.save()
+        let addedBefore = user.info(for: "kiwi")
+        let blockedBefore = user.info(for: "heck")
+
+        // Another writer learns a word meanwhile; that is learned too, so it goes.
+        let other = UserDictionary(folder: folder, language: .enNZ)
+        other.recordUse("chur")
+        other.save()
+
+        #expect(user.deleteLearnedWords())
+        #expect(user.items().map(\.word) == ["heck", "kiwi"])
+        #expect(user.info(for: "kiwi") == addedBefore)
+        #expect(user.info(for: "kiwi")?.uses == 2)
+        #expect(user.info(for: "heck") == blockedBefore)
+        let reopened = UserDictionary(folder: folder, language: .enNZ)
+        #expect(reopened.items().map(\.word) == ["heck", "kiwi"])
+        #expect(reopened.info(for: "kiwi")?.uses == 2)
+        #expect(reopened.info(for: "heck")?.blocked == true)
+        #expect(reopened.info(for: "heck")?.uses == 1)
     }
 }

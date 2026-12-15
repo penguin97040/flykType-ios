@@ -799,13 +799,21 @@ public final class TypingEngine {
         guard KeyForm.make(candidate, language: language) != nil else { return }
         let notice: TypingNotice
         if userDictionary.isAdded(candidate) {
-            userDictionary.remove(candidate)
-            notice = .wordRemoved(candidate)
-            onFeedback?(.wordRemoved)
+            if userDictionary.remove(candidate) {
+                notice = .wordRemoved(candidate)
+                onFeedback?(.wordRemoved)
+            } else {
+                notice = .wordSaveFailed(candidate)
+                onFeedback?(.gesture)
+            }
         } else {
-            userDictionary.add(candidate)
-            notice = .wordAdded(candidate)
-            onFeedback?(.wordAdded)
+            if userDictionary.add(candidate) {
+                notice = .wordAdded(candidate)
+                onFeedback?(.wordAdded)
+            } else {
+                notice = .wordSaveFailed(candidate)
+                onFeedback?(.gesture)
+            }
         }
         if word != nil {
             word?.selectionLocked = true
@@ -850,7 +858,9 @@ public final class TypingEngine {
     }
 
     private func learn(_ w: ActiveWord) {
-        guard settings.learnNewWords, let userDictionary = resources.userDictionary(for: language) else { return }
+        // Never learn from address, web-search, autocorrect-off, name or phone fields.
+        guard settings.learnNewWords, traits.allowsLearning,
+              let userDictionary = resources.userDictionary(for: language) else { return }
         let base: String
         if w.bases.indices.contains(w.selected), let stored = w.bases[w.selected] {
             base = stored

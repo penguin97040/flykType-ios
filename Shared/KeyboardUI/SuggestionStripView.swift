@@ -142,6 +142,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         language = state.language
         capsule.backgroundColor = style.accent
         pageDots.colour = style.text
+        pageDots.language = state.language
         let sameWords = state.suggestions == suggestions && !styleChanged
         suggestions = state.suggestions
         let oldSelection = selectedIndex
@@ -160,8 +161,9 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         if styleChanged || languageChanged { rebuildQuickInserts() }
 
         switch state.notice {
-        case .wordAdded(let word): showNotice(adding: true, word: word)
-        case .wordRemoved(let word): showNotice(adding: false, word: word)
+        case .wordAdded(let word): showNotice(.added(word))
+        case .wordRemoved(let word): showNotice(.removed(word))
+        case .wordSaveFailed: showNotice(.saveFailed)
         default: break
         }
         if isSearching { styleSearch() }
@@ -372,15 +374,40 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: Notices
 
-    private func showNotice(adding: Bool, word: String) {
+    private enum Notice {
+        case added(String)
+        case removed(String)
+        /// Adding or removing a word couldn't be saved (usually no Full Access).
+        case saveFailed
+    }
+
+    private func showNotice(_ notice: Notice) {
         guard let style else { return }
-        let added = language == .ruRU ? "Добавлено" : "Added"
-        let removed = language == .ruRU ? "Удалено" : "Removed"
-        noticeLabel.text = "\(adding ? added : removed) \(word)"
+        let russian = language == .ruRU
+        let symbolName: String
+        let displayTime: Double
+        switch notice {
+        case .added(let word):
+            noticeLabel.text = "\(russian ? "Добавлено" : "Added") \(word)"
+            symbolName = "plus.circle.fill"
+            displayTime = 1.2
+        case .removed(let word):
+            noticeLabel.text = "\(russian ? "Удалено" : "Removed") \(word)"
+            symbolName = "minus.circle.fill"
+            displayTime = 1.2
+        case .saveFailed:
+            noticeLabel.text = russian
+                ? "Не удалось сохранить — включите полный доступ"
+                : "Couldn't save — turn on Full Access"
+            symbolName = "exclamationmark.circle.fill"
+            displayTime = 2.4
+        }
         noticeLabel.font = style.font(.regular, 15)
         noticeLabel.textColor = style.text
+        noticeLabel.adjustsFontSizeToFitWidth = true
+        noticeLabel.minimumScaleFactor = 0.75
         let configuration = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-        noticeIcon.image = UIImage(systemName: adding ? "plus.circle.fill" : "minus.circle.fill", withConfiguration: configuration)
+        noticeIcon.image = UIImage(systemName: symbolName, withConfiguration: configuration)
         noticeIcon.tintColor = style.accent
         noticeView.backgroundColor = style.board
         setMode(.suggestions, animated: false)
@@ -393,7 +420,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             self.noticeView.alpha = 1
         }
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(1.2))
+            try? await Task.sleep(for: .seconds(displayTime))
             guard let self, self.noticeGeneration == generation else { return }
             UIView.animate(withDuration: duration) {
                 self.noticeView.alpha = 0
@@ -571,8 +598,19 @@ final class PageDotsView: UIView {
         isOpaque = false
         contentMode = .redraw
         isAccessibilityElement = true
-        accessibilityLabel = "Switch between suggestions and quick inserts"
         accessibilityTraits = .button
+        accessibilityLabel = Self.label(for: language)
+    }
+
+    /// The language of the spoken label.
+    var language: KeyboardLanguage = .enNZ {
+        didSet { accessibilityLabel = Self.label(for: language) }
+    }
+
+    private static func label(for language: KeyboardLanguage) -> String {
+        language == .ruRU
+            ? "Переключить подсказки и быстрые вставки"
+            : "Switch between suggestions and quick inserts"
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }

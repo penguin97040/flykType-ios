@@ -202,6 +202,49 @@ import Testing
         #expect(off.resources.userDictionary(for: .enNZ)?.info(for: "the") == nil)
     }
 
+    @Test func nothingIsLearnedInLiteralFields() {
+        let literalFields = [
+            TextFieldTraits(autocorrection: .no),
+            TextFieldTraits(keyboardType: .emailAddress),
+            TextFieldTraits(keyboardType: .url),
+            TextFieldTraits(keyboardType: .webSearch),
+            TextFieldTraits(keyboardType: .namePhonePad),
+        ]
+        for traits in literalFields {
+            let h = EngineHarness(text: "", traits: traits)
+            h.type("help ponga help ponga ")
+            h.engine.flush()
+            let user = h.resources.userDictionary(for: .enNZ)
+            #expect(user?.info(for: "ponga") == nil, "learned in \(traits)")
+            #expect(user?.info(for: "help") == nil, "learned in \(traits)")
+            #expect(user?.items().isEmpty == true)
+            #expect(UserDictionary(folder: h.resources.folder, language: .enNZ).items().isEmpty)
+        }
+
+        // Learning still works in an ordinary field.
+        let normal = EngineHarness(text: "so ")
+        normal.type("help help ")
+        #expect(normal.resources.userDictionary(for: .enNZ)?.info(for: "help")?.uses == 2)
+    }
+
+    @Test func swipeUpReportsAWordThatCouldNotBeSaved() {
+        let resources = FixtureResources(folder: Fixtures.unwritableFolder())
+        let h = EngineHarness(text: "kia ora ", resources: resources)
+        h.type("ponga")
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .wordSaveFailed("ponga"))
+        #expect(!h.notices.contains(.wordAdded("ponga")))
+        #expect(!h.feedback.contains(.wordAdded))
+        // It still works for now, in memory.
+        #expect(h.resources.userDictionary(for: .enNZ)?.isAdded("ponga") == true)
+
+        // Removing it fails the same way.
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .wordSaveFailed("ponga"))
+        #expect(!h.notices.contains(.wordRemoved("ponga")))
+    }
+
     @Test func apostrophesJoinWords() {
         let h = EngineHarness(text: "I ")
         h.type("dont ")

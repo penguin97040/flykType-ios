@@ -60,15 +60,49 @@ import Testing
         #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false, touchCount: 2) == .swipe(.left, fingers: 2))
     }
 
-    @Test func holdingStillIsALongPress() {
+    @Test func holdingStillOnAKeyWithAlternatesIsALongPress() {
         let samples = Self.path(from: origin, to: CGPoint(x: 203, y: 101), duration: 0.6)
-        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .longPress(origin))
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false, keyHasAlternates: true) == .longPress(origin))
+        // Shorter than the alternates delay is still a tap.
+        let slow = Self.path(from: origin, to: CGPoint(x: 203, y: 101), duration: 0.4)
+        #expect(GestureClassifier.classify(slow, startedOnSpaceBar: false, keyHasAlternates: true) == .tap(origin))
+    }
+
+    @Test func holdingStillOnAKeyWithoutAlternatesIsATap() {
+        let samples = Self.path(from: origin, to: CGPoint(x: 203, y: 101), duration: 0.8)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .tap(origin))
+
+        var tracker = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: false)
+        #expect(tracker.tick(at: 0.6) == nil)
+        #expect(!tracker.isLongPress)
+        #expect(tracker.end(at: TouchSample(CGPoint(x: 202, y: 100), 0.9)) == .tap(origin))
+    }
+
+    @Test func swipeAfterAPauseIsStillASwipe() {
+        // Hold 0.4 s, then move 80 pt right, on a key without alternates.
+        var samples = Self.path(from: origin, to: origin, duration: 0.4)
+        samples += Self.path(from: origin, to: CGPoint(x: 280, y: 100), duration: 0.15, start: 0.41)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .swipe(.right, fingers: 1))
+
+        // The same with the timer ticking while the finger rests.
+        var tracker = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: false)
+        #expect(tracker.tick(at: 0.2) == nil)
+        #expect(tracker.tick(at: 0.4) == nil)
+        #expect(tracker.tick(at: 0.7) == nil)
+        _ = tracker.move(to: TouchSample(CGPoint(x: 240, y: 100), 0.75))
+        #expect(tracker.end(at: TouchSample(CGPoint(x: 280, y: 100), 0.8)) == .swipe(.right, fingers: 1))
+
+        // A pause just short of the alternates delay doesn't stop a swipe on a key that has them.
+        var withAlternates = Self.path(from: origin, to: origin, duration: 0.4)
+        withAlternates += Self.path(from: origin, to: CGPoint(x: 200, y: 20), duration: 0.15, start: 0.41)
+        #expect(GestureClassifier.classify(withAlternates, startedOnSpaceBar: false, keyHasAlternates: true) == .swipe(.up, fingers: 1))
     }
 
     @Test func longPressFiresFromTheTimer() {
-        var tracker = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: false)
+        var tracker = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: false, keyHasAlternates: true)
         #expect(tracker.tick(at: 0.2) == nil)
-        #expect(tracker.tick(at: 0.36) == .longPress(origin))
+        #expect(tracker.tick(at: 0.4) == nil)
+        #expect(tracker.tick(at: 0.46) == .longPress(origin))
         #expect(tracker.tick(at: 0.5) == nil)
         // Sliding to pick an alternate keeps it a long-press.
         _ = tracker.move(to: TouchSample(CGPoint(x: 260, y: 60), 0.7))

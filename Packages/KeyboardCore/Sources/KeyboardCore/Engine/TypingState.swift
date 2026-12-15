@@ -24,6 +24,9 @@ public enum SuggestionKind: Hashable, Sendable {
 public enum TypingNotice: Hashable, Sendable {
     case wordAdded(String)
     case wordRemoved(String)
+    /// Adding or removing the word couldn't be saved (for example, the keyboard has no Full
+    /// Access and can't write its files). The change only lasts until the keyboard closes.
+    case wordSaveFailed(String)
     case languageChanged(KeyboardLanguage)
 }
 
@@ -51,7 +54,8 @@ public struct TypingState: Hashable, Sendable {
     /// The leftmost suggestion (the letters as typed) is in the user's dictionary as an added
     /// word, so swiping up on it removes it.
     public var literalIsUserWord = false
-    /// Set for a single publish after a word is added or removed or the language changes.
+    /// Set for a single publish after a word is added or removed (or that fails to save) or the
+    /// language changes.
     public var notice: TypingNotice? = nil
 
     public init() {}

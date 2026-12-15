@@ -62,6 +62,16 @@ public struct TextFieldTraits: Hashable, Sendable {
     public var isLiteral: Bool {
         isAddressField || autocorrection == .no
     }
+
+    /// Words typed here are never learned: literal fields (addresses, web searches, autocorrect
+    /// off, which often means codes or user names) and name and phone pads.
+    public var allowsLearning: Bool {
+        if isLiteral { return false }
+        switch keyboardType {
+        case .namePhonePad, .phonePad: return false
+        default: return true
+        }
+    }
 }
 
 /// The text the keyboard is editing. Mirrors the parts of `UITextDocumentProxy` the typing

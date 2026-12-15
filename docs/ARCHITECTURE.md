@@ -15,7 +15,7 @@ flykType is a gesture-driven iOS keyboard: you tap roughly where letters are and
 
 ## Gestures
 
-Swipes are made anywhere over the letter keys. A touch is a **tap** if it moves less than about 18 pt and lasts less than 350 ms; otherwise a movement of 30 pt or more in one clear direction is a **swipe**.
+Swipes are made anywhere over the letter keys. A touch that moves less than about 18 pt is a **tap**, however long it is held, unless the key has alternates and is held still for 0.45 s, which opens the alternates bubble. A movement of 30 pt or more within 35° of one direction is a **swipe**, even after a pause.
 
 | Gesture | Effect |
 |---|---|
@@ -26,7 +26,7 @@ Swipes are made anywhere over the letter keys. A touch is a **tap** if it moves 
 | Swipe up | Previous suggestion. When the selection is already on the exact letters typed (the leftmost item), swipe up **adds that word to the user dictionary**, or **removes it** if the user added it before. |
 | Quick swipe on the space bar | Switches language (left or right through `enabledLanguages`). |
 | Touch and hold the space bar, then drag | Moves the cursor one character per ~9 pt of drag. |
-| Long-press a key | Shows its alternates (for example ā ē ī ō ū, ё, ъ). |
+| Long-press a key | Shows its alternates (for example ā ē ī ō ū, ё, ъ). The key's own letter comes first and is pre-selected, so letting go without sliding types the plain letter. |
 | Double-tap space | Types ". " when enabled. |
 
 ### URLs, emails and full stops
@@ -82,7 +82,7 @@ Several entries may share a key form (`dont` → "dont", "don't"; `maori` → "M
 
 ### User dictionary
 
-Learned and user-added words, per language, as JSON in the App Group container: `UserDictionary/<language>.json` → `{"version":1,"words":{"<display form>":{"added":bool,"blocked":bool,"uses":int,"lastUsed":<unix seconds>}}}`. `added` words are suggested even if missing from the bundled dictionary; `blocked` words are never suggested. Both the app and the keyboard read and write it, with file coordination.
+Learned and user-added words, per language, as JSON in the App Group container: `UserDictionary/<language>.json` → `{"version":1,"words":{"<display form>":{"added":bool,"blocked":bool,"uses":int,"lastUsed":<unix seconds>}}}`. `added` words are suggested even if missing from the bundled dictionary; `blocked` words are never suggested. Both the app and the keyboard read and write it, with file coordination. A single bad entry is skipped; a file that can't be read at all, or has a newer `version`, is never overwritten. Words are not learned in URL, email, web-search, autocorrect-off or phone/name fields. Without Full Access the keyboard can't write to the App Group, so it keeps its own learned words and recent emojis in its own folder (not shared with the app) and says so if a save fails.
 
 ### Emoji file (`Assets/Emoji/emoji.json`)
 

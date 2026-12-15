@@ -63,12 +63,7 @@ final class WordsModel {
 
     /// Forgets the words learned from use. Added and blocked words stay.
     func deleteLearned() {
-        let d = dictionary
-        let kept = d.items().filter { $0.info.added || $0.info.blocked }
-        d.deleteAll()
-        for item in kept {
-            if item.info.blocked { d.block(item.word) } else { d.add(item.word) }
-        }
+        dictionary.deleteLearnedWords()
         reload()
     }
 }

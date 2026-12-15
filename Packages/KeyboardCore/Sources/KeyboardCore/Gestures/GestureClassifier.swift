@@ -25,7 +25,7 @@ public enum GestureEvent: Hashable, Sendable {
     /// A tap at the touch-down point.
     case tap(CGPoint)
     case swipe(SwipeDirection, fingers: Int)
-    /// The touch was held still. The point is where the touch went down.
+    /// The touch was held still on a key with alternates. The point is where the touch went down.
     case longPress(CGPoint)
     /// A quick sideways swipe on the space bar (switches language).
     case spaceQuickSwipe(SwipeDirection)
@@ -41,8 +41,11 @@ public enum GestureEvent: Hashable, Sendable {
 public struct GestureThresholds: Hashable, Sendable {
     /// A tap moves less than this.
     public var tapMaxMovement: CGFloat = 18
-    /// A tap is shorter than this; holding still for this long is a long-press.
+    /// A quick tap is shorter than this. A longer still touch is still a tap unless it becomes
+    /// a long-press.
     public var tapMaxDuration: TimeInterval = 0.35
+    /// Holding still this long on a key with alternates shows them (a long-press).
+    public var longPressDuration: TimeInterval = 0.45
     /// A swipe covers at least this distance.
     public var swipeMinDistance: CGFloat = 30
     /// The largest angle from the nearest axis for a swipe to count, in degrees.
@@ -59,9 +62,15 @@ public struct GestureThresholds: Hashable, Sendable {
 /// Follows one touch as it happens. Feed it samples from `touchesBegan`, `touchesMoved` and
 /// `touchesEnded`, and call `tick` from a timer so a still touch can become a long-press or
 /// enter cursor mode without moving.
+///
+/// Only a key with alternates latches into a long-press. On any other key a pause changes
+/// nothing: a still touch is a tap however long it lasts, and a touch that pauses and then
+/// moves far enough is a swipe.
 public struct TouchTracker: Sendable {
     public let thresholds: GestureThresholds
     public let startedOnSpaceBar: Bool
+    /// The touched key has alternates to show on a long-press.
+    public let keyHasAlternates: Bool
     public private(set) var touchCount: Int
     public private(set) var start: TouchSample
     public private(set) var last: TouchSample
@@ -74,9 +83,16 @@ public struct TouchTracker: Sendable {
     /// Total characters moved in cursor mode so far.
     public var cursorCharacters: Int { cursorReported }
 
-    public init(start: TouchSample, startedOnSpaceBar: Bool, touchCount: Int = 1, thresholds: GestureThresholds = .standard) {
+    public init(
+        start: TouchSample,
+        startedOnSpaceBar: Bool,
+        keyHasAlternates: Bool = false,
+        touchCount: Int = 1,
+        thresholds: GestureThresholds = .standard
+    ) {
         self.thresholds = thresholds
         self.startedOnSpaceBar = startedOnSpaceBar
+        self.keyHasAlternates = keyHasAlternates && !startedOnSpaceBar
         self.touchCount = max(1, touchCount)
         self.start = start
         self.last = start
@@ -87,8 +103,8 @@ public struct TouchTracker: Sendable {
         touchCount = max(touchCount, count)
     }
 
-    /// Call when time passes without movement. Returns `.longPress` or `.spaceCursorModeBegan`
-    /// once, at the moment the hold is recognised.
+    /// Call when time passes without movement. Returns `.longPress` (keys with alternates only)
+    /// or `.spaceCursorModeBegan` once, at the moment the hold is recognised.
     public mutating func tick(at time: TimeInterval) -> GestureEvent? {
         let held = time - start.time
         guard maxDistance < thresholds.tapMaxMovement, touchCount == 1 else { return nil }
@@ -98,7 +114,7 @@ public struct TouchTracker: Sendable {
                 cursorAnchorX = last.point.x
                 return .spaceCursorModeBegan
             }
-        } else if !isLongPress && held >= thresholds.tapMaxDuration {
+        } else if keyHasAlternates && !isLongPress && held >= thresholds.longPressDuration {
             isLongPress = true
             return .longPress(start.point)
         }
@@ -145,11 +161,12 @@ public struct TouchTracker: Sendable {
         let distance = Self.distance(start.point, sample.point)
 
         if maxDistance < thresholds.tapMaxMovement {
-            if duration < thresholds.tapMaxDuration { return .tap(start.point) }
-            // Held still but no timer fired: still a long-press (or cursor mode on space, which
-            // with no movement does nothing).
-            if startedOnSpaceBar { return .spaceCursorDrag(deltaCharacters: 0) }
-            return .longPress(start.point)
+            // Held still on the space bar long enough for cursor mode (which, with no movement,
+            // does nothing), or on a key with alternates long enough for them, though no timer fired.
+            if startedOnSpaceBar && duration >= thresholds.tapMaxDuration { return .spaceCursorDrag(deltaCharacters: 0) }
+            if keyHasAlternates && duration >= thresholds.longPressDuration { return .longPress(start.point) }
+            // Any other still touch is a tap, however long it was held.
+            return .tap(start.point)
         }
         guard distance >= thresholds.swipeMinDistance, let direction = Self.direction(dx: dx, dy: dy, maxAngle: thresholds.swipeMaxAngle) else {
             return .none
@@ -181,11 +198,15 @@ public enum GestureClassifier {
     public static func classify(
         _ samples: [TouchSample],
         startedOnSpaceBar: Bool,
+        keyHasAlternates: Bool = false,
         touchCount: Int = 1,
         thresholds: GestureThresholds = .standard
     ) -> GestureEvent {
         guard let first = samples.first else { return .none }
-        var tracker = TouchTracker(start: first, startedOnSpaceBar: startedOnSpaceBar, touchCount: touchCount, thresholds: thresholds)
+        var tracker = TouchTracker(
+            start: first, startedOnSpaceBar: startedOnSpaceBar, keyHasAlternates: keyHasAlternates,
+            touchCount: touchCount, thresholds: thresholds
+        )
         guard samples.count > 1 else { return tracker.end(at: first) }
         var cursorTotal = 0
         for sample in samples.dropFirst().dropLast() {

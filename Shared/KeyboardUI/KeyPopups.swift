@@ -45,7 +45,8 @@ final class KeyPopupView: UIView {
     }
 }
 
-/// The row of alternate characters shown after a long-press. The finger slides to choose.
+/// The row shown after a long-press: the key's own character first (selected), then its
+/// alternates. The finger slides to choose.
 final class AlternatesBubbleView: UIView {
     private(set) var alternates: [String] = []
     private(set) var selectedIndex = 0
@@ -104,7 +105,7 @@ final class AlternatesBubbleView: UIView {
             return label
         }
 
-        // Start over the key, so the first alternate is under the finger.
+        // Start over the key, so the first item (the key's own character) is under the finger.
         var rect = CGRect(x: keyRect.minX - padding, y: keyRect.minY - height - 4, width: width, height: height)
         rect.origin.x = min(max(rect.minX, container.minX + 2), container.maxX - width - 2)
         rect.origin.y = max(rect.minY, container.minY + 1)

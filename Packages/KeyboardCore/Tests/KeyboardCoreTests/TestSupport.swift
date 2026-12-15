@@ -74,7 +74,14 @@ enum Fixtures {
         }?.centre
     }
 
-    static func temporaryFolder() -> URL {
+    /// A path nothing can be written under: it is an ordinary file, so no folder can be made there.
+    static func unwritableFolder() -> URL {
+        let url = temporaryFolder().appendingPathComponent("not-a-folder")
+        try? Data("x".utf8).write(to: url)
+        return url
+    }
+
+        static func temporaryFolder() -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("KeyboardCoreTests-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
@@ -89,8 +96,8 @@ final class FixtureResources: LanguageResourceProvider {
     private var users: [KeyboardLanguage: UserDictionary] = [:]
     private(set) var dictionaryRequests: [KeyboardLanguage] = []
 
-    init(extra: [KeyboardLanguage: [DictionaryWriter.Word]] = [:]) {
-        folder = Fixtures.temporaryFolder()
+    init(extra: [KeyboardLanguage: [DictionaryWriter.Word]] = [:], folder: URL? = nil) {
+        self.folder = folder ?? Fixtures.temporaryFolder()
         dictionaries = [
             .enNZ: Fixtures.dictionary(.enNZ, extra: extra[.enNZ] ?? []),
             .ruRU: Fixtures.dictionary(.ruRU, extra: extra[.ruRU] ?? []),

@@ -44,6 +44,7 @@ final class KeyboardController {
     }
     private var quickInserts: [QuickInsert] { quickInsertsOverride ?? settings.quickInserts }
     private var settingsObserver: NSObjectProtocol?
+    private var isListeningForSettings = false
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
 
@@ -62,7 +63,9 @@ final class KeyboardController {
         let store = SettingsStore(appGroupID: SettingsStore.bundleAppGroupID)
         settingsStore = store
         settings = store.load()
-        let container = store.containerURL ?? Self.fallbackContainer()
+        // Without Full Access the keyboard can't write to the App Group container, so learned
+        // words and recent emojis go in its own folder instead (and stay on this side).
+        let container = host.hasFullAccess ? (store.containerURL ?? Self.localContainer()) : Self.localContainer()
         recents = container.map { RecentEmojiStore(folder: $0) }
         let resources = BundleLanguageResources(bundle: .main, subdirectory: "Assets/Dictionaries", containerURL: container)
         engine = TypingEngine(resources: resources, settings: settings)
@@ -81,10 +84,16 @@ final class KeyboardController {
         engine.setDocument(document)
 
         Self.startListeningForSettingsChanges()
+        isListeningForSettings = true
         settingsObserver = NotificationCenter.default.addObserver(forName: .flykSettingsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.reloadSettings() }
         }
         refreshAppearance()
+    }
+
+    isolated deinit {
+        if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver) }
+        if isListeningForSettings { Self.stopListeningForSettingsChanges() }
     }
 
     // MARK: Lifecycle
@@ -275,14 +284,17 @@ final class KeyboardController {
 
     // MARK: Settings change notifications
 
-    private static var isListening = false
+    /// Controllers listening; the Darwin observer is added for the first and removed after the last.
+    private static var listenerCount = 0
+    /// Identifies this process's Darwin observer, so it can be removed again.
+    private nonisolated(unsafe) static let darwinObserverToken = UnsafeMutableRawPointer.allocate(byteCount: 1, alignment: 1)
 
     /// Turns the cross-process Darwin notification into a local one on the main queue.
     private static func startListeningForSettingsChanges() {
-        guard !isListening else { return }
-        isListening = true
+        listenerCount += 1
+        guard listenerCount == 1 else { return }
         CFNotificationCenterAddObserver(
-            CFNotificationCenterGetDarwinNotifyCenter(), nil,
+            CFNotificationCenterGetDarwinNotifyCenter(), darwinObserverToken,
             { _, _, _, _, _ in
                 DispatchQueue.main.async { NotificationCenter.default.post(name: .flykSettingsChanged, object: nil) }
             },
@@ -290,9 +302,29 @@ final class KeyboardController {
         )
     }
 
-    /// Somewhere to keep recents and learned words when the App Group isn't available (for
-    /// example an unsigned simulator build).
-    private static func fallbackContainer() -> URL? {
+    private static func stopListeningForSettingsChanges() {
+        listenerCount = max(0, listenerCount - 1)
+        guard listenerCount == 0 else { return }
+        CFNotificationCenterRemoveObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), darwinObserverToken,
+            CFNotificationName(SettingsStore.changeNotification as CFString), nil
+        )
+    }
+
+    /// Saves the language chosen on the keyboard, so it reopens in the last-used language.
+    private func rememberLanguage(_ language: KeyboardLanguage) {
+        // Note it in our copy first, so the change notification this save sends back to us
+        // doesn't count as a language change and switch the engine again.
+        settings.currentLanguage = language
+        var latest = settingsStore.load()
+        guard latest.currentLanguage != language else { return }
+        latest.currentLanguage = language
+        settingsStore.save(latest)
+    }
+
+    /// The keyboard's own folder for recents and learned words: used without Full Access, and
+    /// when the App Group isn't available (for example an unsigned simulator build).
+    private static func localContainer() -> URL? {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
         let folder = support.appendingPathComponent("flykType", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -337,7 +369,9 @@ extension KeyboardController: KeyAreaViewDelegate {
 
     func keyAreaSwipedSpaceBar(_ keyArea: KeyAreaView, direction: SwipeDirection) {
         guard searchQuery == nil else { return }
+        let before = engine.language
         engine.cycleLanguage(forward: direction == .right)
+        if engine.language != before { rememberLanguage(engine.language) }
     }
 
     func keyAreaBeganCursorMovement(_ keyArea: KeyAreaView) {
