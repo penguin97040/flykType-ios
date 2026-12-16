@@ -115,6 +115,8 @@ public final class TypingEngine {
         /// The form whose use was recorded when this word was committed, so the use can be taken
         /// back if the word is changed or committed again.
         var recordedUse: String?
+        /// Typed by tapping a prediction: chosen on purpose, so backspace doesn't undo it.
+        var picked = false
 
         var isRaw: Bool { raw != nil }
         var letters: String { parts.map(\.text).joined() }
@@ -493,7 +495,7 @@ public final class TypingEngine {
             return
         }
         if let current = live, contextEnds(with: current.committed + " ") {
-            if revertCorrection(current) { return }
+            if revertCorrection(current.word, committed: current.committed, followedBy: " ") { return }
             // Deleting the space after a word picks the word up again.
             document?.deleteBackward()
             word = reactivated(current)
@@ -511,16 +513,17 @@ public final class TypingEngine {
         afterEdit()
     }
 
-    /// Backspace straight after a word the keyboard corrected (or that swipe down changed): puts
-    /// the letters as typed back in place of the correction and its space, so an unwanted
-    /// correction is one tap from undone ("godff" corrected to "go sff ", backspace, "godff").
-    /// The letters as typed are picked up again with their taps, selected and locked (so a
-    /// space keeps them), and the other corrections stay on offer; typing on re-decodes as
-    /// usual. The correction's use is taken back. False if the text shows the letters as typed.
-    private func revertCorrection(_ current: LiveWord) -> Bool {
-        let w = current.word
-        guard !w.isRaw, !w.parts.isEmpty, current.committed != w.literal,
-              replaceBeforeCursor(current.committed + " ", with: w.literal) else { return false }
+    /// Backspace straight after a word the keyboard corrected (or that swipe down changed),
+    /// on the space after it or, once the space is gone, on its full stop: puts the letters as
+    /// typed back in place of the correction and what follows it, so an unwanted correction is
+    /// one tap from undone ("tge" corrected to "the ", backspace, "tge"), as Fleksy does. The
+    /// letters as typed are picked up again with their taps, selected and locked (so a space
+    /// keeps them), and the other corrections stay on offer; typing on re-decodes as usual. The
+    /// correction's use is taken back. False if the text shows the letters as typed or the word
+    /// was a tapped prediction, which the user chose on purpose.
+    private func revertCorrection(_ w: ActiveWord, committed: String, followedBy tail: String) -> Bool {
+        guard !w.isRaw, !w.picked, !w.parts.isEmpty, committed != w.literal,
+              replaceBeforeCursor(committed + tail, with: w.literal) else { return false }
         if let used = w.recordedUse { undoUses(used) }
         var typed = w
         typed.recordedUse = nil
@@ -552,6 +555,7 @@ public final class TypingEngine {
             return true
         }
         if stop.spaceRemoved, contextEnds(with: stop.committed + ".") {
+            if revertCorrection(stop.word, committed: stop.committed, followedBy: ".") { return true }
             document?.deleteBackward()
             live = nil
             livePunctuation = nil
@@ -661,6 +665,7 @@ public final class TypingEngine {
                 w.selected = w.suggestions.count - 1
             }
             w.selectionLocked = true
+            w.picked = true
             word = w
             commitWord(trailingSpace: true)
             afterEdit()
@@ -1132,6 +1137,7 @@ public final class TypingEngine {
         var updated = current
         updated.word.selected = index
         updated.word.documentText = text
+        updated.word.picked = false
         updated.committed = text
         // Count the word now in the text, not the one it replaced.
         updated.word.recordedUse = learn(updated.word)

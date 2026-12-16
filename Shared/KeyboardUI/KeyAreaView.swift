@@ -216,10 +216,18 @@ final class KeyAreaView: UIView {
     }
 
     /// What a key's cap covers. Joined caps fill the key's whole touch area, so rows narrower
-    /// than the keyboard (such as a–l) reach the edges with no board showing; other styles draw
-    /// the key's own frame.
+    /// than the keyboard (such as a–l) reach the edges with no board showing, except that the
+    /// first row's caps start at the key's own top, leaving the board clear under the
+    /// corrections row (its touch area still reaches the top). Other styles draw the key's
+    /// own frame.
     private func capRect(for key: KeyFrame) -> CGRect {
-        style?.keyStyle == .joined ? key.hitFrame : key.frame
+        guard style?.keyStyle == .joined else { return key.frame }
+        var cap = key.hitFrame
+        if key.row == 0 {
+            cap.size.height = cap.maxY - key.frame.minY
+            cap.origin.y = key.frame.minY
+        }
+        return cap
     }
 
     /// Sizes the caps and keeps each label centred on the key's own frame, which is where the

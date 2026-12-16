@@ -59,6 +59,15 @@ import Testing
         #expect(h.text == "See tomorrow ")
     }
 
+    @Test func backspaceAfterACompletionKeepsIt() {
+        let h = harness()
+        h.type("see tomo", matchCase: false)
+        h.engine.selectPrediction(at: 0)
+        h.engine.backspace()
+        // Chosen on purpose, so not undone back to the letters typed.
+        #expect(h.text == "See tomorrow")
+    }
+
     @Test func nothingInSensitiveOrAddressFields() {
         let password = harness(traits: TextFieldTraits(isSecureEntry: true))
         password.type("love ", matchCase: false)

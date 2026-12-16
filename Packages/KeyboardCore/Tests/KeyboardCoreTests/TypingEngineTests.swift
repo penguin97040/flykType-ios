@@ -166,6 +166,20 @@ import Testing
         #expect(h.text == "so they ")
     }
 
+    @Test func secondBackspaceAfterACorrectedWordsFullStopPutsBackTheLetters() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("tge.")
+        #expect(h.text == "so the. ")
+        h.engine.backspace()
+        #expect(h.text == "so the.")
+        h.engine.backspace()
+        #expect(h.text == "so tge")
+        #expect(user.info(for: "the") == nil)
+        h.engine.space()
+        #expect(h.text == "so tge ")
+    }
+
     @Test func backspaceAfterAWordKeptAsTypedPicksItUpAgain() {
         let h = EngineHarness(text: "so ")
         h.type("the ")
@@ -627,7 +641,7 @@ import Testing
 
     @Test func backspaceTakesAwayOnlyTheSpace() throws {
         let h = EngineHarness(text: "see ")
-        h.type("hrllo.")
+        h.type("hello.")
         #expect(h.text == "see hello. ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
         #expect(user.info(for: "hello")?.uses == 1)

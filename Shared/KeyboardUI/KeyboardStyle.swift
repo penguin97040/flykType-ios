@@ -148,8 +148,8 @@ enum KeyboardMetrics {
     /// The corrections row, drawn over the top of the key area. It ignores touches, so taps
     /// there reach the keys.
     static func correctionRowHeight(landscape: Bool) -> CGFloat { landscape ? 20 : 22 }
-    /// How far key caps start below the top of the key area, so they clear the corrections row
-    /// with a little room to spare and its capsule never touches them.
+    /// Where key caps start below the top of the key area: just under the corrections row, so
+    /// its capsule never touches them.
     static func correctionClearance(landscape: Bool) -> CGFloat { correctionRowHeight(landscape: landscape) + 2 }
     /// Row height (key plus the gap below it) at a key scale of 1.
     static func baseRowPitch(landscape: Bool) -> CGFloat { landscape ? 40 : 54 }
@@ -160,17 +160,19 @@ enum KeyboardMetrics {
     /// Layout spacing for the key area. Landscape keys sit closer together; joined keys have
     /// no gaps at all. Touch areas tile the key area in every case.
     static func layoutMetrics(landscape: Bool, style: KeyStyle = .separate) -> LayoutMetrics {
-        // Caps (separate and joined) start below the corrections row, so its words and capsule
-        // sit on the board with room above and below. Without outlines there are no caps to
-        // clash with, and the corrections lie over the top of the first row as Fleksy's do.
+        // Caps (separate and joined) start just under the corrections row, so its words and
+        // capsule sit on the board with room above and below. Separate caps already sit half a
+        // gap below their row's top. Without outlines there are no caps to clash with, and the
+        // corrections lie over the top of the first row as Fleksy's do.
         let clearance = correctionClearance(landscape: landscape)
         if style == .joined {
             return LayoutMetrics(horizontalGap: 0, verticalGap: 0, edgeInsets: 0, topInset: clearance, bottomInset: 0)
         }
         let clearsCorrections = style == .separate
+        let gap: CGFloat = landscape ? 7 : 10
         return landscape
-            ? LayoutMetrics(horizontalGap: 6, verticalGap: 7, edgeInsets: 3, topInset: clearsCorrections ? clearance : 4, bottomInset: 3)
-            : LayoutMetrics(horizontalGap: 6, verticalGap: 10, edgeInsets: 3, topInset: clearsCorrections ? clearance : 6, bottomInset: 4)
+            ? LayoutMetrics(horizontalGap: 6, verticalGap: gap, edgeInsets: 3, topInset: clearsCorrections ? clearance - gap / 2 : 4, bottomInset: 3)
+            : LayoutMetrics(horizontalGap: 6, verticalGap: gap, edgeInsets: 3, topInset: clearsCorrections ? clearance - gap / 2 : 6, bottomInset: 4)
     }
 
     /// The key scale to draw with: the user's setting, reduced if the keyboard would otherwise
