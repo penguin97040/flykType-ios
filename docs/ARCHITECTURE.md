@@ -15,7 +15,7 @@ flykType is a gesture-driven iOS keyboard: you tap roughly where letters are and
 
 ## Gestures
 
-Swipes are made anywhere over the letter keys. A touch that moves less than about 18 pt is a **tap**, however long it is held, unless the key has alternates and is held still for 0.45 s, which opens the alternates bubble. A movement of 30 pt or more within 35° of one direction is a **swipe**, even after a pause.
+Swipes are made anywhere over the letter keys. A touch that moves less than about 18 pt is a **tap**, however long it is held, unless the key has alternates and is held still for 0.45 s, which opens the alternates bubble. A movement within 35° of one direction is a **swipe**, even after a pause, if it covers 30 pt or more left or right, or 40 pt or more up or down (so a tap that drifts upward isn't read as a swipe up). A quick touch (under 0.3 s) that drifts further than 18 pt but ends short of a swipe in its direction is still a tap on the key and at the point where it went down, so fast typing doesn't lose letters; a slower one, or one that went as far as a swipe before coming back, does nothing. A move of 30 pt or more that is too diagonal for a swipe also does nothing. The space bar keeps its own rules: there a drifting touch that is neither a tap nor a swipe does nothing.
 
 | Gesture | Effect |
 |---|---|

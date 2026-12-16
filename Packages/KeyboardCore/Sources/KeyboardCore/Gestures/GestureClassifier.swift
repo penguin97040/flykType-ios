@@ -33,7 +33,8 @@ public enum GestureEvent: Hashable, Sendable {
     case spaceCursorModeBegan
     /// Move the cursor by this many characters (negative is left).
     case spaceCursorDrag(deltaCharacters: Int)
-    /// Nothing recognisable (too far for a tap, too short or too diagonal for a swipe).
+    /// Nothing recognisable: too diagonal for a swipe, or a slow or wandering move too short
+    /// for one.
     case none
 }
 
@@ -46,8 +47,15 @@ public struct GestureThresholds: Hashable, Sendable {
     public var tapMaxDuration: TimeInterval = 0.35
     /// Holding still this long on a key with alternates shows them (a long-press).
     public var longPressDuration: TimeInterval = 0.45
-    /// A swipe covers at least this distance.
+    /// A swipe left or right covers at least this distance (and so does a diagonal move, for
+    /// it to count as anything but a tap).
     public var swipeMinDistance: CGFloat = 30
+    /// A swipe up or down covers at least this distance, so a tap that drifts upward isn't
+    /// read as a swipe up.
+    public var swipeMinDistanceVertical: CGFloat = 40
+    /// A quick touch off the space bar that drifts further than `tapMaxMovement` but ends short
+    /// of a swipe is still a tap if it lasts less than this.
+    public var driftTapMaxDuration: TimeInterval = 0.3
     /// The largest angle from the nearest axis for a swipe to count, in degrees.
     public var swipeMaxAngle: Double = 35
     /// Holding the space bar this long without moving starts cursor mode.
@@ -168,7 +176,17 @@ public struct TouchTracker: Sendable {
             // Any other still touch is a tap, however long it was held.
             return .tap(start.point)
         }
-        guard distance >= thresholds.swipeMinDistance, let direction = Self.direction(dx: dx, dy: dy, maxAngle: thresholds.swipeMaxAngle) else {
+        let direction = Self.direction(dx: dx, dy: dy, maxAngle: thresholds.swipeMaxAngle)
+        let swipeDistance = (direction == .up || direction == .down)
+            ? thresholds.swipeMinDistanceVertical : thresholds.swipeMinDistance
+        guard distance >= swipeDistance, let direction else {
+            // A quick touch that drifted but never went as far as a swipe is a tap where it went
+            // down, so fast typing doesn't lose letters. Not on the space bar, which keeps its
+            // own rules.
+            if !startedOnSpaceBar && touchCount == 1 && maxDistance < swipeDistance
+                && duration < thresholds.driftTapMaxDuration {
+                return .tap(start.point)
+            }
             return .none
         }
         if startedOnSpaceBar && touchCount == 1 && (direction == .left || direction == .right) {

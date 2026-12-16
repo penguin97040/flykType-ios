@@ -40,14 +40,64 @@ import Testing
         #expect(GestureClassifier.classify(down, startedOnSpaceBar: false) == .swipe(.down, fingers: 1))
     }
 
-    @Test func fortyFiveDegreeSwipeIsAmbiguous() {
+    @Test func longFortyFiveDegreeMoveIsAmbiguous() {
         let samples = Self.path(from: origin, to: CGPoint(x: 240, y: 140), duration: 0.15)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .none)
+        // Just past the swipe distance, quickly, is still nothing.
+        let short = Self.path(from: origin, to: CGPoint(x: 223, y: 123), duration: 0.1)
+        #expect(GestureClassifier.classify(short, startedOnSpaceBar: false) == .none)
+    }
+
+    @Test func quickDriftShortOfASwipeIsATapWhereItWentDown() {
+        // 24 pt sideways in 0.1 s.
+        let sideways = Self.path(from: origin, to: CGPoint(x: 224, y: 100), duration: 0.1)
+        #expect(GestureClassifier.classify(sideways, startedOnSpaceBar: false) == .tap(origin))
+        // 20 pt over 0.15 s.
+        let drift = Self.path(from: origin, to: CGPoint(x: 212, y: 116), duration: 0.15)
+        #expect(GestureClassifier.classify(drift, startedOnSpaceBar: false) == .tap(origin))
+        // Short and diagonal is a tap too.
+        let diagonal = Self.path(from: origin, to: CGPoint(x: 218, y: 118), duration: 0.12)
+        #expect(GestureClassifier.classify(diagonal, startedOnSpaceBar: false) == .tap(origin))
+    }
+
+    @Test func slowDriftShortOfASwipeIsIgnored() {
+        let samples = Self.path(from: origin, to: CGPoint(x: 224, y: 100), duration: 0.4)
         #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .none)
     }
 
-    @Test func movementBetweenTapAndSwipeIsIgnored() {
-        let samples = Self.path(from: origin, to: CGPoint(x: 224, y: 100), duration: 0.1)
+    @Test func driftThatWentAsFarAsASwipeIsNotATap() {
+        // Out 36 pt to the right and back to 20 pt, quickly.
+        var samples = Self.path(from: origin, to: CGPoint(x: 236, y: 100), duration: 0.1)
+        samples += Self.path(from: CGPoint(x: 236, y: 100), to: CGPoint(x: 220, y: 100), duration: 0.05, start: 0.11)
         #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .none)
+    }
+
+    @Test func driftOnTheSpaceBarIsUnchanged() {
+        let samples = Self.path(from: origin, to: CGPoint(x: 220, y: 100), duration: 0.15)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: true) == .none)
+    }
+
+    @Test func verticalSwipesNeedFortyPoints() {
+        // 35 pt up, quickly: a tap that drifted, not a swipe up.
+        let short = Self.path(from: origin, to: CGPoint(x: 200, y: 65), duration: 0.12)
+        #expect(GestureClassifier.classify(short, startedOnSpaceBar: false) == .tap(origin))
+        let shortDown = Self.path(from: origin, to: CGPoint(x: 200, y: 135), duration: 0.12)
+        #expect(GestureClassifier.classify(shortDown, startedOnSpaceBar: false) == .tap(origin))
+        // 45 pt up is a swipe up.
+        let long = Self.path(from: origin, to: CGPoint(x: 200, y: 55), duration: 0.12)
+        #expect(GestureClassifier.classify(long, startedOnSpaceBar: false) == .swipe(.up, fingers: 1))
+        // 35 pt up but slow is nothing.
+        let slow = Self.path(from: origin, to: CGPoint(x: 200, y: 65), duration: 0.4)
+        #expect(GestureClassifier.classify(slow, startedOnSpaceBar: false) == .none)
+    }
+
+    @Test func horizontalSwipesStillNeedThirtyPoints() {
+        let right = Self.path(from: origin, to: CGPoint(x: 230, y: 100), duration: 0.12)
+        #expect(GestureClassifier.classify(right, startedOnSpaceBar: false) == .swipe(.right, fingers: 1))
+        let left = Self.path(from: origin, to: CGPoint(x: 168, y: 100), duration: 0.12)
+        #expect(GestureClassifier.classify(left, startedOnSpaceBar: false) == .swipe(.left, fingers: 1))
+        let spaceRight = Self.path(from: origin, to: CGPoint(x: 232, y: 100), duration: 0.12)
+        #expect(GestureClassifier.classify(spaceRight, startedOnSpaceBar: true) == .spaceQuickSwipe(.right))
     }
 
     @Test func slowSwipeIsStillASwipe() {
