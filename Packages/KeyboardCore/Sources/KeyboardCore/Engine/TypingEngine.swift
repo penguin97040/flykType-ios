@@ -1573,6 +1573,7 @@ public final class TypingEngine {
                 if let used = w.recordedUse { undoUses(used) }
             }
             word = nil
+            wordBefore = nil
             autoSpace = false
             return
         }
@@ -1690,8 +1691,9 @@ public final class TypingEngine {
         return true
     }
 
-    /// Puts suggestion `index` of `current` in its place. `following` is the word in progress
-    /// after it (`wordBefore`), which stays as it is, or "" for the word just before the cursor.
+    /// Puts suggestion `index` of `current` in its place. `current` is the word just before the
+    /// cursor (`following` is ""), or `wordBefore`, with `following` the word in progress after
+    /// it, which stays as it is.
     private func replaceLiveWord(_ current: LiveWord, with index: Int, before following: String = "") {
         // The host may not show where the space bar left the cursor: the word stays shown, but
         // the text isn't changed.
@@ -2132,10 +2134,11 @@ public final class TypingEngine {
     }
 
     /// `wordBefore`, while the text before the cursor still ends with it, its space and the word
-    /// in progress. Nil in sensitive and literal fields, and for a word glued to the text before
-    /// it.
+    /// in progress. Nil in sensitive and literal fields, for a word glued to the text before it,
+    /// and for a token that is no longer a plain word (an address or a number), where swipes
+    /// change nothing, as before.
     private func wordBeforeWordInProgress() -> LiveWord? {
-        guard let w = word, let previous = wordBefore, w.attachedPrefix.isEmpty, !w.documentText.isEmpty,
+        guard let w = word, let previous = wordBefore, !w.isRaw, w.attachedPrefix.isEmpty, !w.documentText.isEmpty,
               !traits.isSensitive, !traits.isLiteral,
               contextEnds(with: previous.committed + previous.tail + w.documentText) else { return nil }
         return previous
@@ -2214,7 +2217,8 @@ public final class TypingEngine {
             // Only a word the taps nearly spell is chosen for the user; frequency, context and
             // learned words rank the candidates but can't make a far-off word the choice. Those
             // close enough come first, in score order; if none is, the letters as typed stay
-            // selected and the best guess is one swipe down.
+            // selected and the best guess is one swipe down (once the word is committed, if a
+            // word comes before it: see `wordBefore`).
             let budget = Self.correctionBudget(forTaps: inputs.count)
             let withinBudget = candidates.filter { $0.typingCost <= budget }
             candidates = withinBudget + candidates.filter { $0.typingCost > budget }

@@ -156,6 +156,53 @@ import Testing
         #expect(h.text != "so the this")
     }
 
+    @Test func swipesOnAnAddressBeingTypedChangeNothing() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge ")
+        h.type("www.goo")
+        #expect(h.state.suggestionKind == .word)
+        #expect(h.state.suggestions == ["www.goo"])
+        h.engine.swipe(.down)
+        h.engine.swipe(.up)
+        #expect(h.text == "so the www.goo")
+    }
+
+    @Test func aTappedCorrectionWhileTypingChangesTheWordBefore() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("tge ")
+        let suggestions = h.state.suggestions
+        h.type("unt")
+        h.engine.selectSuggestion(at: 0)
+        #expect(h.text == "so tge unt")
+        #expect(h.state.suggestionKind == .committedWord)
+        #expect(h.state.selectedIndex == 0)
+        h.engine.selectSuggestion(at: 1)
+        #expect(h.text == "so \(suggestions[1]) unt")
+        #expect(user.info(for: suggestions[1])?.uses == 1)
+        // Swipe left still deletes the word in progress, and swipes then pick up the word before.
+        h.engine.swipe(.left)
+        #expect(h.text == "so \(suggestions[1]) ")
+        h.engine.swipe(.down)
+        #expect(h.text != "so \(suggestions[1]) ")
+        #expect(h.state.suggestionKind == .committedWord)
+    }
+
+    @Test func aWordChosenWhileTypingItCountsWithNoWordBefore() throws {
+        let h = EngineHarness(text: "so, ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("tge")
+        h.engine.swipe(.down)
+        h.engine.swipe(.up)
+        h.engine.space()
+        #expect(h.text == "so, the ")
+        #expect(user.info(for: "the")?.uses == 1)
+        h.engine.returnKey()
+        h.type("tge")
+        h.engine.selectSuggestion(at: 1)
+        #expect(user.info(for: "the")?.uses == 2)
+    }
+
     @Test func swipeUpOnTheLiteralAddsThenRemovesTheWord() throws {
         // After a comma no word comes straight before, so swipes change the word in progress.
         let h = EngineHarness(text: "kia ora, ")
