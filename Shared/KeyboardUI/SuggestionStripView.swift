@@ -129,6 +129,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         quickScroll.showsHorizontalScrollIndicator = false
         quickScroll.delaysContentTouches = false
         quickScroll.alwaysBounceHorizontal = false
+        Self.hideEdgeEffects(of: quickScroll)
         quickPage.addSubview(quickScroll)
         quickEmptyLabel.textAlignment = .center
         quickEmptyLabel.adjustsFontSizeToFitWidth = true
@@ -160,6 +161,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         searchPill.addSubview(searchCaret)
         searchView.addSubview(searchPill)
         resultsView.showsHorizontalScrollIndicator = false
+        Self.hideEdgeEffects(of: resultsView)
         resultsView.delaysContentTouches = false
         searchView.addSubview(resultsView)
         addSubview(searchView)
@@ -399,6 +401,14 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             apply()
         }
         capsule.isHidden = target == nil
+    }
+
+    /// iOS blurs the edges of a scroll view where it meets the keyboard's frame. The strip's rows
+    /// are only as tall as that blur, so in the real keyboard it covered every chip.
+    private static func hideEdgeEffects(of scrollView: UIScrollView) {
+        for effect in [scrollView.topEdgeEffect, scrollView.leftEdgeEffect, scrollView.bottomEdgeEffect, scrollView.rightEdgeEffect] {
+            effect.isHidden = true
+        }
     }
 
     // MARK: Quick inserts
