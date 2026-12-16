@@ -779,20 +779,54 @@ import Testing
         #expect(h.text == "so hello, mate?! ")
     }
 
-    @Test func swipeDownCyclesPunctuation() {
+    @Test func swipesAfterPunctuationChangeTheWordBeforeIt() throws {
         let h = EngineHarness(text: "so ")
-        h.type("hello ")
-        h.engine.insertCharacter(".")
+        h.type("wprd!")
+        #expect(h.text == "so word! ")
+        // The row shows the word, not the marks.
+        #expect(h.state.suggestionKind == .committedWord)
+        let suggestions = h.state.suggestions
+        let selected = try #require(h.state.selectedIndex)
+        #expect(suggestions[selected] == "word")
+        h.engine.swipe(.down)
+        #expect(h.text == "so \(suggestions[selected + 1])! ")
+        #expect(h.state.selectedIndex == selected + 1)
+        h.engine.swipe(.up)
+        #expect(h.text == "so word! ")
+        h.engine.swipe(.up)
+        #expect(h.text == "so wprd! ")
+        // Still live: a mark typed now goes after it as usual.
+        #expect(h.state.suggestionKind == .committedWord)
+    }
+
+    @Test func aNameCapitalisedBeforePunctuationCanBeMadeLowercase() {
+        let h = EngineHarness(text: "good luck ")
+        h.type("auckland!", matchCase: false)
+        #expect(h.text == "good luck Auckland! ")
+        // Swipe up goes back to the letters as typed; the mark stays.
+        h.engine.swipe(.up)
+        #expect(h.text == "good luck auckland! ")
+    }
+
+    @Test func aTappedCorrectionAfterPunctuationChangesTheWord() throws {
+        let h = EngineHarness(text: "so ")
+        h.type("wprd.")
+        let index = try #require(h.state.suggestions.firstIndex(of: "wprd"))
+        h.engine.selectSuggestion(at: index)
+        #expect(h.text == "so wprd. ")
+        #expect(h.state.suggestionKind == .committedWord)
+    }
+
+    @Test func swipesCyclePunctuationWithNoWordBeforeIt() {
+        let h = EngineHarness(text: "it was 3")
+        h.engine.insertCharacter("!")
+        #expect(h.text == "it was 3! ")
         #expect(h.state.suggestionKind == .punctuation)
         h.engine.swipe(.down)
-        #expect(h.text == "so hello, ")
-        h.engine.swipe(.down)
-        #expect(h.text == "so hello? ")
+        #expect(h.text == "it was 3: ")
         h.engine.swipe(.up)
         h.engine.swipe(.up)
-        #expect(h.text == "so hello. ")
-        h.engine.swipe(.up)
-        #expect(h.text == "so hello; ")
+        #expect(h.text == "it was 3? ")
     }
 
     @Test func doubleSpaceTypesAFullStop() {
@@ -861,7 +895,7 @@ import Testing
         h.type("wprd.")
         #expect(h.text == "I typed a word. ")
         #expect(h.engine.shift == .on)
-        #expect(h.state.suggestionKind == .punctuation)
+        #expect(h.state.suggestionKind == .committedWord)
         h.type("next ", matchCase: false)
         #expect(h.text == "I typed a word. Next ")
     }
@@ -1014,13 +1048,15 @@ import Testing
         comma.type("hello, mate ")
         #expect(comma.text == "so hello, mate ")
 
-        // Swipe-down and backspace still work on the punctuation after a swallowed space.
+        // Swipe-down and backspace still work after a swallowed space.
         let s = EngineHarness(text: "so ")
-        s.type("hello. ")
+        s.type("wprd. ")
+        #expect(s.text == "so word. ")
+        let next = s.state.suggestions[(s.state.selectedIndex ?? 0) + 1]
         s.engine.swipe(.down)
-        #expect(s.text == "so hello, ")
+        #expect(s.text == "so \(next). ")
         s.engine.space()
-        #expect(s.text == "so hello,  ")
+        #expect(s.text == "so \(next).  ")
         let b = EngineHarness(text: "go to ")
         b.type("hello. ")
         b.engine.backspace()
@@ -1069,15 +1105,17 @@ import Testing
         #expect(h.text == "so ")
         #expect(user.info(for: "hello") == nil)
 
-        // After swipe-down changed the mark.
-        h.type("hello.")
+        // After swipe-down changed the word before the mark.
+        h.type("wprd.")
+        let next = h.state.suggestions[(h.state.selectedIndex ?? 0) + 1]
         h.engine.swipe(.down)
-        #expect(h.text == "so hello, ")
+        #expect(h.text == "so \(next). ")
         h.engine.swipe(.left)
-        #expect(h.text == "so hello")
+        #expect(h.text == "so \(next)")
         h.engine.swipe(.left)
         #expect(h.text == "so ")
-        #expect(user.info(for: "hello") == nil)
+        #expect(user.info(for: next) == nil)
+        #expect(user.info(for: "word") == nil)
 
         // After a swallowed space, and with a split.
         h.type("thisis? ")
@@ -1183,15 +1221,18 @@ import Testing
         #expect(h.text == "go to hello.com ")
     }
 
-    @Test func swipeDownStillCyclesTheFullStop() {
-        let h = EngineHarness(text: "so ")
-        h.type("hello.")
-        #expect(h.text == "so hello. ")
+    @Test func swipeDownChangesTheWordBeforeTheFullStop() {
+        let h = EngineHarness(text: "go to ")
+        h.type("wprd.")
+        #expect(h.text == "go to word. ")
+        let next = h.state.suggestions[(h.state.selectedIndex ?? 0) + 1]
         h.engine.swipe(.down)
-        #expect(h.text == "so hello, ")
-        // No longer a full stop: backspace is the usual one.
+        #expect(h.text == "go to \(next). ")
+        // Backspace still takes only the space, so an address can be typed on.
         h.engine.backspace()
-        #expect(h.text == "so hello,")
+        #expect(h.text == "go to \(next).")
+        h.type("com ")
+        #expect(h.text == "go to \(next).com ")
     }
 
     @Test func anythingElseAfterTheFullStopIsTypedAsUsual() {
@@ -1269,12 +1310,14 @@ import Testing
         #expect(h.text == "")
     }
 
-    @Test func swipeDownCyclesTheFullStopWhenTheHostSharesOnlyTheSentence() {
+    @Test func swipeDownChangesTheWordBeforeTheFullStopWhenTheHostSharesOnlyTheSentence() {
         let h = hostLike("so ")
-        h.typeNotifying("hello.")
+        h.typeNotifying("wprd.")
+        #expect(h.text == "so word. ")
+        let next = h.state.suggestions[(h.state.selectedIndex ?? 0) + 1]
         h.engine.swipe(.down)
         h.engine.documentDidChange()
-        #expect(h.text == "so hello, ")
+        #expect(h.text == "so \(next). ")
     }
 }
 

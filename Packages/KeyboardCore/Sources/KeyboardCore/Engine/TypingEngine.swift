@@ -938,6 +938,10 @@ public final class TypingEngine {
             guard hostAllowsEditAfterCursorMove() else { return }
             forgetCursorMove()
             replaceLiveWord(current, with: index)
+        } else if case let (punctuation, previous)? = wordBeforePunctuation() {
+            guard previous.word.suggestions.indices.contains(index), hostAllowsEditAfterCursorMove() else { return }
+            forgetCursorMove()
+            replaceLiveWord(previous, with: index, punctuation: punctuation)
         } else if livePunctuation != nil, Self.punctuationCycle.indices.contains(index) {
             forgetCursorMove()
             replaceLivePunctuation(with: Self.punctuationCycle[index])
@@ -1514,6 +1518,16 @@ public final class TypingEngine {
         return committed
     }
 
+    /// The punctuation just typed and the word before it ("Sam! "), while the text still ends
+    /// with them: swipes then change the word, not the mark. Nil when no word comes before the
+    /// mark, or in fields where words aren't changed.
+    private func wordBeforePunctuation() -> (LivePunctuation, LiveWord)? {
+        guard word == nil, live == nil, let punctuation = livePunctuation, let previous = punctuation.word,
+              !previous.word.suggestions.isEmpty, !traits.isSensitive, !traits.isLiteral,
+              contextEnds(with: previous.committed + punctuation.mark + " ") else { return nil }
+        return (punctuation, previous)
+    }
+
     /// Swipe left straight after a word and the punctuation the keyboard typed after it ("word, ",
     /// "word. ", also after swipe-down changed the mark): deletes just the punctuation and its
     /// space, leaving the word for the next swipe (see `deleteAwaitingWord`). False if that isn't
@@ -1665,6 +1679,16 @@ public final class TypingEngine {
             replaceLiveWord(current, with: (current.word.selected + delta + count) % count)
             return
         }
+        if case let (punctuation, previous)? = wordBeforePunctuation() {
+            if delta < 0 && previous.word.selected == 0 {
+                toggleUserWord(previous.word, armed: armed)
+                return
+            }
+            let count = previous.word.suggestions.count
+            guard count > 1 else { return }
+            replaceLiveWord(previous, with: (previous.word.selected + delta + count) % count, punctuation: punctuation)
+            return
+        }
         if let punctuation = livePunctuation {
             let marks = Self.punctuationCycle
             let index = marks.firstIndex(of: punctuation.mark) ?? 0
@@ -1694,12 +1718,12 @@ public final class TypingEngine {
     /// Puts suggestion `index` of `current` in its place. `current` is the word just before the
     /// cursor (`following` is ""), or `wordBefore`, with `following` the word in progress after
     /// it, which stays as it is.
-    private func replaceLiveWord(_ current: LiveWord, with index: Int, before following: String = "") {
+    private func replaceLiveWord(_ current: LiveWord, with index: Int, before following: String = "", punctuation: LivePunctuation? = nil) {
         // The host may not show where the space bar left the cursor: the word stays shown, but
         // the text isn't changed.
         guard hostAllowsEditAfterCursorMove() else { return }
         let text = current.word.suggestions[index]
-        let tail = current.tail + following
+        let tail = (punctuation.map { $0.mark + " " } ?? current.tail) + following
         guard replaceBeforeCursor(current.committed + tail, with: text + tail), contextEnds(with: text + tail) else {
             if following.isEmpty {
                 resetWordState()
@@ -1735,7 +1759,16 @@ public final class TypingEngine {
             updated.word.recordedUse = learn(updated.word)
         }
         rememberCommit(updated.word, as: text, replacing: current.committed)
-        if following.isEmpty {
+        if var punctuation {
+            // The mark stays after the changed word, and stays live.
+            punctuation.word = updated
+            livePunctuation = punctuation
+            autoSpace = true
+            // Backspace after "word. " still takes only the space, now after the new word.
+            if let stop = fullStop, !stop.spaceRemoved, stop.committed == current.committed {
+                fullStop = FullStop(word: updated.word, committed: text)
+            }
+        } else if following.isEmpty {
             live = updated
             // A word picked up from the text has whatever space the user left after it.
             if !current.word.pickedUp { autoSpace = true }
@@ -2642,6 +2675,12 @@ public final class TypingEngine {
             s.selectedIndex = live.word.selected
             s.suggestionKind = .committedWord
             s.literalIsUserWord = resources.userDictionary(for: language)?.isAdded(learnableForm(of: live.word)) ?? false
+        } else if case let (_, previous)? = wordBeforePunctuation() {
+            // After "word! " the row shows the word, which swipes change; the mark stays.
+            s.suggestions = previous.word.suggestions
+            s.selectedIndex = previous.word.selected
+            s.suggestionKind = .committedWord
+            s.literalIsUserWord = resources.userDictionary(for: language)?.isAdded(learnableForm(of: previous.word)) ?? false
         } else if let livePunctuation {
             s.suggestions = Self.punctuationCycle
             s.selectedIndex = Self.punctuationCycle.firstIndex(of: livePunctuation.mark)
