@@ -1282,6 +1282,11 @@ public final class TypingEngine {
 
     private var userRevision: Int { resources.userDictionary(for: language)?.revision ?? 0 }
 
+    /// How much a completion of a correction counts, against one of the letters typed.
+    static let correctionCompletionWeight = 0.7
+    /// Completions scoring under this fraction of the best one aren't shown.
+    static let weakPredictionFraction = 0.7
+
     /// The best words for `key`, as stored, best first.
     private func predictedWords(for key: PredictionKey, model: BigramModel) -> [String] {
         let user = resources.userDictionary(for: language)
@@ -1296,23 +1301,31 @@ public final class TypingEngine {
             return result
         }
         // Completions: likely next words that fit, then the most common words that fit.
+        // Words that start with the letters actually typed (the first prefix) count fully; those
+        // that only fit a correction count for less.
         var scored: [String: Double] = [:]
-        func fits(_ form: String) -> Bool { key.prefixes.contains { form.hasPrefix($0) } }
+        func weight(_ form: String) -> Double? {
+            guard let index = key.prefixes.firstIndex(where: { form.hasPrefix($0) }) else { return nil }
+            return index == 0 ? 1 : Self.correctionCompletionWeight
+        }
         for prediction in model.predictions(after: key.previous, limit: 64) {
-            guard let form = KeyForm.make(prediction.word, language: language), fits(form), allowed(prediction.word) else { continue }
-            scored[prediction.word] = max(scored[prediction.word] ?? 0, 1 + prediction.score)
+            guard let form = KeyForm.make(prediction.word, language: language), let weight = weight(form), allowed(prediction.word) else { continue }
+            scored[prediction.word] = max(scored[prediction.word] ?? 0, (1 + prediction.score) * weight)
         }
         if let dictionary = decoder(for: language)?.dictionary {
-            for prefix in key.prefixes {
+            for (index, prefix) in key.prefixes.enumerated() {
+                let weight = index == 0 ? 1 : Self.correctionCompletionWeight
                 for entry in dictionary.completions(ofKeyPrefix: prefix, limit: 6, excluding: offensive) where allowed(entry.display) {
                     let context = model.score(of: entry.display, after: key.previous) ?? 0
-                    let score = Double(entry.frequency) / 255 + context
+                    let score = (Double(entry.frequency) / 255 + context) * weight
                     scored[entry.display] = max(scored[entry.display] ?? 0, score)
                 }
             }
         }
-        return scored.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-            .prefix(Self.maxPredictions).map(\.key)
+        // Leave a slot empty rather than fill it with a much weaker guess.
+        let ranked = scored.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+        let floor = (ranked.first?.value ?? 0) * Self.weakPredictionFraction
+        return ranked.prefix(Self.maxPredictions).filter { $0.value >= floor }.map(\.key)
     }
 
     /// A predicted word in the case the text calls for: the word in progress's capitals, or a
