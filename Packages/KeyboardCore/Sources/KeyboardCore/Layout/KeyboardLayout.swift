@@ -139,6 +139,9 @@ public enum LayoutProvider {
         }
     }
 
+    /// Width of each key in the English second and third rows: nine keys across ten units.
+    static let englishLowerKeyWidth: Double = 10.0 / 9
+
     static func numberRow() -> KeyboardRow {
         KeyboardRow("1234567890".map { .char(String($0)) })
     }
@@ -154,13 +157,16 @@ public enum LayoutProvider {
                 "u": ["ū", "ú", "ù", "û", "ü"],
                 "c": ["ç"], "n": ["ñ"], "s": ["ß"], "y": ["ÿ"],
             ]
-            func row(_ s: String) -> [KeyDefinition] {
-                s.map { c in .char(String(c), alternates: vowelAlternates[String(c)] ?? []) }
+            func row(_ s: String, width: Double = 1) -> [KeyDefinition] {
+                s.map { c in KeyDefinition(.character(String(c)), label: String(c), width: width, alternates: vowelAlternates[String(c)] ?? []) }
             }
+            // Every row fills the full width: ten keys on top, then nine wider ones in each of
+            // the rows below (shift and backspace are the same width as the letters).
+            let wide = englishLowerKeyWidth
             return [
                 KeyboardRow(row("qwertyuiop")),
-                KeyboardRow(row("asdfghjkl")),
-                KeyboardRow([KeyDefinition(.shift, width: 1.5)] + row("zxcvbnm") + [KeyDefinition(.backspace, width: 1.5)]),
+                KeyboardRow(row("asdfghjkl", width: wide)),
+                KeyboardRow([KeyDefinition(.shift, width: wide)] + row("zxcvbnm", width: wide) + [KeyDefinition(.backspace, width: wide)]),
             ]
         case .ruRU:
             // Compact ЙЦУКЕН: rows of 11, 11 and 9 letters. Ё sits on long-press of Е, Ъ on Ь.
@@ -208,22 +214,23 @@ public enum LayoutProvider {
     /// The bottom row, built on the letter row above it: the page key sits under shift, the emoji
     /// key under the first letter, the space bar spans whole letter keys, the full stop sits
     /// under the last letter and return under backspace. Every edge lines up with an edge in the
-    /// row above (for every page, so the row doesn't move when the page changes).
+    /// letters page's row above (the same row is used on every page, so it doesn't move when the
+    /// page changes).
     static func bottomRow(language: KeyboardLanguage, page: KeyboardPage, options: LayoutOptions, unitsWide: Double) -> KeyboardRow {
-        // The width of shift and backspace on the letters page.
-        let side: Double = language == .ruRU ? 1 : 1.5
+        // The width of one key in the letter row above, which shift and backspace share.
+        let side: Double = language == .ruRU ? 1 : englishLowerKeyWidth
         let pageKey: KeyDefinition = page == .letters
             ? KeyDefinition(.page(.symbols), label: "123", width: side)
             : KeyDefinition(.page(.letters), label: language == .ruRU ? "АБВ" : "ABC", width: side)
         let period = KeyDefinition(
-            .period, label: ".", width: 1,
+            .period, label: ".", width: side,
             alternates: options.isURLOrEmailField ? urlPeriodAlternates : periodAlternates
         )
         var keys: [KeyDefinition] = [pageKey]
         if options.needsNextKeyboardKey {
-            keys.append(KeyDefinition(.nextKeyboard, width: 1))
+            keys.append(KeyDefinition(.nextKeyboard, width: side))
         }
-        keys.append(KeyDefinition(.emoji, width: 1))
+        keys.append(KeyDefinition(.emoji, width: side))
         let used = keys.reduce(0) { $0 + $1.width } + period.width + side
         keys.append(KeyDefinition(.space, label: language.displayName, width: max(3, unitsWide - used)))
         keys.append(period)
