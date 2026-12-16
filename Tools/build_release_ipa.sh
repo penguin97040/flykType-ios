@@ -9,6 +9,7 @@
 #
 # Usage: Tools/build_release_ipa.sh   (from anywhere; needs Xcode and XcodeGen)
 set -euo pipefail
+USER="${USER:-}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -90,7 +91,8 @@ for binary in "${BINARIES[@]}"; do
     if LC_ALL=C grep -a -q -F '/Users/' "$binary"; then
         fail "$name contains a /Users/ path"
     fi
-    if [[ -n "${USER:-}" ]] && LC_ALL=C grep -a -q -i -F "$USER" "$binary"; then
+    # Short names (such as "dev") match ordinary text, so only longer ones are searched for.
+    if [[ ${#USER} -ge 5 ]] && LC_ALL=C grep -a -q -i -F "$USER" "$binary"; then
         fail "$name contains the current user name"
     fi
 done
