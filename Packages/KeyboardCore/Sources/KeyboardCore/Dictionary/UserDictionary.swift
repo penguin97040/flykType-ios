@@ -165,11 +165,11 @@ public final class UserDictionary: @unchecked Sendable {
         case clear
         case clearLearned
 
-        /// Undone by a "delete learned words" made elsewhere after it.
-        var isUse: Bool {
+        /// The word a use (or undone use) counts for; nil for other changes.
+        var usedWord: String? {
             switch self {
-            case .use, .unuse: true
-            default: false
+            case .use(let word, _, _), .unuse(let word): word
+            default: nil
             }
         }
     }
@@ -180,17 +180,40 @@ public final class UserDictionary: @unchecked Sendable {
         /// Unix seconds, with fractions.
         var time: Double
         var generation: Int
+        /// Increases with every change, so a save removes exactly the changes it wrote.
+        var sequence: Int
 
         /// True if a clear recorded in `markers` happened after this change, so the change is
         /// void. Both the time and the generation must say so: the generation alone would also
         /// drop changes made after the clear but before this copy noticed it, and the time alone
-        /// would drop everything after a clear stamped by a clock that was ahead.
-        func isVoided(by markers: ClearMarkers) -> Bool {
+        /// would drop everything after a clear stamped by a clock that was ahead. A "delete
+        /// learned words" voids only uses of words it deleted: those neither added nor blocked
+        /// in `words`, the words this change would apply to.
+        func isVoided(by markers: ClearMarkers, in words: [String: WordInfo]) -> Bool {
             guard generation < markers.generation else { return false }
             if let erasedAt = markers.erasedAt, time <= erasedAt { return true }
-            if operation.isUse, let cleared = markers.learnedClearedAt, time <= cleared { return true }
+            if let word = operation.usedWord, let cleared = markers.learnedClearedAt, time <= cleared {
+                let info = words[word]
+                return !(info?.added ?? false) && !(info?.blocked ?? false)
+            }
             return false
         }
+    }
+
+    /// Applies `ops` to `words` in order, skipping those voided by `markers`. Returns the
+    /// sequence numbers of the skipped ones.
+    private static func replay(_ ops: [PendingOperation], onto words: inout [String: WordInfo], markers: ClearMarkers,
+                               afterEach: (PendingOperation) -> Void = { _ in }) -> Set<Int> {
+        var voided = Set<Int>()
+        for op in ops {
+            if op.isVoided(by: markers, in: words) {
+                voided.insert(op.sequence)
+                continue
+            }
+            apply(op.operation, to: &words)
+            afterEach(op)
+        }
+        return voided
     }
 
     /// Words kept before the least recently used learned words are dropped.
@@ -210,6 +233,9 @@ public final class UserDictionary: @unchecked Sendable {
     private let lock = NSLock()
     private var words: [String: WordInfo] = [:]
     private var pending: [PendingOperation] = []
+    private var nextSequence = 0
+    /// The clear markers in the file when it was last read or written.
+    private var knownMarkers = ClearMarkers()
     /// The clear generation in the file when it was last read or written.
     private var knownGeneration = 0
     private var revisionCounter = 0
@@ -246,10 +272,11 @@ public final class UserDictionary: @unchecked Sendable {
         lock.withLock {
             switch loaded {
             case .words(let fromDisk, let markers):
-                pending.removeAll { $0.isVoided(by: markers) }
-                knownGeneration = markers.generation
                 var merged = fromDisk
-                for op in pending { Self.apply(op.operation, to: &merged) }
+                let voided = Self.replay(pending, onto: &merged, markers: markers)
+                pending.removeAll { voided.contains($0.sequence) }
+                knownGeneration = markers.generation
+                knownMarkers = markers
                 words = merged
                 problem = nil
             case .problem(let found):
@@ -257,6 +284,17 @@ public final class UserDictionary: @unchecked Sendable {
             }
             revisionCounter += 1
         }
+    }
+
+    /// When the file says its words were last erased (or all deleted), as of the last read or
+    /// write; nil if never.
+    public var erasedAt: Date? {
+        lock.withLock { knownMarkers.erasedAt.map { Date(timeIntervalSince1970: $0) } }
+    }
+
+    /// When the file says learned words were last deleted, as of the last read or write.
+    public var learnedClearedAt: Date? {
+        lock.withLock { knownMarkers.learnedClearedAt.map { Date(timeIntervalSince1970: $0) } }
     }
 
     /// Set while the file on disk can't be used. Changes are then kept in memory only and the
@@ -377,7 +415,10 @@ public final class UserDictionary: @unchecked Sendable {
         } catch {
             return false
         }
-        lock.withLock { knownGeneration = markers.generation }
+        lock.withLock {
+            knownGeneration = markers.generation
+            knownMarkers = markers
+        }
         return true
     }
 
@@ -438,16 +479,16 @@ public final class UserDictionary: @unchecked Sendable {
                 case .problem(let found): throw FileProblemError(problem: found)
                 }
                 // Changes made before a clear saved by another copy are dropped; this copy's
-                // own clears are recorded for the others.
+                // own clears are recorded for the others, at the time they were made (so a
+                // marker from a clock that was ahead is replaced, not kept).
                 let before = markers
-                for op in ops where !op.isVoided(by: before) {
-                    Self.apply(op.operation, to: &merged)
+                _ = Self.replay(ops, onto: &merged, markers: before) { op in
                     switch op.operation {
                     case .clear:
-                        markers.erasedAt = max(markers.erasedAt ?? 0, op.time)
+                        markers.erasedAt = op.time
                         markers.generation = max(markers.generation, op.generation) + 1
                     case .clearLearned:
-                        markers.learnedClearedAt = max(markers.learnedClearedAt ?? 0, op.time)
+                        markers.learnedClearedAt = op.time
                         markers.generation = max(markers.generation, op.generation) + 1
                     default: break
                     }
@@ -466,12 +507,16 @@ public final class UserDictionary: @unchecked Sendable {
             return false
         }
         lock.withLock {
-            pending.removeFirst(min(ops.count, pending.count))
+            // Remove exactly the changes this save handled (written or dropped); others may
+            // have been removed, or added, meanwhile.
+            let lastSaved = ops.last?.sequence ?? -1
+            pending.removeAll { $0.sequence <= lastSaved }
             // Changes made while saving were stamped with the generation known before it.
             for index in pending.indices where pending[index].generation == knownGeneration {
                 pending[index].generation = markers.generation
             }
             knownGeneration = markers.generation
+            knownMarkers = markers
             var latest = merged
             for op in pending { Self.apply(op.operation, to: &latest) }
             words = latest
@@ -491,7 +536,10 @@ public final class UserDictionary: @unchecked Sendable {
     private func mutate(_ op: Operation) {
         let time = preciseTimestamp
         lock.withLock {
-            if fileURL != nil { pending.append(PendingOperation(operation: op, time: time, generation: knownGeneration)) }
+            if fileURL != nil {
+                pending.append(PendingOperation(operation: op, time: time, generation: knownGeneration, sequence: nextSequence))
+                nextSequence += 1
+            }
             if pending.count > Self.maximumPending, let oldestUse = pending.firstIndex(where: {
                 if case .use = $0.operation { true } else { false }
             }) {

@@ -7,6 +7,10 @@ import Foundation
 /// Once a language's words are merged, a marker file is written in the shared container
 /// (`LegacyMigration/<language>.done`). A later run that finds the marker never merges that
 /// language again, so if the old file couldn't be deleted its use counts aren't added twice.
+///
+/// An old file last changed at or before the shared dictionary was erased is deleted without
+/// merging, so erased words don't come back when Full Access is turned on later. One changed
+/// at or before learned words were deleted contributes only its added and blocked words.
 public enum LegacyLocalData {
     /// The marker saying `language`'s old words were merged into `sharedFolder`.
     static func markerURL(for language: KeyboardLanguage, in sharedFolder: URL) -> URL {
@@ -37,9 +41,17 @@ public enum LegacyLocalData {
                     leftBehind = true
                     continue
                 }
-                let words = old.snapshot.words
+                let shared = UserDictionary(folder: sharedFolder, language: language)
+                var words = old.snapshot.words
+                let changed = (try? fileManager.attributesOfItem(atPath: oldURL.path)[.modificationDate]) as? Date
+                if let changed {
+                    if let erased = shared.erasedAt, changed <= erased {
+                        words = [:]
+                    } else if let cleared = shared.learnedClearedAt, changed <= cleared {
+                        words = words.filter { $0.value.added || $0.value.blocked }
+                    }
+                }
                 if !words.isEmpty {
-                    let shared = UserDictionary(folder: sharedFolder, language: language)
                     guard shared.merge(words) else {
                         leftBehind = true
                         continue

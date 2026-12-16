@@ -62,12 +62,7 @@ struct QuickInsertsView: View {
             Section {
                 Button("Add quick insert") { editing = QuickInsertDraft() }
             } footer: {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Swipe sideways on the suggestion bar to type these in one tap. They're kept in this iPhone's Keychain.")
-                    if model.quickInsertsInSettingsFile {
-                        Text("Quick inserts are saved in the settings file because the Keychain isn't available.")
-                    }
-                }
+                Text("Swipe sideways on the suggestion bar to type these in one tap. \(model.quickInsertsStorageNote)")
             }
         }
         .environment(\.editMode, $editMode)

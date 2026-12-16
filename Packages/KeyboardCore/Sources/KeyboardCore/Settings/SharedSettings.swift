@@ -180,12 +180,20 @@ public struct QuickInsert: Codable, Hashable, Sendable, Identifiable {
 /// Reads and writes settings in the shared App Group container, and the quick inserts in the
 /// Keychain.
 ///
-/// Quick inserts saved by earlier versions in the settings are moved to the Keychain the first
-/// time they are loaded (and removed from the settings once the Keychain has them). If the
-/// Keychain can't be used (an unsigned build, or the keyboard without Full Access), they stay
-/// in the settings, so nothing is lost, and `quickInsertsInSettingsFile` is true.
+/// Quick inserts found in the settings (saved by an earlier version, or kept there while the
+/// Keychain couldn't be used) are merged into the Keychain item when it can be read and written,
+/// then removed from the settings. If the Keychain can't be used (an unsigned build, or the
+/// keyboard without Full Access), they stay in the settings, so nothing is lost, and
+/// `quickInsertsInSettingsFile` is true. A Keychain failure is remembered, and the Keychain left
+/// alone, until `retryKeychain()` (called when the app or keyboard comes back to the front).
+///
+/// Keychain items outlive the app, so on the first run after a fresh install (no settings and
+/// no install marker in the App Group) the quick inserts item is deleted, like everything else
+/// the app had.
 public final class SettingsStore: @unchecked Sendable {
     public static let settingsKey = "keyboardSettings.v1"
+    /// Set in the App Group defaults once the fresh-install check has been done.
+    public static let installMarkerKey = "installChecked.v1"
     /// Posted after settings change (including quick inserts).
     public static let changeNotification = "app.flyktype.settingsChanged"
     /// Posted after the app changes, deletes or erases words or recent emojis.
@@ -195,29 +203,44 @@ public final class SettingsStore: @unchecked Sendable {
     public let appGroupID: String?
     /// Nil keeps quick inserts in the settings, as earlier versions did.
     public let quickInsertStore: QuickInsertStore?
+    /// Whether this copy may decide the app was freshly installed. Only true where the App Group
+    /// defaults are really shared, so a copy that can't see them never mistakes that for a
+    /// fresh install.
+    public let checksForFreshInstall: Bool
 
     private let lock = NSLock()
     /// The quick inserts last loaded or saved, to tell whether a save changes them.
     private var lastQuickInserts: [QuickInsert]?
     private var quickInsertsInBlob = false
+    /// The Keychain failed since the last `retryKeychain()`; it is left alone until then.
+    private var keychainFailed = false
+    private var installChecked = false
 
     /// - Parameters:
     ///   - appGroupID: read from the `FlykAppGroup` Info.plist key by the app and keyboard.
     ///   - quickInsertStore: where quick inserts are kept; nil keeps them in the settings.
     ///   - defaults: overrides the App Group's defaults (for tests).
-    public init(appGroupID: String?, quickInsertStore: QuickInsertStore? = nil, defaults: UserDefaults? = nil) {
+    ///   - checksForFreshInstall: see `checksForFreshInstall`.
+    public init(appGroupID: String?, quickInsertStore: QuickInsertStore? = nil, defaults: UserDefaults? = nil,
+                checksForFreshInstall: Bool = false) {
         self.appGroupID = appGroupID
         self.quickInsertStore = quickInsertStore
         self.defaults = defaults ?? appGroupID.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+        self.checksForFreshInstall = checksForFreshInstall
     }
 
     /// The store the app and keyboard use: the App Group and Keychain group from the main
-    /// bundle's Info.plist.
-    public static func forMainBundle() -> SettingsStore {
+    /// bundle's Info.plist. `canSeeSharedSettings` is false for the keyboard without Full Access.
+    public static func forMainBundle(canSeeSharedSettings: Bool = true) -> SettingsStore {
         let info = Bundle.main.object(forInfoDictionaryKey: "FlykKeychainGroup") as? String
         let keychain = QuickInsertStore.system(accessGroup: keychainAccessGroup(fromInfoValue: info),
                                                sharedGroupName: keychainGroupName(fromInfoValue: info))
-        return SettingsStore(appGroupID: bundleAppGroupID, quickInsertStore: keychain)
+        let appGroupID = bundleAppGroupID
+        let hasContainer = appGroupID.flatMap {
+            FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
+        } != nil
+        return SettingsStore(appGroupID: appGroupID, quickInsertStore: keychain,
+                             checksForFreshInstall: canSeeSharedSettings && hasContainer)
     }
 
     /// The App Group ID from the main bundle's Info.plist.
@@ -268,7 +291,51 @@ public final class SettingsStore: @unchecked Sendable {
         lock.withLock { quickInsertStore != nil && quickInsertsInBlob }
     }
 
+    /// Lets the next load or save try the Keychain again after a failure. Call when the app or
+    /// keyboard comes back to the front.
+    public func retryKeychain() {
+        lock.withLock {
+            keychainFailed = false
+            if !defaults.bool(forKey: Self.installMarkerKey) { installChecked = false }
+        }
+        quickInsertStore?.reset()
+    }
+
+    /// Quick inserts from the Keychain and from the settings together: the Keychain's order,
+    /// then any only in the settings. Where both have the same `id`, the settings' copy wins (it
+    /// was saved while the Keychain couldn't be used, so it is the newer).
+    public static func mergeQuickInserts(keychain: [QuickInsert], settings: [QuickInsert]) -> [QuickInsert] {
+        let fromSettings = Dictionary(settings.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        var merged = keychain.map { fromSettings[$0.id] ?? $0 }
+        let inKeychain = Set(keychain.map(\.id))
+        merged += settings.filter { !inKeychain.contains($0.id) }
+        return merged
+    }
+
+    /// On the first run after a fresh install, deletes the quick inserts a previous install left
+    /// in the Keychain. Not fresh if there are settings already (an upgrade) or the marker is set.
+    private func checkForFreshInstall() {
+        guard checksForFreshInstall, let quickInsertStore else { return }
+        let needed: Bool = lock.withLock {
+            guard !installChecked else { return false }
+            installChecked = true
+            return !keychainFailed
+        }
+        guard needed, !defaults.bool(forKey: Self.installMarkerKey) else { return }
+        if defaults.data(forKey: Self.settingsKey) == nil {
+            do {
+                try quickInsertStore.delete()
+            } catch {
+                // Tried again after `retryKeychain()`.
+                lock.withLock { keychainFailed = true }
+                return
+            }
+        }
+        defaults.set(true, forKey: Self.installMarkerKey)
+    }
+
     public func load() -> KeyboardSettings {
+        checkForFreshInstall()
         var settings = KeyboardSettings()
         if let data = defaults.data(forKey: Self.settingsKey),
            let decoded = try? JSONDecoder().decode(KeyboardSettings.self, from: data) {
@@ -276,20 +343,23 @@ public final class SettingsStore: @unchecked Sendable {
         }
         let fromBlob = settings.quickInserts
         var inBlob = true
-        if let quickInsertStore {
-            if !fromBlob.isEmpty {
-                // Left by an earlier version, or kept here while the Keychain couldn't be used.
-                if (try? quickInsertStore.save(fromBlob)) != nil {
+        if let quickInsertStore, !lock.withLock({ keychainFailed }) {
+            do {
+                let stored = try quickInsertStore.load() ?? []
+                if fromBlob.isEmpty {
+                    settings.quickInserts = stored
                     inBlob = false
-                    writeBlob(settings, quickInserts: nil)
-                }
-            } else {
-                do {
-                    settings.quickInserts = try quickInsertStore.load() ?? []
+                } else {
+                    // Left by an earlier version, or kept here while the Keychain couldn't be
+                    // used: merge rather than replace what the Keychain has.
+                    let merged = Self.mergeQuickInserts(keychain: stored, settings: fromBlob)
+                    settings.quickInserts = merged
+                    if merged != stored { try quickInsertStore.save(merged) }
+                    removeQuickInsertsFromBlob()
                     inBlob = false
-                } catch {
-                    // The Keychain can't be read here: show what the settings hold (nothing).
                 }
+            } catch {
+                lock.withLock { keychainFailed = true }
             }
         }
         lock.withLock {
@@ -302,14 +372,21 @@ public final class SettingsStore: @unchecked Sendable {
     public func save(_ settings: KeyboardSettings) {
         // Know what is saved now before deciding what changed.
         if lock.withLock({ lastQuickInserts == nil }) { _ = load() }
-        let (last, wasInBlob) = lock.withLock { (lastQuickInserts, quickInsertsInBlob) }
+        let (last, wasInBlob, failed) = lock.withLock { (lastQuickInserts, quickInsertsInBlob, keychainFailed) }
         var inBlob = wasInBlob
         if let quickInsertStore {
-            // Only quick inserts the caller changed are written, so a copy that couldn't read
-            // the Keychain never writes its (possibly empty) list over the saved one.
-            let changed = last.map { $0 != settings.quickInserts } ?? !settings.quickInserts.isEmpty
-            if changed {
-                inBlob = (try? quickInsertStore.save(settings.quickInserts)) == nil
+            if failed || wasInBlob {
+                // The list may have been built without the Keychain's copy: keep it in the
+                // settings, to be merged in once the Keychain can be used.
+                inBlob = true
+            } else if last != settings.quickInserts {
+                // Only quick inserts the caller changed are written.
+                do {
+                    try quickInsertStore.save(settings.quickInserts)
+                } catch {
+                    lock.withLock { keychainFailed = true }
+                    inBlob = true
+                }
             }
         } else {
             inBlob = true
@@ -320,6 +397,17 @@ public final class SettingsStore: @unchecked Sendable {
             quickInsertsInBlob = inBlob
         }
         postChangeNotification()
+    }
+
+    /// Removes the quick inserts from the latest settings in the App Group, leaving every other
+    /// setting as it is now (another process may have changed one since this one read them).
+    private func removeQuickInsertsFromBlob() {
+        guard let data = defaults.data(forKey: Self.settingsKey),
+              var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              object.removeValue(forKey: "quickInserts") != nil,
+              let cleaned = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        else { return }
+        defaults.set(cleaned, forKey: Self.settingsKey)
     }
 
     /// The settings with, when given, quick inserts kept alongside them.

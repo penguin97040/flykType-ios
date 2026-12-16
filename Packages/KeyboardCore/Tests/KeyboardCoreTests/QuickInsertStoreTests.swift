@@ -7,7 +7,11 @@ final class FakeKeychainItem: KeychainItemAccess, @unchecked Sendable {
     private let lock = NSLock()
     private var stored: Data?
     private var error: KeychainError?
+    private var writeError: KeychainError?
     private(set) var writes = 0
+    private(set) var writeAttempts = 0
+    /// Runs during each successful write, as if another process acted at that moment.
+    var onWrite: (@Sendable () -> Void)?
 
     init(data: Data? = nil, failure: KeychainError? = nil) {
         stored = data
@@ -19,6 +23,11 @@ final class FakeKeychainItem: KeychainItemAccess, @unchecked Sendable {
         get { lock.withLock { error } }
         set { lock.withLock { error = newValue } }
     }
+    /// Makes only writes fail.
+    var writeFailure: KeychainError? {
+        get { lock.withLock { writeError } }
+        set { lock.withLock { writeError = newValue } }
+    }
 
     func read() throws -> Data? {
         try lock.withLock {
@@ -29,10 +38,13 @@ final class FakeKeychainItem: KeychainItemAccess, @unchecked Sendable {
 
     func write(_ data: Data) throws {
         try lock.withLock {
+            writeAttempts += 1
             if let error { throw error }
+            if let writeError { throw writeError }
             stored = data
             writes += 1
         }
+        onWrite?()
     }
 
     func delete() throws {
@@ -219,11 +231,289 @@ final class FakeKeychainItem: KeychainItemAccess, @unchecked Sendable {
 
     @Test func onlyTheSharedGroupCounts() {
         let name = "app.flyktype.ios.shared"
-        #expect(SystemKeychainItem.isShared("ABCDE12345.app.flyktype.ios.shared", name: name))
-        #expect(SystemKeychainItem.isShared("app.flyktype.ios.shared", name: name))
-        #expect(!SystemKeychainItem.isShared("ABCDE12345.app.flyktype.ios", name: name))
-        #expect(!SystemKeychainItem.isShared("ABCDE12345.app.flyktype.ios.keyboard", name: name))
-        #expect(!SystemKeychainItem.isShared("ABCDE12345.xapp.flyktype.ios.shared", name: name))
-        #expect(!SystemKeychainItem.isShared(nil, name: name))
+        #expect(SharedKeychainItem.isShared("ABCDE12345.app.flyktype.ios.shared", name: name))
+        #expect(SharedKeychainItem.isShared("app.flyktype.ios.shared", name: name))
+        #expect(!SharedKeychainItem.isShared("ABCDE12345.app.flyktype.ios", name: name))
+        #expect(!SharedKeychainItem.isShared("ABCDE12345.app.flyktype.ios.keyboard", name: name))
+        #expect(!SharedKeychainItem.isShared("ABCDE12345.xapp.flyktype.ios.shared", name: name))
+        #expect(!SharedKeychainItem.isShared(nil, name: name))
+    }
+
+    // MARK: Merging with what the Keychain already has
+
+    static let work = QuickInsert(label: "Work email", text: "work@example.co.nz")
+
+    @Test func settingsQuickInsertsAreMergedIntoTheKeychainNotWrittenOverIt() throws {
+        let defaults = Self.freshDefaults()
+        let fake = FakeKeychainItem()
+        // Saved in the Keychain by an earlier, signed install.
+        try QuickInsertStore(keychain: fake).save([Self.email, Self.mobile])
+        // A build without the Keychain kept a new one, and an edit of Email, in the settings.
+        var edited = Self.email
+        edited.text = "new@example.co.nz"
+        defaults.set(try Self.oldBlob([Self.work, edited]), forKey: SettingsStore.settingsKey)
+
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults)
+        let expected = [edited, Self.mobile, Self.work]
+        #expect(store.load().quickInserts == expected)
+        #expect(try QuickInsertStore(keychain: fake).load() == expected)
+        #expect(!Self.blobText(defaults).contains("quickInserts"))
+    }
+
+    @Test func mergeKeepsKeychainOrderAndPrefersTheSettingsCopy() {
+        var edited = Self.mobile
+        edited.label = "Phone"
+        let merged = SettingsStore.mergeQuickInserts(keychain: [Self.email, Self.mobile], settings: [Self.work, edited])
+        #expect(merged == [Self.email, edited, Self.work])
+        #expect(SettingsStore.mergeQuickInserts(keychain: [], settings: [Self.work]) == [Self.work])
+        #expect(SettingsStore.mergeQuickInserts(keychain: [Self.email], settings: []) == [Self.email])
+    }
+
+    @Test func afterAFailedReadChangesStayInTheSettings() throws {
+        let defaults = Self.freshDefaults()
+        let fake = FakeKeychainItem()
+        try QuickInsertStore(keychain: fake).save([Self.email, Self.mobile])
+        fake.failure = KeychainError(status: -25300 - 8) // any error other than "not found"
+        let app = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults)
+        var settings = app.load()
+        #expect(settings.quickInserts.isEmpty)
+        #expect(app.quickInsertsInSettingsFile)
+
+        // The Keychain comes back, but this copy's list was built on a failed read.
+        fake.failure = nil
+        let writes = fake.writes
+        settings.quickInserts = [Self.work]
+        app.save(settings)
+        #expect(fake.writes == writes)
+        #expect(try QuickInsertStore(keychain: fake).load() == [Self.email, Self.mobile])
+        #expect(Self.blobText(defaults).contains("work@example"))
+
+        // When the app comes back to the front, they are merged.
+        app.retryKeychain()
+        #expect(app.load().quickInserts == [Self.email, Self.mobile, Self.work])
+        #expect(!app.quickInsertsInSettingsFile)
+        #expect(try QuickInsertStore(keychain: fake).load() == [Self.email, Self.mobile, Self.work])
+    }
+
+    // MARK: Retrying and the settings file
+
+    @Test func aFailedWriteIsNotRetriedUntilTheAppComesBack() throws {
+        let defaults = Self.freshDefaults()
+        defaults.set(try Self.oldBlob([Self.email]), forKey: SettingsStore.settingsKey)
+        let fake = FakeKeychainItem()
+        fake.writeFailure = KeychainError(status: KeychainError.missingEntitlementStatus)
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults)
+        for _ in 0..<5 { #expect(store.load().quickInserts == [Self.email]) }
+        #expect(fake.writeAttempts == 1)
+        #expect(store.quickInsertsInSettingsFile)
+        store.retryKeychain()
+        _ = store.load()
+        #expect(fake.writeAttempts == 2)
+        fake.writeFailure = nil
+        store.retryKeychain()
+        #expect(store.load().quickInserts == [Self.email])
+        #expect(!store.quickInsertsInSettingsFile)
+        #expect(!Self.blobText(defaults).contains("someone@example"))
+    }
+
+    @Test func movingQuickInsertsOutKeepsASettingSavedMeanwhile() throws {
+        let defaults = Self.freshDefaults()
+        defaults.set(try Self.oldBlob([Self.email]), forKey: SettingsStore.settingsKey)
+        let fake = FakeKeychainItem()
+        // While this copy writes the Keychain, the other process saves a new key style.
+        nonisolated(unsafe) let shared = defaults
+        fake.onWrite = {
+            let other = SettingsStore(appGroupID: nil, defaults: shared)
+            var settings = other.load()
+            settings.keyStyle = .outlineFree
+            settings.quickInserts = []
+            other.save(settings)
+            // Put the quick inserts back as they were, as the other copy never touched them.
+            var object = (try? JSONSerialization.jsonObject(with: shared.data(forKey: SettingsStore.settingsKey)!)) as! [String: Any]
+            object["quickInserts"] = [["id": Self.email.id.uuidString, "label": Self.email.label, "text": Self.email.text]]
+            shared.set(try! JSONSerialization.data(withJSONObject: object), forKey: SettingsStore.settingsKey)
+        }
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults)
+        #expect(store.load().quickInserts == [Self.email])
+        fake.onWrite = nil
+        let latest = try JSONDecoder().decode(KeyboardSettings.self, from: try #require(defaults.data(forKey: SettingsStore.settingsKey)))
+        #expect(latest.keyStyle == .outlineFree)
+        #expect(latest.quickInserts.isEmpty)
+    }
+
+    // MARK: Fresh installs
+
+    @Test func aFreshInstallDeletesQuickInsertsLeftInTheKeychain() throws {
+        let defaults = Self.freshDefaults()
+        let fake = FakeKeychainItem()
+        try QuickInsertStore(keychain: fake).save([Self.email])
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults,
+                                  checksForFreshInstall: true)
+        #expect(store.load().quickInserts.isEmpty)
+        #expect(fake.data == nil)
+        #expect(defaults.bool(forKey: SettingsStore.installMarkerKey))
+
+        // Only the first run counts: quick inserts added afterwards stay.
+        var settings = store.load()
+        settings.quickInserts = [Self.mobile]
+        store.save(settings)
+        let later = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults,
+                                  checksForFreshInstall: true)
+        #expect(later.load().quickInserts == [Self.mobile])
+    }
+
+    @Test func anUpgradeIsNotAFreshInstall() throws {
+        // Settings from 0.1.1, with no install marker.
+        let defaults = Self.freshDefaults()
+        defaults.set(Data(#"{"keyStyle":"joined"}"#.utf8), forKey: SettingsStore.settingsKey)
+        let fake = FakeKeychainItem()
+        try QuickInsertStore(keychain: fake).save([Self.email])
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults,
+                                  checksForFreshInstall: true)
+        #expect(store.load().quickInserts == [Self.email])
+        #expect(defaults.bool(forKey: SettingsStore.installMarkerKey))
+    }
+
+    @Test func aCopyThatCantSeeTheSharedSettingsNeverDeletes() throws {
+        let fake = FakeKeychainItem()
+        try QuickInsertStore(keychain: fake).save([Self.email])
+        let keyboard = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: Self.freshDefaults(),
+                                     checksForFreshInstall: false)
+        #expect(keyboard.load().quickInserts == [Self.email])
+        #expect(fake.data != nil)
+    }
+
+    @Test func aFreshInstallCheckThatFailsIsTriedAgain() throws {
+        let defaults = Self.freshDefaults()
+        let fake = FakeKeychainItem()
+        try QuickInsertStore(keychain: fake).save([Self.email])
+        fake.failure = KeychainError(status: KeychainError.missingEntitlementStatus)
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults,
+                                  checksForFreshInstall: true)
+        _ = store.load()
+        #expect(!defaults.bool(forKey: SettingsStore.installMarkerKey))
+        fake.failure = nil
+        store.retryKeychain()
+        #expect(store.load().quickInserts.isEmpty)
+        #expect(fake.data == nil)
+        #expect(defaults.bool(forKey: SettingsStore.installMarkerKey))
+    }
+}
+
+/// A Keychain with entitlements, for testing how the shared group is chosen.
+final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    /// The group items go in when none is named.
+    let defaultGroup: String
+    /// Groups that may be named.
+    let allowedGroups: Set<String>
+    private var items: [String: Data] = [:]
+    private(set) var probes = 0
+
+    init(defaultGroup: String, allowedGroups: Set<String>) {
+        self.defaultGroup = defaultGroup
+        self.allowedGroups = allowedGroups
+    }
+
+    func contents(of group: String) -> Data? { lock.withLock { items[group] } }
+
+    private func check(_ group: String?) throws -> String {
+        guard let group else { return defaultGroup }
+        guard group == defaultGroup || allowedGroups.contains(group) else {
+            throw KeychainError(status: KeychainError.missingEntitlementStatus)
+        }
+        return group
+    }
+
+    func defaultAccessGroup() throws -> String? {
+        lock.withLock { probes += 1 }
+        return defaultGroup
+    }
+
+    func read(service: String, account: String, group: String?) throws -> (data: Data, group: String?)? {
+        if let group {
+            let named = try check(group)
+            return lock.withLock { items[named].map { ($0, named) } }
+        }
+        // Without a group, every allowed group is searched.
+        return lock.withLock {
+            for candidate in [defaultGroup] + allowedGroups.sorted() {
+                if let data = items[candidate] { return (data, candidate) }
+            }
+            return nil
+        }
+    }
+
+    func write(_ data: Data, service: String, account: String, group: String?) throws -> String? {
+        let target = try check(group)
+        lock.withLock { items[target] = data }
+        return target
+    }
+
+    func delete(service: String, account: String, group: String?) throws {
+        let target = try check(group)
+        lock.withLock { items[target] = nil }
+    }
+}
+
+@Suite struct SharedKeychainGroupTests {
+    static let name = "app.flyktype.ios.shared"
+
+    static func item(_ backend: FakeKeychainBackend, accessGroup: String? = nil) -> SharedKeychainItem {
+        SharedKeychainItem(backend: backend, service: "s", account: "a", accessGroup: accessGroup, sharedGroupName: name)
+    }
+
+    @Test func prefixParsing() {
+        #expect(SharedKeychainItem.appIdentifierPrefix(of: "ABCDE12345.app.flyktype.ios") == "ABCDE12345")
+        #expect(SharedKeychainItem.appIdentifierPrefix(of: "ABCDE12345.app.flyktype.ios.shared") == "ABCDE12345")
+        #expect(SharedKeychainItem.appIdentifierPrefix(of: "app.flyktype.ios.shared") == nil)
+        #expect(SharedKeychainItem.appIdentifierPrefix(of: "abcde12345.app") == nil)
+        #expect(SharedKeychainItem.appIdentifierPrefix(of: "ABCDE1234.app") == nil)
+        #expect(SharedKeychainItem.appIdentifierPrefix(of: "ABCDE12345") == nil)
+        #expect(SharedKeychainItem.appIdentifierPrefix(of: nil) == nil)
+    }
+
+    @Test func aResignedBuildFindsItsPrefixAndNamesTheSharedGroup() throws {
+        // A sideloaded build: each target's default group is its own app ID, but the team's
+        // groups may be named.
+        let app = FakeKeychainBackend(defaultGroup: "ABCDE12345.app.flyktype.ios", allowedGroups: ["ABCDE12345.\(Self.name)"])
+        let item = Self.item(app)
+        #expect(try item.mode == .named("ABCDE12345.\(Self.name)", canFallBack: true))
+        try item.write(Data("x".utf8))
+        #expect(app.contents(of: "ABCDE12345.\(Self.name)") == Data("x".utf8))
+        #expect(app.contents(of: "ABCDE12345.app.flyktype.ios") == nil)
+        #expect(try item.read() == Data("x".utf8))
+        // The group is worked out once, until reset.
+        #expect(app.probes == 1)
+        item.reset()
+        _ = try item.read()
+        #expect(app.probes == 2)
+    }
+
+    @Test func withoutTheSharedGroupTheDefaultGroupIsCheckedAndRefused() throws {
+        // Re-signed without any Keychain sharing: only the target's own group.
+        let backend = FakeKeychainBackend(defaultGroup: "ABCDE12345.app.flyktype.ios", allowedGroups: [])
+        let item = Self.item(backend)
+        #expect(throws: KeychainError(status: KeychainError.missingEntitlementStatus)) { try item.write(Data("x".utf8)) }
+        #expect(try item.mode == .defaultGroup)
+        #expect(backend.contents(of: "ABCDE12345.app.flyktype.ios") == nil)
+    }
+
+    @Test func anUnsignedSimulatorBuildUsesTheDefaultGroupWhenItIsTheSharedOne() throws {
+        let backend = FakeKeychainBackend(defaultGroup: Self.name, allowedGroups: [])
+        let item = Self.item(backend)
+        #expect(try item.mode == .defaultGroup)
+        try item.write(Data("x".utf8))
+        #expect(try item.read() == Data("x".utf8))
+        try item.delete()
+        #expect(try item.read() == nil)
+    }
+
+    @Test func aSignedBuildUsesTheGroupItWasGiven() throws {
+        let backend = FakeKeychainBackend(defaultGroup: "ABCDE12345.\(Self.name)", allowedGroups: [])
+        let item = Self.item(backend, accessGroup: "ABCDE12345.\(Self.name)")
+        try item.write(Data("x".utf8))
+        #expect(backend.probes == 0)
+        #expect(try item.mode == .named("ABCDE12345.\(Self.name)", canFallBack: false))
     }
 }

@@ -10,6 +10,10 @@
 # Set CACHE_DIR to use another cache location.
 set -eu
 
+# Largest download allowed. The biggest source is about 36 MB; this leaves plenty of room
+# while stopping a misbehaving server from filling the disk.
+MAX_BYTES=268435456  # 256 MB
+
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LOCK="$HERE/sources.lock"
 CACHE="${CACHE_DIR:-$HERE/.cache}"
@@ -28,18 +32,25 @@ wanted() {
 
 # Folders to fetch, then start each one empty.
 folders=$(grep -v '^#' "$LOCK" | grep -v '^$' | awk '{print $3}' | sed 's|/.*||' | sort -u)
+# Every folder asked for must be in the lock file.
+for arg in "$@"; do
+  found=no
+  for d in $folders; do [ "$d" = "$arg" ] && found=yes; done
+  if [ "$found" = no ]; then echo "unknown folder: $arg (not in $LOCK)" >&2; exit 1; fi
+done
 for d in $folders; do
   case "$d" in ''|.*|*/*) echo "bad folder name: $d" >&2; exit 1 ;; esac
   if wanted "$d" "$@"; then rm -rf "${CACHE:?}/$d"; mkdir -p "$CACHE/$d"; fi
 done
 
-while read -r url hash name; do
+# The `|| [ -n "$url" ]` also reads a last line with no newline at the end.
+while read -r url hash name || [ -n "$url" ]; do
   case "$url" in ''|'#'*) continue ;; esac
   case "$name" in /*|*..*) echo "bad path: $name" >&2; exit 1 ;; esac
   folder="${name%%/*}"
   wanted "$folder" "$@" || continue
   tmp="$CACHE/$folder/.download.$$"
-  curl --fail --location --proto '=https' --silent --show-error -o "$tmp" "$url"
+  curl --fail --location --proto '=https' --max-filesize "$MAX_BYTES" --silent --show-error -o "$tmp" "$url"
   actual="$(sha256 "$tmp")"
   if [ "$actual" != "$hash" ]; then
     rm -f "$tmp"

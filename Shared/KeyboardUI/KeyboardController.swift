@@ -78,7 +78,9 @@ final class KeyboardController {
         KeyboardFonts.ensureRegistered()
         self.document = document
         self.host = host
-        let store = SettingsStore.forMainBundle()
+        // Without Full Access the keyboard may not see the shared settings, so it never decides
+        // the app was freshly installed.
+        let store = SettingsStore.forMainBundle(canSeeSharedSettings: host.hasFullAccess)
         settingsStore = store
         settings = store.load()
         // Without Full Access the keyboard can't write to the App Group container, and the
@@ -129,6 +131,8 @@ final class KeyboardController {
 
     /// The keyboard is about to show (for a new field or after being hidden).
     func keyboardWillAppear() {
+        // A Keychain failure is only retried when the keyboard comes back.
+        settingsStore.retryKeychain()
         reloadSettings()
         engine.reloadUserDictionaries()
         recents.reload()

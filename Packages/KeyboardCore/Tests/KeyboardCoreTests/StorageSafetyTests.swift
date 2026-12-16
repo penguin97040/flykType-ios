@@ -297,6 +297,74 @@ import Testing
         #expect(UserDictionary(folder: shared, language: .enNZ).info(for: "mate")?.uses == 1)
     }
 
+    @Test func legacyWordsOlderThanAnEraseAreNotMerged() throws {
+        let legacy = Fixtures.temporaryFolder().appendingPathComponent("flykType", isDirectory: true)
+        let shared = Fixtures.temporaryFolder()
+        let old = UserDictionary(folder: legacy, language: .enNZ)
+        old.recordUse("secret")
+        old.add("ponga")
+        #expect(old.save())
+        let oldURL = try #require(old.fileURL)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: oldURL.path)
+        // Erased in the app before Full Access was ever turned on.
+        #expect(UserDictionary(folder: shared, language: .enNZ).erase())
+
+        #expect(LegacyLocalData.migrate(from: legacy, into: shared))
+        #expect(UserDictionary(folder: shared, language: .enNZ).items().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: oldURL.path))
+    }
+
+    @Test func legacyLearnedWordsOlderThanADeleteLearnedAreNotMerged() throws {
+        let legacy = Fixtures.temporaryFolder().appendingPathComponent("flykType", isDirectory: true)
+        let shared = Fixtures.temporaryFolder()
+        let old = UserDictionary(folder: legacy, language: .enNZ)
+        old.recordUse("secret")
+        old.add("ponga")
+        old.recordUse("ponga")
+        #expect(old.save())
+        let oldURL = try #require(old.fileURL)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: oldURL.path)
+        let sharedEnglish = UserDictionary(folder: shared, language: .enNZ)
+        sharedEnglish.add("kiwi")
+        #expect(sharedEnglish.deleteLearnedWords())
+
+        #expect(LegacyLocalData.migrate(from: legacy, into: shared))
+        let english = UserDictionary(folder: shared, language: .enNZ)
+        #expect(english.items().map(\.word) == ["kiwi", "ponga"])
+        #expect(english.info(for: "ponga")?.uses == 1)
+    }
+
+    @Test func legacyWordsNewerThanAnEraseAreMerged() throws {
+        let legacy = Fixtures.temporaryFolder().appendingPathComponent("flykType", isDirectory: true)
+        let shared = Fixtures.temporaryFolder()
+        #expect(UserDictionary(folder: shared, language: .enNZ, now: { Date(timeIntervalSinceNow: -60) }).erase())
+        let old = UserDictionary(folder: legacy, language: .enNZ)
+        old.recordUse("mate")
+        #expect(old.save())
+        #expect(LegacyLocalData.migrate(from: legacy, into: shared))
+        #expect(UserDictionary(folder: shared, language: .enNZ).info(for: "mate")?.uses == 1)
+    }
+
+    @Test func aLegacyFileThatReappearsAfterMigratingIsDeletedUnmerged() throws {
+        let legacy = Fixtures.temporaryFolder().appendingPathComponent("flykType", isDirectory: true)
+        let shared = Fixtures.temporaryFolder()
+        let old = UserDictionary(folder: legacy, language: .enNZ)
+        old.recordUse("mate")
+        #expect(old.save())
+        #expect(LegacyLocalData.migrate(from: legacy, into: shared))
+        #expect(FileManager.default.fileExists(atPath: LegacyLocalData.markerURL(for: .enNZ, in: shared).path))
+
+        let again = UserDictionary(folder: legacy, language: .enNZ)
+        again.recordUse("mate")
+        again.recordUse("other")
+        #expect(again.save())
+        #expect(LegacyLocalData.migrate(from: legacy, into: shared))
+        let english = UserDictionary(folder: shared, language: .enNZ)
+        #expect(english.info(for: "mate")?.uses == 1)
+        #expect(english.info(for: "other") == nil)
+        #expect(!FileManager.default.fileExists(atPath: legacy.path))
+    }
+
     @Test func unreadableLegacyDataIsLeftInPlace() throws {
         let legacy = Fixtures.temporaryFolder()
         let shared = Fixtures.temporaryFolder()
@@ -437,8 +505,11 @@ import Testing
         #expect(keyboard.save())
         keyboard.recordUse("mate")
         keyboard.recordUse("secret")
-        // An added word typed before the clear keeps its mark, not the unsaved use.
+        // Deleting learned words keeps added words with their counts, so an unsaved use of an
+        // added word is kept too, and so is a block made before the clear.
         keyboard.recordUse("ponga")
+        keyboard.block("heck")
+        keyboard.recordUse("heck")
 
         clock.seconds += 1
         app.reload()
@@ -448,17 +519,38 @@ import Testing
 
         clock.seconds += 1
         keyboard.reload()
-        #expect(keyboard.items().map(\.word) == ["ponga"])
-        #expect(keyboard.info(for: "ponga")?.uses == 1)
+        #expect(keyboard.items().map(\.word) == ["heck", "ponga"])
+        #expect(keyboard.info(for: "ponga")?.uses == 2)
+        #expect(keyboard.info(for: "heck")?.uses == 1)
         #expect(keyboard.save())
         let reopened = UserDictionary(folder: folder, language: .enNZ)
-        #expect(reopened.items().map(\.word) == ["ponga"])
-        #expect(reopened.info(for: "ponga")?.uses == 1)
+        #expect(reopened.items().map(\.word) == ["heck", "ponga"])
+        #expect(reopened.info(for: "ponga")?.uses == 2)
 
         // Uses recorded after it are kept.
         keyboard.recordUse("mate")
         #expect(keyboard.save())
         #expect(UserDictionary(folder: folder, language: .enNZ).info(for: "mate")?.uses == 1)
+    }
+
+    @Test func aClearMarkerFromAClockThatWasAheadIsReplaced() throws {
+        let folder = Fixtures.temporaryFolder()
+        let clock = ManualClock()
+        let user = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        let url = folder.appendingPathComponent("UserDictionary/en-NZ.json")
+        let start = clock.seconds
+        clock.seconds += 365 * 86_400
+        user.recordUse("mate")
+        #expect(user.deleteAll())
+        #expect(user.deleteLearnedWords())
+        #expect(try Self.json(at: url)["erasedAt"] as? Double == clock.seconds)
+        clock.seconds = start
+        #expect(user.deleteAll())
+        #expect(user.deleteLearnedWords())
+        let json = try Self.json(at: url)
+        #expect(json["erasedAt"] as? Double == start)
+        #expect(json["learnedClearedAt"] as? Double == start)
+        #expect(user.erasedAt == Date(timeIntervalSince1970: start))
     }
 
     @Test func deleteAllElsewhereAlsoDropsUnsavedChanges() throws {

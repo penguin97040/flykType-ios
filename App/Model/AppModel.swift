@@ -30,11 +30,20 @@ final class AppModel {
     /// True when quick inserts are kept in the settings file because the Keychain isn't available.
     private(set) var quickInsertsInSettingsFile = false
 
+    /// Where quick inserts are kept, for the footers on the Typing and Quick inserts screens.
+    var quickInsertsStorageNote: String {
+        quickInsertsInSettingsFile
+            ? "Quick inserts are saved in the settings file because the Keychain isn't available."
+            : "They're kept in this iPhone's Keychain and removed if you delete flykType."
+    }
+
     @ObservationIgnored private var isReloading = false
 
     /// Picks up changes the keyboard saved (such as the language chosen on the space bar).
     /// Called whenever the app comes to the front, so the app never writes back stale values.
     func reloadFromStore() {
+        // A Keychain failure is only retried when the app comes back to the front.
+        store.retryKeychain()
         let stored = store.load()
         quickInsertsInSettingsFile = store.quickInsertsInSettingsFile
         guard stored != settings else { return }

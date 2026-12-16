@@ -53,7 +53,7 @@ struct TypingView: View {
                         LabeledContent("Quick inserts", value: model.settings.quickInserts.isEmpty ? "None" : "\(model.settings.quickInserts.count)")
                     }
                 } footer: {
-                    Text("Swipe sideways on the suggestion bar to type these in one tap. They're kept in this iPhone's Keychain.")
+                    Text("Swipe sideways on the suggestion bar to type these in one tap. \(model.quickInsertsStorageNote)")
                 }
             }
             .environment(\.editMode, .constant(.active))
