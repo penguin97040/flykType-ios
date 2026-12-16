@@ -1,0 +1,70 @@
+#!/bin/sh
+# Downloads every source listed in Tools/sources.lock into Tools/.cache/<folder>/
+# and verifies its SHA-256. Stops at the first mismatch. Downloads are untrusted
+# data: each folder is recreated empty, nothing downloaded is ever executed, and
+# archives are only unpacked (never run).
+#
+# Usage: sh Tools/fetch.sh [folder ...]
+#   With no arguments every source is fetched; otherwise only the named cache
+#   folders (for example: sh Tools/fetch.sh geist).
+# Set CACHE_DIR to use another cache location.
+set -eu
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LOCK="$HERE/sources.lock"
+CACHE="${CACHE_DIR:-$HERE/.cache}"
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
+wanted() {
+  [ "$#" -eq 0 ] && return 0
+  target="$1"; shift
+  for w in "$@"; do [ "$w" = "$target" ] && return 0; done
+  return 1
+}
+
+# Folders to fetch, then start each one empty.
+folders=$(grep -v '^#' "$LOCK" | grep -v '^$' | awk '{print $3}' | sed 's|/.*||' | sort -u)
+for d in $folders; do
+  case "$d" in ''|.*|*/*) echo "bad folder name: $d" >&2; exit 1 ;; esac
+  if wanted "$d" "$@"; then rm -rf "${CACHE:?}/$d"; mkdir -p "$CACHE/$d"; fi
+done
+
+while read -r url hash name; do
+  case "$url" in ''|'#'*) continue ;; esac
+  case "$name" in /*|*..*) echo "bad path: $name" >&2; exit 1 ;; esac
+  folder="${name%%/*}"
+  wanted "$folder" "$@" || continue
+  tmp="$CACHE/$folder/.download.$$"
+  curl --fail --location --proto '=https' --silent --show-error -o "$tmp" "$url"
+  actual="$(sha256 "$tmp")"
+  if [ "$actual" != "$hash" ]; then
+    rm -f "$tmp"
+    echo "CHECKSUM MISMATCH for $name" >&2
+    echo "  url:      $url" >&2
+    echo "  expected: $hash" >&2
+    echo "  actual:   $actual" >&2
+    exit 1
+  fi
+  mv "$tmp" "$CACHE/$name"
+  echo "ok  $name"
+done < "$LOCK"
+
+# Unpack the verified archives (read only; nothing is executed).
+for d in scowl-en_GB-ise scowl-en_AU scowl-en_AU-large; do
+  if wanted "$d" "$@"; then
+    for z in "$CACHE/$d"/*.zip; do unzip -o -q "$z" -d "$CACHE/$d"; done
+  fi
+done
+if wanted cldr "$@"; then
+  mkdir -p "$CACHE/cldr-licence"
+  unzip -p "$CACHE/cldr/cldr-common-49.zip" LICENSE > "$CACHE/cldr-licence/LICENSE"
+fi
+if wanted geist "$@"; then
+  mkdir -p "$CACHE/geist/extracted"
+  unzip -q "$CACHE/geist/geist-font-v1.10.0.zip" -d "$CACHE/geist/extracted"
+fi
+echo "All requested sources verified."

@@ -1,0 +1,17 @@
+# Pinned download sources. One line per file: URL, SHA-256, local path under Tools/.cache/.
+# Fields are separated by single spaces. Edit by hand; Tools/fetch.sh refuses any mismatch.
+# The creativecommons.org legal code has no versioned URL, so it is pinned by checksum only.
+https://github.com/en-wl/wordlist/releases/download/rel-2026.02.25/hunspell-en_GB-ise-2026.02.25.zip d6fbb91ae7824c52fb02f74d7bc2cd9092f130faec60f42326a59437fa7247a3 scowl-en_GB-ise/hunspell-en_GB-ise-2026.02.25.zip
+https://github.com/en-wl/wordlist/releases/download/rel-2026.02.25/hunspell-en_AU-2026.02.25.zip f85471593b9744f64298c02d07fb62d58926bf81fb5e4552e2bac645bfa401e0 scowl-en_AU/hunspell-en_AU-2026.02.25.zip
+https://github.com/en-wl/wordlist/releases/download/rel-2026.02.25/hunspell-en_AU-large-2026.02.25.zip 46a265883d1d01c889b7173ba1cabae0ca915aa403d6a2f93cee4cc661087db4 scowl-en_AU-large/hunspell-en_AU-large-2026.02.25.zip
+https://raw.githubusercontent.com/hermitdave/FrequencyWords/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018/en/en_full.txt 7fea67ab954e2c01df6c608c9826e594cf36f8823b3243554f88245fb75dc506 freq-en/en_full.txt
+https://raw.githubusercontent.com/hermitdave/FrequencyWords/525f9b560de45753a5ea01069454e72e9aa541c6/LICENSE e08d916cc953f85f7dfa0df530f6d7931f14ce804d053602662d8649b5fac829 freq-en/LICENSE
+https://raw.githubusercontent.com/hermitdave/FrequencyWords/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018/ru/ru_full.txt 32dfd94138aea2667ec455dcc8512029e39bd4b8ea70b09410d569b69d511a30 freq-ru/ru_full.txt
+https://raw.githubusercontent.com/wooorm/dictionaries/8cfea406b505e4d7df52d5a19bce525df98c54ab/dictionaries/ru/index.aff 38ce7d4af78e211e9bafe4bf7e3d6a2c420591136cb738ec6648f8fdf6524cd7 hunspell-ru/index.aff
+https://raw.githubusercontent.com/wooorm/dictionaries/8cfea406b505e4d7df52d5a19bce525df98c54ab/dictionaries/ru/index.dic f6047416a0204adbecf3a451b874ec8a97ee37e2cbc714466ef04d8dbcc0d6fc hunspell-ru/index.dic
+https://raw.githubusercontent.com/wooorm/dictionaries/8cfea406b505e4d7df52d5a19bce525df98c54ab/dictionaries/ru/license 262af2f6ad70a61e5ee1332ff44fa8ee50edca819cf33207d8ad6ba6a0c9be52 hunspell-ru/license
+https://raw.githubusercontent.com/wooorm/dictionaries/8cfea406b505e4d7df52d5a19bce525df98c54ab/dictionaries/ru/readme.md a2a6688eac35a4fa0f38bb03a94c211ba1c54a9bdaf01c5b47fe60058af4fa91 hunspell-ru/readme.md
+https://unicode.org/Public/18.0.0/emoji/emoji-test.txt 8f3735cda1f92a779d78af67cf86066bb1f07143dc22f2ac29394d9bc57ab21a emoji-test/emoji-test.txt
+https://unicode.org/Public/cldr/49/cldr-common-49.zip 78403d8d6fb1fed6e208bf9001bf5be00bb5abfd9f8110dae062bf49309d6a89 cldr/cldr-common-49.zip
+https://creativecommons.org/licenses/by-sa/4.0/legalcode.txt 28a9529c7d0bb4dc51f4bf5c116a3d16ef247a052f7591466768ddf563fd1cf5 cc-by-sa/legalcode.txt
+https://github.com/vercel/geist-font/releases/download/v1.10.0/geist-font-v1.10.0.zip d1d0044f445342e257e83689207d38c0ebb027906b37f353d31ffb773af13232 geist/geist-font-v1.10.0.zip
