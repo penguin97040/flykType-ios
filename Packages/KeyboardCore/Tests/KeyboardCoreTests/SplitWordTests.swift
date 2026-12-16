@@ -39,6 +39,20 @@ import Testing
         #expect(abs(nudged.score - split.score - 1) < 0.001)
     }
 
+    @Test func reusingTheLastTapsGivesTheSameSplit() {
+        let frames = Fixtures.frames(.enNZ)
+        let inputs = SpatialDecoderTests.taps("helloqorld", frames: frames)
+        let fresh = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        let expected = fresh.bestSplit(inputs, keyFrames: frames, mustBeat: -.infinity)
+        let reused = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        _ = reused.decode(inputs, keyFrames: frames)
+        #expect(reused.bestSplit(inputs, keyFrames: frames, mustBeat: -.infinity) == expected)
+        // Other taps or frames aren't mistaken for the last ones.
+        let wide = Fixtures.frames(.enNZ, size: Fixtures.proMaxSize)
+        _ = reused.decode(SpatialDecoderTests.taps("thisis", frames: frames), keyFrames: frames)
+        #expect(reused.bestSplit(SpatialDecoderTests.taps("helloqorld", frames: wide), keyFrames: wide, mustBeat: -.infinity)?.word == "hello world")
+    }
+
     @Test func shortTapsAreNeverSplit() {
         let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
         let frames = Fixtures.frames(.enNZ)
@@ -242,6 +256,16 @@ import Testing
                 if !noisy { #expect(committed == word) }
             }
         }
+    }
+
+    @Test(.enabled(if: hasRealDictionaries)) func realDictionaryAbbreviations() {
+        guard let resources = Self.realResources else { return }
+        let h = EngineHarness(text: "so ", resources: resources)
+        h.type("e.g. i.e. a.m. U.S. ")
+        #expect(h.text == "so e.g. i.e. a.m. U.S. ")
+        let start = EngineHarness(resources: resources)
+        start.type("e.g. this ", matchCase: false)
+        #expect(start.text == "E.g. this ")
     }
 
     @Test(.enabled(if: hasRealDictionaries)) func realRussianSplits() {

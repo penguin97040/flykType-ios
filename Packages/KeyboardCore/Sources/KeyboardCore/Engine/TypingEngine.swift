@@ -130,6 +130,8 @@ public final class TypingEngine {
     /// Punctuation just typed with a space after it, which swipe-down can change.
     struct LivePunctuation {
         var mark: String
+        /// A space tapped straight after was swallowed, since the space was already there.
+        var spaceSwallowed = false
     }
 
     /// A word ended by a full stop with an automatic space ("word. ").
@@ -373,6 +375,7 @@ public final class TypingEngine {
     public func space() {
         let now = clock()
         let previousWord = live
+        let stop = fullStop
         fullStop = nil
         onFeedback?(.keyTap)
         defer { publish() }
@@ -380,6 +383,17 @@ public final class TypingEngine {
         if word != nil {
             commitWord(trailingSpace: true)
             lastSpaceTap = now
+            afterEdit()
+            return
+        }
+        if autoSpace, var punctuation = livePunctuation, !punctuation.spaceSwallowed, contextEnds(with: punctuation.mark + " ") {
+            // The space after punctuation is already there: a space tapped out of habit
+            // ("hello" "." space) is swallowed, once. Everything else stays as it was, so
+            // swipe-down and backspace still work on the punctuation.
+            punctuation.spaceSwallowed = true
+            livePunctuation = punctuation
+            fullStop = stop
+            lastSpaceTap = nil
             afterEdit()
             return
         }
@@ -437,6 +451,7 @@ public final class TypingEngine {
                 w.documentText = String(w.documentText.dropLast())
                 document?.deleteBackward()
                 word = w.raw!.isEmpty ? nil : w
+                if word == nil, let used = w.recordedUse { undoUses(used) }
             } else {
                 ensureDocumentShowsLiteral()
                 w = word ?? w
@@ -449,7 +464,12 @@ public final class TypingEngine {
                 document?.deleteBackward()
                 w.selectionLocked = false
                 word = (w.parts.isEmpty && w.suffix.isEmpty) ? nil : w
-                if word != nil { refreshSuggestions() }
+                if word != nil {
+                    refreshSuggestions()
+                } else if let used = w.recordedUse {
+                    // A word picked up again and deleted letter by letter isn't learned either.
+                    undoUses(used)
+                }
             }
             afterEdit()
             return
@@ -544,11 +564,12 @@ public final class TypingEngine {
 
     public func swipe(_ direction: SwipeDirection) {
         lastSpaceTap = nil
+        let stop = fullStop
         fullStop = nil
         onFeedback?(.gesture)
         switch direction {
         case .right: acceptWord()
-        case .left: deleteWord()
+        case .left: if !deleteWordBeforeFullStop(stop) { deleteWord() }
         case .down: cycle(by: 1)
         case .up: cycle(by: -1)
         }
@@ -695,6 +716,7 @@ public final class TypingEngine {
         live = nil
         livePunctuation = nil
         fullStop = nil
+        lastCommitted = nil
         autoSpace = false
     }
 
@@ -757,7 +779,9 @@ public final class TypingEngine {
         w.selectionLocked = false
         document?.insertText(text)
         // An address typed at the start of a sentence shouldn't keep its automatic capital.
-        if w.firstLetterAutoCapitalised, looksLikeAddress(w.attachedPrefix + w.raw!), let first = w.raw!.first {
+        // Abbreviations made of single letters ("E.g.", "U.S.") keep it.
+        if w.firstLetterAutoCapitalised, looksLikeAddress(w.attachedPrefix + w.raw!), !Self.isAbbreviation(w.attachedPrefix + w.raw!),
+           let first = w.raw!.first {
             let fixed = first.lowercased() + w.raw!.dropFirst()
             if fixed != w.raw!, replaceBeforeCursor(w.documentText, with: fixed) {
                 w.raw = fixed
@@ -799,6 +823,7 @@ public final class TypingEngine {
                 // space away again if this is really an address.
                 commitWord(trailingSpace: false)
                 let committed = lastCommitted
+                lastCommitted = nil
                 document?.insertText(". ")
                 live = nil
                 livePunctuation = LivePunctuation(mark: ".")
@@ -854,13 +879,14 @@ public final class TypingEngine {
     }
 
     /// A full stop typed straight after a word ends the sentence (with a space) rather than
-    /// staying inside the token, unless that is turned off or the token already looks like an
-    /// address ("www." included). Literal fields never get here.
+    /// staying inside the token, unless that is turned off, the token already looks like an
+    /// address ("www." included) or it is a single letter, so abbreviations such as "e.g.",
+    /// "a.m." and "U.S." type straight through. Literal fields never get here.
     private func fullStopEndsWord(_ w: ActiveWord) -> Bool {
         settings.spaceAfterFullStop
             && !w.isRaw
             && w.suffix.isEmpty
-            && w.parts.contains { $0.input != nil }
+            && w.parts.filter({ $0.input != nil }).count >= 2
             && !looksLikeAddress(w.attachedPrefix + w.literal + ".")
     }
 
@@ -894,6 +920,29 @@ public final class TypingEngine {
             autoSpace = false
         }
         afterEdit()
+    }
+
+    /// Swipe left straight after a word ended by an automatic full stop ("word. ", or "word."
+    /// once backspace took the space away): deletes the word as committed (both words of a
+    /// split) with its full stop, and takes back its use. False if that isn't the case.
+    private func deleteWordBeforeFullStop(_ stop: FullStop?) -> Bool {
+        guard word == nil, let stop else { return false }
+        let tail: String
+        if !stop.spaceRemoved, livePunctuation?.mark == ".", autoSpace {
+            tail = ". "
+        } else if stop.spaceRemoved {
+            tail = "."
+        } else {
+            return false
+        }
+        guard contextEnds(with: stop.committed + tail) else { return false }
+        for _ in 0..<(stop.committed.count + tail.count) { document?.deleteBackward() }
+        if let used = stop.word.recordedUse { undoUses(used) }
+        live = nil
+        livePunctuation = nil
+        autoSpace = false
+        afterEdit()
+        return true
     }
 
     /// Swipe left: delete the word in progress, or the previous word and the space after it.
@@ -1013,7 +1062,7 @@ public final class TypingEngine {
             resetWordState()
             return
         }
-        livePunctuation = LivePunctuation(mark: mark)
+        livePunctuation = LivePunctuation(mark: mark, spaceSwallowed: current.spaceSwallowed)
         autoSpace = true
         afterEdit()
     }
@@ -1232,7 +1281,7 @@ public final class TypingEngine {
         w.bases = bases
         if w.selectionLocked, let kept = suggestions.firstIndex(of: previous) {
             w.selected = kept
-        } else if autocorrectApplies(to: w), let bestIndex {
+        } else if autocorrectApplies(to: w), let bestIndex, !Self.keepsInitial(w, over: suggestions[bestIndex]) {
             w.selected = bestIndex
             w.selectionLocked = false
         } else {
@@ -1297,6 +1346,14 @@ public final class TypingEngine {
             && !looksLikeAddress(w.attachedPrefix + w.literal)
     }
 
+    /// A single letter with a full stop after it ("B.", the start of "e.g.") is an initial or
+    /// an abbreviation: it is kept as typed rather than corrected into a longer word. A
+    /// correction to another single letter ("i." → "I.") is still made.
+    static func keepsInitial(_ w: ActiveWord, over suggestion: String) -> Bool {
+        guard !w.suffix.isEmpty, w.parts.filter({ $0.input != nil }).count == 1 else { return false }
+        return suggestion.dropLast(w.suffix.count).count != 1
+    }
+
     static func applyCase(_ word: String, allCaps: Bool, firstCapital: Bool) -> String {
         if allCaps { return word.uppercased() }
         if firstCapital, let first = word.first { return first.uppercased() + word.dropFirst() }
@@ -1317,6 +1374,13 @@ public final class TypingEngine {
     }
 
     private func looksLikeAddress(_ token: String) -> Bool { Self.looksLikeAddress(token) }
+
+    /// Single letters with full stops between them ("e.g", "U.S.").
+    static func isAbbreviation(_ token: String) -> Bool {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        let letters = parts.last == "" ? parts.dropLast() : parts[...]
+        return letters.count >= 2 && letters.allSatisfy { $0.count == 1 && $0.first!.isLetter }
+    }
 
     /// The text the engine expects right before the cursor.
     private var expectedSuffix: String? {
@@ -1392,7 +1456,10 @@ public final class TypingEngine {
             guard let last = trimmed.first else { return true }
             if last.isNewline { return true }
             let endsWithSpace = context.last.map { $0 == " " || $0 == "\t" } ?? false
-            return endsWithSpace && (last == "." || last == "!" || last == "?" || last == "\u{2026}")
+            guard endsWithSpace, last == "." || last == "!" || last == "?" || last == "\u{2026}" else { return false }
+            // "e.g. " and "i.e. " don't end a sentence.
+            let token = String(trimmed.prefix { !$0.isWhitespace }.reversed())
+            return last != "." || !Self.isAbbreviation(token)
         }
     }
 

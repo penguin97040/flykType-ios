@@ -527,7 +527,10 @@ import Testing
         h.engine.space()
         #expect(h.text == "so hello. ")
         #expect(h.engine.shift == .on)
-        // Not after punctuation.
+        // Not after punctuation: a third space is swallowed (the space is already there), and
+        // a fourth types a space.
+        h.engine.space()
+        #expect(h.text == "so hello. ")
         h.engine.space()
         #expect(h.text == "so hello.  ")
     }
@@ -651,14 +654,99 @@ import Testing
         #expect(h.text == "see hrllo.2")
     }
 
-    @Test func abbreviationsCanBeTypedTheSameWay() {
+    @Test func abbreviationsTypeStraightThrough() {
         let h = EngineHarness(text: "see ")
-        h.type("e.")
-        h.engine.backspace()
-        h.type("g.")
+        h.type("e.g.")
         #expect(h.text == "see e.g.")
         h.engine.space()
         #expect(h.text == "see e.g. ")
+        h.type("i.e. a.m. U.S. ")
+        #expect(h.text == "see e.g. i.e. a.m. U.S. ")
+    }
+
+    @Test func aSentenceEndingInOneLetterKeepsItAsTyped() {
+        // The trade-off for abbreviations: no automatic space after a single letter, and the
+        // letter isn't corrected into a longer word. The space tapped then ends the sentence.
+        let h = EngineHarness(text: "plan ")
+        h.type("B.")
+        #expect(h.text == "plan B.")
+        h.engine.space()
+        #expect(h.text == "plan B. ")
+        #expect(h.engine.shift == .on)
+        // A correction to another single letter is still made.
+        let i = EngineHarness(text: "so do ")
+        i.type("i. ")
+        #expect(i.text == "so do I. ")
+    }
+
+    @Test func swipeLeftAfterTheFullStopDeletesTheWordAndItsUse() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("tge.")
+        #expect(h.text == "so the. ")
+        #expect(user.info(for: "the")?.uses == 1)
+        h.engine.swipe(.left)
+        #expect(h.text == "so ")
+        #expect(user.info(for: "the") == nil)
+
+        // After backspace took the space away, too.
+        h.type("tge.")
+        h.engine.backspace()
+        h.engine.swipe(.left)
+        #expect(h.text == "so ")
+        #expect(user.info(for: "the") == nil)
+
+        // Both words of a split go together.
+        h.type("thisis.")
+        #expect(h.text == "so this is. ")
+        h.engine.swipe(.left)
+        #expect(h.text == "so ")
+        #expect(user.info(for: "this") == nil)
+        #expect(user.info(for: "is") == nil)
+    }
+
+    @Test func aSpaceRightAfterAutomaticPunctuationIsSwallowedOnce() {
+        let h = EngineHarness(text: "so ")
+        h.type("hello. ")
+        #expect(h.text == "so hello. ")
+        #expect(h.engine.shift == .on)
+        h.engine.space()
+        #expect(h.text == "so hello.  ")
+
+        let comma = EngineHarness(text: "so ")
+        comma.type("hello, mate ")
+        #expect(comma.text == "so hello, mate ")
+
+        // Swipe-down and backspace still work on the punctuation after a swallowed space.
+        let s = EngineHarness(text: "so ")
+        s.type("hello. ")
+        s.engine.swipe(.down)
+        #expect(s.text == "so hello, ")
+        s.engine.space()
+        #expect(s.text == "so hello,  ")
+        let b = EngineHarness(text: "go to ")
+        b.type("hello. ")
+        b.engine.backspace()
+        #expect(b.text == "go to hello.")
+        b.type("com ")
+        #expect(b.text == "go to hello.com ")
+    }
+
+    @Test func aWordPickedUpAndDeletedLetterByLetterIsNotLearned() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("hello.")
+        h.engine.backspace()
+        h.engine.backspace()
+        #expect(h.text == "so hello")
+        for _ in 0..<5 { h.engine.backspace() }
+        #expect(h.text == "so ")
+        #expect(user.info(for: "hello") == nil)
+
+        h.type("hello ")
+        for _ in 0..<6 { h.engine.backspace() }
+        #expect(h.text == "so ")
+        #expect(user.info(for: "hello") == nil)
     }
 
     @Test func numbersAndAddressesKeepTheirFullStop() {

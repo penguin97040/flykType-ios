@@ -86,7 +86,10 @@ public final class SpatialDecoder {
     public let dictionary: WordDictionary
     public let language: KeyboardLanguage
     public var tuning: DecoderTuning {
-        didSet { rebuildBaseScores() }
+        didSet {
+            rebuildBaseScores()
+            lastTaps = nil
+        }
     }
 
     let alphabet: [Character]
@@ -105,6 +108,9 @@ public final class SpatialDecoder {
     private var blockedEntries: Set<Int> = []
     private var userOnlyWords: [UserWord] = []
     private var userRevision: Int = -1
+    /// The tap table and nearest keys of the last decode, which `bestSplit` for the same taps
+    /// uses again.
+    private var lastTaps: (inputs: [DecoderInput], frames: [KeyFrame], table: [Float], nearest: [UInt8])?
 
     private struct UserWord {
         var word: String
@@ -337,10 +343,8 @@ public final class SpatialDecoder {
     public func decode(_ inputs: [DecoderInput], keyFrames: [KeyFrame], maxResults: Int = 6, contextScore: ((String) -> Double?)? = nil) -> [DecoderCandidate] {
         let n = inputs.count
         guard n > 0, maxResults > 0 else { return [] }
-        let model = keyModel(for: keyFrames)
         let a = alphabet.count
-        let table = tapTable(inputs, model: model)
-        let nearest = nearestKeys(inputs, model: model)
+        let (table, nearest) = taps(inputs, keyFrames: keyFrames)
 
         var top = TopK(capacity: contextScore == nil ? maxResults * 2 + 4 : maxResults * 4 + 12)
 
@@ -425,6 +429,17 @@ public final class SpatialDecoder {
         return Array(result.prefix(maxResults))
     }
 
+    /// The tap table and nearest keys for `inputs`, reused from the last call with the same
+    /// taps and frames.
+    private func taps(_ inputs: [DecoderInput], keyFrames: [KeyFrame]) -> (table: [Float], nearest: [UInt8]) {
+        if let last = lastTaps, last.inputs == inputs, last.frames == keyFrames { return (last.table, last.nearest) }
+        let model = keyModel(for: keyFrames)
+        let table = tapTable(inputs, model: model)
+        let nearest = nearestKeys(inputs, model: model)
+        lastTaps = (inputs, keyFrames, table, nearest)
+        return (table, nearest)
+    }
+
     /// Per-tap log-likelihood for every key: `L[t * a + k]`, where `a` is the alphabet size.
     func tapTable(_ inputs: [DecoderInput], model: KeyModel) -> [Float] {
         let a = alphabet.count
@@ -477,10 +492,8 @@ public final class SpatialDecoder {
     ) -> DecoderCandidate? {
         let n = inputs.count
         guard n >= 3 else { return nil }
-        let model = keyModel(for: keyFrames)
         let a = alphabet.count
-        let table = tapTable(inputs, model: model)
-        let nearest = nearestKeys(inputs, model: model)
+        let (table, nearest) = taps(inputs, keyFrames: keyFrames)
 
         // The best any letter could score for each tap, summed from the end: no word can score
         // more on those taps.
