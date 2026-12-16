@@ -403,8 +403,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         capsule.isHidden = target == nil
     }
 
-    /// iOS blurs the edges of a scroll view where it meets the keyboard's frame. The strip's rows
-    /// are only as tall as that blur, so in the real keyboard it covered every chip.
+    /// In the real keyboard (not the app's Practise copy), iOS's scroll edge effects blurred the
+    /// whole of these short rows, so every chip came out blurred.
     private static func hideEdgeEffects(of scrollView: UIScrollView) {
         for effect in [scrollView.topEdgeEffect, scrollView.leftEdgeEffect, scrollView.bottomEdgeEffect, scrollView.rightEdgeEffect] {
             effect.isHidden = true
