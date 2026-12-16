@@ -35,6 +35,20 @@ final class KeyAreaView: UIView {
     private var keyboardLayout: KeyboardLayout?
     private var layoutMetrics = LayoutMetrics.standard
     private var framesSize: CGSize = .zero
+    /// Rows in the current layout, for row shading.
+    private var rowCount = 0
+    /// Goes up whenever the key frames are rebuilt, so the row bands know to redraw.
+    private var framesGeneration = 0
+    /// What the row bands were last drawn for; they are redrawn only when this changes.
+    private var rowBandsKey: RowBandsKey?
+
+    private struct RowBandsKey: Equatable {
+        var framesGeneration: Int
+        var size: CGSize
+        var keyStyle: KeyStyle
+        var colour: UIColor
+        var scale: CGFloat
+    }
     private var keyViews: [KeyCapView] = []
     private var state = TypingState()
     private var style: KeyboardStyle?
@@ -168,6 +182,8 @@ final class KeyAreaView: UIView {
         framesSize = bounds.size
         guard let keyboardLayout, bounds.width > 0, bounds.height > 0 else { return }
         frames = LayoutGeometry.frames(for: keyboardLayout, in: bounds.size, metrics: layoutMetrics)
+        rowCount = keyboardLayout.rows.count
+        framesGeneration += 1
         while keyViews.count < frames.count {
             let view = KeyCapView()
             insertSubview(view, belowSubview: glowView)
@@ -204,7 +220,7 @@ final class KeyAreaView: UIView {
         guard let style else { return }
         for (view, frame) in zip(keyViews, frames) {
             view.fadesRelease = animatesEffects
-            view.configure(frame.key, state: state, style: style, dimLetters: isInCursorMode, shadedRow: Self.isShaded(row: frame.row, style: style))
+            view.configure(frame.key, state: state, style: style, dimLetters: isInCursorMode, shadedRow: Self.isShaded(row: frame.row, of: rowCount, style: style))
         }
     }
 
@@ -247,10 +263,11 @@ final class KeyAreaView: UIView {
         dividers.strokeColor = style.board.cgColor
     }
 
-    /// Rows 2, 4 and so on (counting the number row when it is shown, and the bottom row like
-    /// any other) are shaded, so the rows read dark, lighter, dark, lighter from the top.
-    static func isShaded(row: Int, style: KeyboardStyle) -> Bool {
-        style.shadesAlternateRows && row % 2 == 1
+    /// Rows are counted from the bottom, which every page shares: the bottom row (123, space,
+    /// return) is shaded, the one above it isn't, and so on upwards. So the bottom row looks
+    /// the same on every page, whether or not the letters page has a number row on top.
+    static func isShaded(row: Int, of rowCount: Int, style: KeyboardStyle) -> Bool {
+        style.shadesAlternateRows && (rowCount - 1 - row) % 2 == 0
     }
 
     /// Fills a full-width band behind each shaded row, from the top of its touch area to the
@@ -259,12 +276,20 @@ final class KeyAreaView: UIView {
     private func updateRowBands() {
         guard let style, style.shadesAlternateRows, style.keyStyle != .joined, !frames.isEmpty else {
             rowBands.isHidden = true
+            rowBandsKey = nil
             return
         }
         let scale = max(traitCollection.displayScale, 1)
+        let key = RowBandsKey(
+            framesGeneration: framesGeneration, size: bounds.size, keyStyle: style.keyStyle,
+            colour: style.rowShade, scale: scale
+        )
+        // Called on every keystroke; the bands only change with the frames, style or theme.
+        guard key != rowBandsKey else { return }
+        rowBandsKey = key
         func snap(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
         let path = UIBezierPath()
-        for (row, keys) in Dictionary(grouping: frames, by: \.row) where Self.isShaded(row: row, style: style) {
+        for (row, keys) in Dictionary(grouping: frames, by: \.row) where Self.isShaded(row: row, of: rowCount, style: style) {
             let top = snap(keys.map(\.hitFrame.minY).min() ?? 0)
             let bottom = snap(keys.map(\.hitFrame.maxY).max() ?? 0)
             path.append(UIBezierPath(rect: CGRect(x: 0, y: top, width: bounds.width, height: bottom - top)))
