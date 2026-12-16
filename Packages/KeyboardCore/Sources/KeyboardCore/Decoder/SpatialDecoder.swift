@@ -90,6 +90,16 @@ public struct DecoderTuning: Hashable, Sendable {
     /// word-pair model knows, so "ause" isn't "a use". Two-letter words are left out because the
     /// model keeps only a few likely words after each word, and lacks "to work" and "my phone".
     public var splitShortWordLength: Int = 1
+    /// Cost of reading a tap between two words as a space that landed on the letter key above
+    /// the space bar ("imcnot" for "I'm not"), on top of `splitPenalty` and of how far the tap is
+    /// from the space bar (see `bestSplit`). Such a split also earns no `exactMatchBonus`, so it
+    /// ranks below the same two words with nothing between them.
+    public var splitSpaceTapPenalty: Double = 1.5
+    /// A tap between two words may be read as a space only if it is over the space bar and
+    /// scores at most this much less for the space bar than for its own key. A tap on the centre
+    /// of a key in the row just above the space bar costs about 2.5, one nearer the space bar
+    /// less; taps in the rows higher up cost far more.
+    public var splitSpaceTapMaximumCost: Double = 3.0
 
     public init() {}
 }
@@ -131,7 +141,7 @@ public final class SpatialDecoder {
     private var userRevision: Int = -1
     /// The tap table and nearest keys of the last decode, which `bestSplit` for the same taps
     /// uses again.
-    private var lastTaps: (inputs: [DecoderInput], frames: [KeyFrame], table: [Float], nearest: [UInt8])?
+    private var lastTaps: (inputs: [DecoderInput], frames: [KeyFrame], table: [Float], nearest: [UInt8], model: KeyModel)?
 
     private struct UserWord {
         var word: String
@@ -375,7 +385,7 @@ public final class SpatialDecoder {
         let n = inputs.count
         guard n > 0, maxResults > 0 else { return [] }
         let a = alphabet.count
-        let (table, nearest) = taps(inputs, keyFrames: keyFrames)
+        let (table, nearest, _) = taps(inputs, keyFrames: keyFrames)
         // What the nearest keys score: no word can do better, and the gap is its typing cost.
         var bestTotal: Float = 0
         for t in 0..<n {
@@ -473,15 +483,15 @@ public final class SpatialDecoder {
         return Array(result.prefix(maxResults))
     }
 
-    /// The tap table and nearest keys for `inputs`, reused from the last call with the same
-    /// taps and frames.
-    private func taps(_ inputs: [DecoderInput], keyFrames: [KeyFrame]) -> (table: [Float], nearest: [UInt8]) {
-        if let last = lastTaps, last.inputs == inputs, last.frames == keyFrames { return (last.table, last.nearest) }
+    /// The tap table, nearest keys and key model for `inputs`, reused from the last call with
+    /// the same taps and frames.
+    private func taps(_ inputs: [DecoderInput], keyFrames: [KeyFrame]) -> (table: [Float], nearest: [UInt8], model: KeyModel) {
+        if let last = lastTaps, last.inputs == inputs, last.frames == keyFrames { return (last.table, last.nearest, last.model) }
         let model = keyModel(for: keyFrames)
         let table = tapTable(inputs, model: model)
         let nearest = nearestKeys(inputs, model: model)
-        lastTaps = (inputs, keyFrames, table, nearest)
-        return (table, nearest)
+        lastTaps = (inputs, keyFrames, table, nearest, model)
+        return (table, nearest, model)
     }
 
     /// Per-tap log-likelihood for every key: `L[t * a + k]`, where `a` is the alphabet size.
@@ -519,6 +529,14 @@ public final class SpatialDecoder {
     /// `exactMatchBonus` if both are exact, the context scores and less `splitPenalty`, so it is
     /// directly comparable with the scores `decode` gives for the same taps.
     ///
+    /// Given the space bar's frame, one tap between the two words may also be read as the space,
+    /// tapped a little high so it landed on a letter key above the space bar ("imcnot" → "I'm
+    /// not"). Only a tap over the space bar, scoring at most `splitSpaceTapMaximumCost` less for
+    /// it than for its own key, can be. The space bar scores such a tap as a key does, by its
+    /// distance up from the bar's centre, so a tap at the bottom of a key counts for more than
+    /// one at its centre. The pair then pays `splitSpaceTapPenalty` more, and earns no
+    /// `exactMatchBonus`, so it ranks below the same words typed with nothing between them.
+    ///
     /// A split must also look like a forgotten space rather than a typo, or it isn't returned:
     /// - at least one word is close to the taps (`splitCloseCost`), and the other is too or has
     ///   at least `splitInexactMinimumLength` letters and costs at most `splitInexactMaximumCost`
@@ -529,6 +547,8 @@ public final class SpatialDecoder {
     ///   nothing to check the pair against, and only closeness applies.
     ///
     /// - Parameters:
+    ///   - spaceBar: the space bar's frame on screen, in the same coordinates as the taps. Nil
+    ///     reads no tap as a space.
     ///   - mustBeat: only a split scoring above this is returned. Pass the best single word's
     ///     score less a margin; the higher it is, the less work is done.
     ///   - contextScore: as for `decode`, applied to the first word.
@@ -539,6 +559,7 @@ public final class SpatialDecoder {
     public func bestSplit(
         _ inputs: [DecoderInput],
         keyFrames: [KeyFrame],
+        spaceBar: CGRect? = nil,
         mustBeat: Double,
         contextScore: ((String) -> Double?)? = nil,
         pairScore: ((String, String) -> Double?)? = nil,
@@ -547,7 +568,7 @@ public final class SpatialDecoder {
         let n = inputs.count
         guard n >= 3 else { return nil }
         let a = alphabet.count
-        let (table, nearest) = taps(inputs, keyFrames: keyFrames)
+        let (table, nearest, model) = taps(inputs, keyFrames: keyFrames)
 
         // The best any letter could score for each tap, summed from the end: no word can score
         // more on those taps.
@@ -561,22 +582,26 @@ public final class SpatialDecoder {
         // for use (`useBoost`) and for being added.
         let maxBase = Float(tuning.frequencyWeight) * 255 + 4.0 + 1.5
         let bonus = Float(tuning.exactMatchBonus)
-        let needed = Float(mustBeat + tuning.splitPenalty - contextCeiling) - bonus
 
         var best: DecoderCandidate?
         var bestScore = Float(mustBeat)
         table.withUnsafeBufferPointer { L in
             keyIndices.withUnsafeBufferPointer { keys in
                 baseScores.withUnsafeBufferPointer { base in
-                    for k in 1..<n {
-                        let m = n - k
+                    // Tries the first `k` taps as one word and the taps from `rightStart` on as
+                    // another. `gap` is what any taps between them add to the score, and
+                    // `exactAllowed` whether the pair may earn the exact-match bonus.
+                    func consider(k: Int, rightStart: Int, gap: Float, exactAllowed: Bool) {
+                        let m = n - rightStart
+                        let pairBonus = exactAllowed ? bonus : 0
+                        let needed = bestScore + Float(tuning.splitPenalty - contextCeiling) - pairBonus - gap
                         // The right side can add at most this, so the left must make up the rest.
-                        let leftFloor = needed - (bestFrom[k] + maxBase)
+                        let leftFloor = needed - (bestFrom[rightStart] + maxBase)
                         let left = scoreSegment(start: 0, length: k, floor: leftFloor, best: bestFrom[0] - bestFrom[k], L: L, keys: keys, base: base, a: a, nearest: nearest)
-                        guard let topLeft = left.first else { continue }
+                        guard let topLeft = left.first else { return }
                         let rightFloor = needed - topLeft.score
-                        let right = scoreSegment(start: k, length: m, floor: rightFloor, best: bestFrom[k], L: L, keys: keys, base: base, a: a, nearest: nearest)
-                        guard !right.isEmpty else { continue }
+                        let right = scoreSegment(start: rightStart, length: m, floor: rightFloor, best: bestFrom[rightStart], L: L, keys: keys, base: base, a: a, nearest: nearest)
+                        guard !right.isEmpty else { return }
                         let short = min(k, m) <= tuning.splitShortWordLength
                         for l in left {
                             let first = dictionary.display(at: l.entry)
@@ -587,8 +612,9 @@ public final class SpatialDecoder {
                                 let second = dictionary.display(at: r.entry)
                                 let pair = pairScore?(first, second)
                                 if short && pairScore != nil && pair == nil { continue }
-                                var score = l.score + r.score - Float(tuning.splitPenalty) + firstContext
-                                if l.exact && r.exact { score += bonus }
+                                let exact = exactAllowed && l.exact && r.exact
+                                var score = l.score + r.score + gap - Float(tuning.splitPenalty) + firstContext
+                                if exact { score += bonus }
                                 if let pair { score += Float(pair) }
                                 guard score > bestScore else { continue }
                                 bestScore = score
@@ -596,10 +622,26 @@ public final class SpatialDecoder {
                                     word: first + " " + second,
                                     score: Double(score),
                                     isUserWord: boostedEntries[l.entry] != nil && boostedEntries[r.entry] != nil,
-                                    isExactMatch: l.exact && r.exact,
-                                    typingCost: max(0, Double(bestFrom[0] - l.spatial - r.spatial))
+                                    isExactMatch: exact,
+                                    typingCost: max(0, Double(bestFrom[0] - l.spatial - r.spatial - gap))
                                 )
                             }
+                        }
+                    }
+
+                    for k in 1..<n {
+                        consider(k: k, rightStart: k, gap: 0, exactAllowed: true)
+                    }
+                    // One tap between the words read as the space bar, after the plain splits
+                    // so the best of those prunes these.
+                    if let spaceBar {
+                        for t in 1..<(n - 1) {
+                            guard case .point(let p) = inputs[t], p.x >= spaceBar.minX, p.x <= spaceBar.maxX else { continue }
+                            let dy = Double(p.y - spaceBar.midY) / model.sigmaY
+                            let asSpace = max(Float(tuning.floorPerTap), Float(-0.5 * dy * dy))
+                            let ownKey = bestFrom[t] - bestFrom[t + 1]
+                            guard ownKey - asSpace <= Float(tuning.splitSpaceTapMaximumCost) else { continue }
+                            consider(k: t, rightStart: t + 1, gap: asSpace - Float(tuning.splitSpaceTapPenalty), exactAllowed: false)
                         }
                     }
                 }

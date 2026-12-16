@@ -61,6 +61,9 @@ public final class TypingEngine {
     private let clock: () -> TimeInterval
     private var frames: [KeyFrame] = []
     private var letterFrames: [KeyFrame] = []
+    /// The space bar's key cap, kept with `letterFrames`, so a tap that landed just above it can
+    /// be read as a space between two words (see `SpatialDecoder.bestSplit`).
+    private var spaceBarFrame: CGRect?
     private var decoders: [KeyboardLanguage: SpatialDecoder] = [:]
     private var missingDictionaries: Set<KeyboardLanguage> = []
 
@@ -390,6 +393,7 @@ public final class TypingEngine {
         }
         if letters.map(\.frame) != letterFrames.map(\.frame) { pickUpCache = nil }
         letterFrames = letters
+        spaceBarFrame = frames.first { $0.key.kind == .space }?.frame
     }
 
     /// Re-reads every user dictionary in use (for example after the app changed or erased them).
@@ -2292,6 +2296,7 @@ public final class TypingEngine {
     }
 
     /// The taps read as two words with the space between them forgotten ("thisis" → "this is"),
+    /// or tapped a little high on the letter key above the space bar ("imcnot" → "I'm not"),
     /// if that scores nearly as well as the best single word (`splitShowMargin`) or better.
     ///
     /// Never for a word the taps spell exactly (so "notebook", "into" and "cannot" stay), a word
@@ -2305,7 +2310,7 @@ public final class TypingEngine {
         let pair = pairScorer()
         let ceiling = (context == nil ? 0 : Self.maxContextBonus) + (pair == nil ? 0 : Self.maxContextBonus)
         let mustBeat = best.map { $0.score - Self.splitShowMargin } ?? -.infinity
-        return decoder.bestSplit(inputs, keyFrames: letterFrames, mustBeat: mustBeat, contextScore: context, pairScore: pair, contextCeiling: ceiling)
+        return decoder.bestSplit(inputs, keyFrames: letterFrames, spaceBar: spaceBarFrame, mustBeat: mustBeat, contextScore: context, pairScore: pair, contextCeiling: ceiling)
     }
 
     /// A split scoring within this of the best single word is offered below it.

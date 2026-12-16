@@ -357,8 +357,13 @@ import Testing
         let single = decoder.decode(inputs, keyFrames: frames)
         if let first = single.first, first.isExactMatch { return first.word }
         let mustBeat = single.first?.score ?? -.infinity
-        let split = decoder.bestSplit(inputs, keyFrames: frames, mustBeat: mustBeat, pairScore: pair, contextCeiling: pair == nil ? 0 : TypingEngine.maxContextBonus)
+        let split = decoder.bestSplit(inputs, keyFrames: frames, spaceBar: spaceBar(in: frames), mustBeat: mustBeat, pairScore: pair, contextCeiling: pair == nil ? 0 : TypingEngine.maxContextBonus)
         return split?.word ?? single.first?.word
+    }
+
+    /// The space bar's key cap among `frames`, as the typing engine passes it to `bestSplit`.
+    static func spaceBar(in frames: [KeyFrame]) -> CGRect? {
+        frames.first { $0.key.kind == .space }?.frame
     }
 
     /// Words in the real dictionary made of two other common words ("into", "notebook").
@@ -518,7 +523,7 @@ import Testing
                         let t0 = DispatchTime.now().uptimeNanoseconds
                         let single = decoder.decode(inputs, keyFrames: frames)
                         if let best = single.first, !best.isExactMatch {
-                            _ = decoder.bestSplit(inputs, keyFrames: frames, mustBeat: best.score - TypingEngine.splitShowMargin, contextCeiling: 2 * TypingEngine.maxContextBonus)
+                            _ = decoder.bestSplit(inputs, keyFrames: frames, spaceBar: Self.spaceBar(in: frames), mustBeat: best.score - TypingEngine.splitShowMargin, contextCeiling: 2 * TypingEngine.maxContextBonus)
                         }
                         ms = min(ms, Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
                     }
