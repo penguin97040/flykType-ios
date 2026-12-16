@@ -56,7 +56,9 @@ struct CursorMove {
     /// Any of these shows the move. None: it couldn't be worked out, so nothing shows it.
     var expected: [Expected]
     /// What the host may show while it catches up with this run of moves: where the first one
-    /// started from, and where each one (this one too) was expected to leave the cursor.
+    /// started from, and where each one (this one too) was expected to leave the cursor. A run
+    /// is the whole drag, steps the host has shown included, and any moves before it the host
+    /// hasn't shown.
     var trail: [Expected]
     /// The host is waited for until then (engine clock).
     var until: TimeInterval
@@ -89,9 +91,17 @@ struct CursorMove {
         expected.contains { $0.matches(shown) } && !isAmbiguous(shown)
     }
 
-    /// Whether `shown` agrees with an earlier point of this run of moves, not only the last.
+    /// Whether `shown` agrees with an earlier point of this run of moves, not only the last. A
+    /// point the move is expected at too (the drag went back to the same place) is the same
+    /// place, so it doesn't count.
     func isAmbiguous(_ shown: Context) -> Bool {
-        trail.dropLast(expected.count).contains { $0.matches(shown) }
+        Self.earlierPoints(of: trail, expected: expected).contains { $0.matches(shown) }
+    }
+
+    /// The points of `trail` before the last move's (`expected`, at its end), less any that are
+    /// one of those.
+    static func earlierPoints(of trail: [Expected], expected: [Expected]) -> [Expected] {
+        trail.dropLast(expected.count).filter { !expected.contains($0) }
     }
 
     /// Whether `shown` may be the host still catching up with this run of moves (see `trail`).
@@ -153,29 +163,34 @@ struct CursorMove {
 struct ShownCursorMove {
     /// What the host shows: when it showed the move, or after the engine last changed the text.
     var shown: CursorMove.Context
-    /// The trail of the run of moves (`CursorMove.trail`), and how many points at its end were
-    /// the last move itself.
+    /// The trail of the run of moves (`CursorMove.trail`), and the last move's points at its end.
     var trail: [CursorMove.Expected]
-    var expectedCount: Int
+    var expected: [CursorMove.Expected]
     /// Kept until then (engine clock).
     var until: TimeInterval
 
     init(_ move: CursorMove, shown: CursorMove.Context, until: TimeInterval) {
         self.shown = shown
         trail = move.trail
-        expectedCount = move.expected.count
+        expected = move.expected
         self.until = until
     }
 
     /// Whether the text may be changed in place with the host showing `now`: what it showed
-    /// before, which no earlier point of the run agrees with.
+    /// before (no after-context and an empty one count as the same), which no earlier point of
+    /// the run agrees with (`CursorMove.isAmbiguous`).
     func allowsEdit(_ now: CursorMove.Context) -> Bool {
-        now == shown && !trail.dropLast(expectedCount).contains { $0.matches(now) }
+        isAsShown(now) && !CursorMove.earlierPoints(of: trail, expected: expected).contains { $0.matches(now) }
     }
 
     /// Whether `now` is the user moving the cursor since: something else, with some text, that
     /// no point of the run agrees with.
     func isUserMove(_ now: CursorMove.Context) -> Bool {
-        now != shown && now.hasText && !trail.contains { $0.matches(now) }
+        !isAsShown(now) && now.hasText && !trail.contains { $0.matches(now) }
+    }
+
+    /// Whether `now` is what the host showed, a missing after-context counting as an empty one.
+    private func isAsShown(_ now: CursorMove.Context) -> Bool {
+        now.before == shown.before && (now.after ?? "") == (shown.after ?? "")
     }
 }

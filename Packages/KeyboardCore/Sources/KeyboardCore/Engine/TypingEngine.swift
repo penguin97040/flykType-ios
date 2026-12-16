@@ -49,7 +49,7 @@ public final class TypingEngine {
     static let pickUpWaitInterval: TimeInterval = 0.5
     /// After the host shows a space-bar move, the text is changed in place only while it still
     /// shows it, for this long (`shownCursorMove`).
-    static let shownMoveInterval: TimeInterval = 2
+    static let shownMoveInterval: TimeInterval = 1
 
     // MARK: Private state
 
@@ -112,9 +112,15 @@ public final class TypingEngine {
     /// Where the space bar last moved the cursor, until the host's context shows it. No word is
     /// read from the text meanwhile (`hostShowsCursorMove`).
     private var cursorMove: CursorMove?
-    /// The space bar's last move, once the host has shown it, until the user types, taps a key
-    /// or drags again, or `shownMoveInterval` passes (`hostAllowsEditAfterCursorMove`).
+    /// The space bar's last move, once the host has shown it, with the whole drag's trail. The
+    /// text is changed in place only as `hostAllowsEditAfterCursorMove` allows, until
+    /// `shownMoveInterval` passes or the user types, taps a key (but not a correction that
+    /// isn't allowed), drags again or moves the cursor (`ShownCursorMove.isUserMove`).
     private var shownCursorMove: ShownCursorMove?
+    /// Every point of the drag so far (`CursorMove.trail`), steps the host has already shown
+    /// included, which a host reporting out of order may still show. Kept while the space bar
+    /// holds the cursor.
+    private var dragTrail: [CursorMove.Expected] = []
 
     /// Tells fields apart: by the host's identifier for the document, or, where it gives none, by
     /// the traits that set what kind of text the field takes. Never by the return key or
@@ -894,12 +900,12 @@ public final class TypingEngine {
     public func selectSuggestion(at index: Int) {
         pendingAdd = nil
         pendingPickUp = nil
-        forgetCursorMove()
         lastSpaceTap = nil
         fullStop = nil
         onFeedback?(.keyTap)
         defer { publish() }
         if var w = word, !w.isRaw, w.suggestions.indices.contains(index) {
+            forgetCursorMove()
             w.selected = index
             w.selectionLocked = true
             w.keptAsTyped = index == 0
@@ -907,9 +913,17 @@ public final class TypingEngine {
             commitWord(trailingSpace: true)
             afterEdit()
         } else if let current = live, current.word.suggestions.indices.contains(index) {
+            // As for a swipe, a word read from the text after a space-bar move is only changed
+            // while the host still shows where the move left the cursor; otherwise nothing
+            // changes and the move is kept.
+            guard hostAllowsEditAfterCursorMove() else { return }
+            forgetCursorMove()
             replaceLiveWord(current, with: index)
-        } else if livePunctuation != nil, Self.punctuationCycle.indices.contains(index) {
-            replaceLivePunctuation(with: Self.punctuationCycle[index])
+        } else {
+            forgetCursorMove()
+            if livePunctuation != nil, Self.punctuationCycle.indices.contains(index) {
+                replaceLivePunctuation(with: Self.punctuationCycle[index])
+            }
         }
     }
 
@@ -984,6 +998,7 @@ public final class TypingEngine {
     public func beginCursorMovement() {
         resetWordState()
         isMovingCursor = true
+        dragTrail = []
         publish()
     }
 
@@ -991,6 +1006,7 @@ public final class TypingEngine {
     /// corrections are shown, so a swipe can change it.
     public func endCursorMovement() {
         isMovingCursor = false
+        dragTrail = []
         // What the host shows as the drag ends is the last thing seen before; anything else it
         // reports from now on that isn't on the way is a fresh report (`hostShowsCursorMove`).
         _ = hostShowsCursorMove()
@@ -1013,17 +1029,21 @@ public final class TypingEngine {
         shownCursorMove = nil
         let shown = shownContext(of: document)
         var start = CursorMove.start(from: shown)
-        var trail = start.before.map { [CursorMove.Expected(before: $0, after: start.after)] } ?? []
+        // A host reporting out of order may still show any earlier point of the drag, steps it
+        // has already shown included, so the trail goes on from them.
+        var trail = dragTrail + (start.before.map { [CursorMove.Expected(before: $0, after: start.after)] } ?? [])
         if let move = cursorMove, !move.isShown(in: shown), move.isOnTheWay(shown) {
             start = move.exact.map { ($0.before, $0.after) } ?? (nil, "")
             trail = move.trail
         }
         let plan = CursorMove.plan(characters: characters, before: start.before, after: start.after)
         document.adjustTextPosition(byCharacterOffset: plan.units)
-        cursorMove = CursorMove(
+        let move = CursorMove(
             expected: plan.expected, trail: trail, until: clock() + Self.pickUpWaitInterval,
             lastSeen: shownContext(of: document)
         )
+        cursorMove = move
+        if isMovingCursor { dragTrail = move.trail }
         afterEdit()
         publish()
     }
@@ -1072,6 +1092,7 @@ public final class TypingEngine {
     private func forgetCursorMove() {
         cursorMove = nil
         shownCursorMove = nil
+        dragTrail = []
     }
 
     private func shownContext(of document: any TextDocument) -> CursorMove.Context {

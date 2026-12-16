@@ -292,6 +292,176 @@ import Testing
         #expect(inner.text != "I like browns fox")
         #expect(inner.text.hasSuffix(" browns fox"))
     }
+
+    /// A drag of `steps` moves left by one, the host told of each one or not.
+    private func dragLeft(_ h: EngineHarness, steps: Int, notifyBetween: Bool) {
+        h.engine.beginCursorMovement()
+        for _ in 0..<steps {
+            h.engine.moveCursor(by: -1)
+            if notifyBetween { h.engine.documentDidChange() }
+        }
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+    }
+
+    @Test(arguments: [true, false])
+    func aStaleReportAfterAMultiStepDragChangesNothing(notifyBetween: Bool) {
+        // As above, but the drag comes a character at a time, as it usually does, the host
+        // showing each step: a stale report from the start of the drag, not only from the start
+        // of its last step, is still known.
+        let h = harness()
+        h.clock.step = 0
+        let inner = InMemoryTextDocument("I like browns fox")
+        let host = OutOfOrderDocument(inner)
+        h.engine.setDocument(host)
+        h.engine.documentDidChange()
+        dragLeft(h, steps: 4, notifyBetween: notifyBetween)
+        #expect(h.state.suggestions.first == "browns")
+        host.stale = ("I like browns fox", "")
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == "I like browns fox")
+        host.stale = nil
+        h.engine.documentDidChange()
+        #expect(h.state.suggestions.first == "browns")
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == "I like brown fox")
+    }
+
+    @Test(arguments: [true, false])
+    func aStaleReportAtTheSwipeAfterAMultiStepDragChangesNothing(notifyBetween: Bool) {
+        let h = harness()
+        h.clock.step = 0
+        let inner = InMemoryTextDocument("I like browns fox")
+        let host = OutOfOrderDocument(inner)
+        h.engine.setDocument(host)
+        h.engine.documentDidChange()
+        dragLeft(h, steps: 4, notifyBetween: notifyBetween)
+        host.stale = ("I like browns", " fox jumps")
+        h.engine.swipe(.down)
+        #expect(inner.text == "I like browns fox")
+    }
+
+    @Test(arguments: [true, false])
+    func tappingACorrectionAfterAStaleReportChangesNothing(staleAtTheTap: Bool) {
+        // A correction tapped in the row is held back just as a swipe is, and the move is kept,
+        // so a swipe after it is still held back too.
+        let h = harness()
+        h.clock.step = 0
+        let inner = InMemoryTextDocument("I like browns fox")
+        let host = OutOfOrderDocument(inner)
+        h.engine.setDocument(host)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: -4)
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        #expect(h.state.suggestions.first == "browns")
+        if staleAtTheTap {
+            host.stale = ("I like browns", " fox jumps")
+        } else {
+            host.stale = ("I like browns fox", "")
+            h.engine.documentDidChange()
+        }
+        h.engine.selectSuggestion(at: 1)
+        #expect(inner.text == "I like browns fox")
+        h.engine.swipe(.down)
+        #expect(inner.text == "I like browns fox")
+        // Once the host shows the move again, a tapped correction changes the word.
+        host.stale = nil
+        h.engine.documentDidChange()
+        #expect(h.state.suggestions.first == "browns")
+        let correction = h.state.suggestions[1]
+        h.engine.selectSuggestion(at: 1)
+        #expect(inner.text == "I like \(correction) fox")
+    }
+
+    @Test(arguments: [0, 1, 2, 3], [true, false])
+    func aDragThenSwipesOnAWellBehavedHost(hostIndex: Int, notifyBetween: Bool) {
+        let h = harness()
+        let inner = InMemoryTextDocument("Hi there. The quick browns fox")
+        let hosts: [any TextDocument] = [
+            inner, NilAtEndDocument(inner), NilAtStartDocument(inner), SentenceContextDocument(inner),
+        ]
+        h.engine.setDocument(hosts[hostIndex])
+        h.engine.documentDidChange()
+        dragLeft(h, steps: 4, notifyBetween: notifyBetween)
+        #expect(inner.before == "Hi there. The quick browns")
+        #expect(h.state.suggestions.first == "browns")
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == "Hi there. The quick brown fox")
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text != "Hi there. The quick brown fox")
+        h.engine.swipe(.up)
+        h.engine.documentDidChange()
+        #expect(inner.text == "Hi there. The quick brown fox")
+        h.engine.swipe(.up)
+        h.engine.documentDidChange()
+        #expect(inner.text == "Hi there. The quick browns fox")
+    }
+
+    @Test(arguments: [true, false])
+    func aDragBackAndForthToTheSamePlaceIsShown(notifyBetween: Bool) {
+        // The drag passes the place it ends at: the host showing that place is no stale report.
+        let h = harness()
+        let inner = InMemoryTextDocument("The quick browns fox")
+        h.engine.setDocument(OutOfOrderDocument(inner))
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        for step in [-1, -1, -1, -1, -1, 1] {
+            h.engine.moveCursor(by: step)
+            if notifyBetween { h.engine.documentDidChange() }
+        }
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        #expect(inner.before == "The quick browns")
+        #expect(h.state.suggestions.first == "browns")
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == "The quick brown fox")
+    }
+
+    @Test(arguments: [
+        // A tap one place back, where the drag's last step started.
+        ("The quick browns fox", 10, [1, 1, 1, 1, 1, 1, 1], 16),
+        // A tap back where a one-move drag started.
+        ("The quick browns fox", 16, [-6], 16),
+        // A tap back where a drag of several steps started.
+        ("The quick browns fox", 16, [-2, -2, -2], 16),
+        // A tap back on a step the drag passed, then a swipe inside a word.
+        ("The quick browns fox", 10, [3, 3, 3], 16),
+    ])
+    func aTapBackOntoTheDragSoonAfterWaitsForTheWindow(text: String, cursor: Int, steps: [Int], tap: Int) {
+        // Known limit: a tap back to a place the drag passed can't be told from a host
+        // reporting that place out of order, so for `shownMoveInterval` the text isn't
+        // changed; after it, the swipe works as usual.
+        let h = harness()
+        h.clock.step = 0
+        let inner = InMemoryTextDocument(text)
+        inner.setCursor(characterIndex: cursor)
+        h.engine.setDocument(inner)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        for step in steps {
+            h.engine.moveCursor(by: step)
+            h.engine.documentDidChange()
+        }
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        inner.setCursor(characterIndex: tap)
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == text)
+        h.clock.now += TypingEngine.shownMoveInterval + 0.1
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == "The quick brown fox")
+    }
 }
 
 /// When a host's context shows a move, and when a change in place is allowed after it.
@@ -343,5 +513,29 @@ import Testing
         #expect(!shown.isUserMove(context("browns fox", nil)))
         #expect(!shown.isUserMove(context("browns", " fox")))
         #expect(!shown.isUserMove(context(nil, nil)))
+    }
+
+    @Test func noAfterContextIsTheSameAsAnEmptyOne() {
+        // The drag ends at the end of the text, which a host may show with either.
+        let start = CursorMove.Expected(before: "I bro", after: "wns")
+        let plan = CursorMove.plan(characters: 3, before: "I bro", after: "wns")
+        let move = CursorMove(expected: plan.expected, trail: [start], until: 0)
+        for (shownAfter, nowAfter) in [(nil, ""), ("", nil), (nil, nil), ("", "")] as [(String?, String?)] {
+            let shown = ShownCursorMove(move, shown: context("I browns", shownAfter), until: 2)
+            #expect(shown.allowsEdit(context("I browns", nowAfter)))
+            #expect(!shown.isUserMove(context("I browns", nowAfter)))
+        }
+    }
+
+    @Test func aPlaceTheDragEndsAtIsNoEarlierPoint() {
+        // The drag went left and back: the start agrees with the end, as it is the same place.
+        let start = CursorMove.Expected(before: "I browns", after: " fox")
+        let left = CursorMove.Expected(before: "I brown", after: "s fox")
+        let plan = CursorMove.plan(characters: 1, before: "I brown", after: "s fox")
+        let move = CursorMove(expected: plan.expected, trail: [start, left], until: 0)
+        #expect(move.isShown(in: context("I browns", " fox")))
+        #expect(!move.isShown(in: context("I brown", "s fox")))
+        let shown = ShownCursorMove(move, shown: context("I browns", " fox"), until: 2)
+        #expect(shown.allowsEdit(context("I browns", " fox")))
     }
 }
