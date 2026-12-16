@@ -247,6 +247,7 @@ final class KeyboardController {
         )
         style.keyScale = effectiveKeyScale
         root.stripHeight = KeyboardMetrics.stripHeight(landscape: landscape)
+        root.correctionRowHeight = KeyboardMetrics.correctionRowHeight(landscape: landscape)
         root.keyArea.setLayout(layout, metrics: KeyboardMetrics.layoutMetrics(landscape: landscape, style: key.keyStyle))
         let height = root.stripHeight + KeyboardMetrics.keyAreaHeight(rows: letterRows, landscape: landscape, style: key.keyStyle, scale: effectiveKeyScale)
         inputView.setContentHeight(height)

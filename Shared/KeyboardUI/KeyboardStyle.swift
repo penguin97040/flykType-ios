@@ -142,8 +142,12 @@ struct KeyboardStyle {
 
 /// Sizes shared by the keyboard's parts.
 enum KeyboardMetrics {
-    /// The suggestion strip: a prediction row over a smaller corrections row.
-    static func stripHeight(landscape: Bool) -> CGFloat { landscape ? 58 : 72 }
+    /// The height the suggestion strip takes above the keys: the prediction row. The corrections
+    /// row hangs below it, over the top of the first row of keys.
+    static func stripHeight(landscape: Bool) -> CGFloat { landscape ? 30 : 34 }
+    /// The corrections row, drawn over the top of the first row of keys. It ignores touches, so
+    /// taps there reach the keys.
+    static func correctionRowHeight(landscape: Bool) -> CGFloat { landscape ? 17 : 20 }
     /// Row height (key plus the gap below it) at a key scale of 1.
     static func baseRowPitch(landscape: Bool) -> CGFloat { landscape ? 40 : 54 }
     static let keyCornerRadius: CGFloat = 7
@@ -156,9 +160,12 @@ enum KeyboardMetrics {
         if style == .joined {
             return LayoutMetrics(horizontalGap: 0, verticalGap: 0, edgeInsets: 0, topInset: 0, bottomInset: 0)
         }
+        // Separate key caps start below the corrections row that hangs over the first row of
+        // keys, so its words don't sit on the caps' top edges.
+        let clearsCorrections = style == .separate
         return landscape
-            ? LayoutMetrics(horizontalGap: 6, verticalGap: 7, edgeInsets: 3, topInset: 4, bottomInset: 3)
-            : LayoutMetrics(horizontalGap: 6, verticalGap: 10, edgeInsets: 3, topInset: 6, bottomInset: 4)
+            ? LayoutMetrics(horizontalGap: 6, verticalGap: 7, edgeInsets: 3, topInset: clearsCorrections ? 11 : 4, bottomInset: 3)
+            : LayoutMetrics(horizontalGap: 6, verticalGap: 10, edgeInsets: 3, topInset: clearsCorrections ? 13 : 6, bottomInset: 4)
     }
 
     /// The key scale to draw with: the user's setting, reduced if the keyboard would otherwise

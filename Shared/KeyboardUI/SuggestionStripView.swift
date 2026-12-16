@@ -7,15 +7,15 @@ import UIKit
 /// - **Suggestions:** two rows. The top row holds up to three predictions of the next word (or
 ///   of the word being typed), best in the middle; tapping one types it. The smaller bottom row
 ///   lists the corrections that swiping down and up step through, with the letters as typed
-///   first and the selected one in an accent capsule. It can't be tapped, so it also keeps
-///   stray touches near the keys from picking a word. The selected word is always at the
-///   strip's centre: changing the selection slides the whole row under a fixed capsule, and
-///   words near the edges fade out.
-/// - **Quick inserts:** the user's saved snippets (email, phone number and so on).
+///   first and the selected one in an accent capsule. It hangs over the top of the first row
+///   of keys, to save height, and ignores touches, so taps there reach the keys. The selected
+///   word is always at the strip's centre: changing the selection slides the whole row under a
+///   fixed capsule, and words near the edges fade out.
+/// - **Quick inserts:** the user's saved snippets (email, phone number and so on), in the top
+///   row's height.
 ///
-/// Hairlines in a faint text colour divide the two suggestion rows, and the strip from the
-/// keys below, in every theme and key style. The one between the rows belongs to the
-/// suggestions page and slides with it; the one along the bottom stays put.
+/// A hairline in a faint text colour divides the top row from the keys below, in every theme
+/// and key style. It stays put while the pages slide.
 ///
 /// It also shows brief "added"/"removed" confirmations, and the query and results while
 /// searching emojis.
@@ -35,9 +35,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     private let predictionRow = UIView()
     private var predictionSlots: [PredictionSlot] = []
     private var predictionSeparators: [UIView] = []
-    /// Between the predictions and the corrections.
-    private let rowDivider = UIView()
-    /// Along the bottom edge, between the strip and the keys.
+    /// Between the top row and the keys.
     private let bottomDivider = UIView()
     private var predictions: [String] = []
     /// Clips and fades the corrections at its edges. It doesn't move.
@@ -84,14 +82,18 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     static let horizontalInset: CGFloat = 6
     static let itemPadding: CGFloat = 10
     static let itemSpacing: CGFloat = 2
-    /// The bottom (corrections) row's share of the strip's height.
-    static let correctionRowFraction: CGFloat = 0.4
+    /// Height of the corrections row at the bottom of the strip, which lies over the keys.
+    var correctionRowHeight: CGFloat = 20 {
+        didSet { if correctionRowHeight != oldValue { setNeedsLayout() } }
+    }
+    /// The top row's height: the part of the strip above the keys.
+    private var topRowHeight: CGFloat { max(0, bounds.height - correctionRowHeight) }
+    /// The top row: the only part of the strip that takes touches.
+    private var topRow: CGRect { CGRect(x: 0, y: 0, width: bounds.width, height: topRowHeight) }
     /// Display order of the predictions, left to right: the best in the middle.
     static let predictionOrder = [1, 0, 2]
     /// Room kept at the right edge for the page chevron.
     static let chevronWidth: CGFloat = 14
-    /// Space left between the end of the row divider and the page chevron.
-    static let dividerGap: CGFloat = 6
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -122,8 +124,6 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             }
         }
         suggestionsPage.addSubview(predictionRow)
-        rowDivider.isUserInteractionEnabled = false
-        suggestionsPage.addSubview(rowDivider)
         addSubview(suggestionsPage)
 
         quickScroll.showsHorizontalScrollIndicator = false
@@ -175,13 +175,18 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         CGRect(x: 0, y: 0, width: max(0, bounds.width - Self.chevronWidth), height: bounds.height)
     }
 
+    /// Only the top row takes touches; the corrections row below it lies over the keys.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        topRow.contains(point)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let page = pageFrame
         if suggestionsPage.transform == .identity { suggestionsPage.frame = page }
-        if quickPage.transform == .identity { quickPage.frame = page }
-        let correctionHeight = (bounds.height * Self.correctionRowFraction).rounded()
-        let predictionHeight = bounds.height - correctionHeight
+        if quickPage.transform == .identity { quickPage.frame = CGRect(x: page.minX, y: page.minY, width: page.width, height: topRowHeight) }
+        let correctionHeight = min(correctionRowHeight, bounds.height)
+        let predictionHeight = topRowHeight
         // Centred on the strip, clear of the chevron on both sides.
         predictionRow.frame = CGRect(x: Self.chevronWidth, y: 0, width: max(0, suggestionsPage.bounds.width - Self.chevronWidth), height: predictionHeight)
         correctionClip.frame = CGRect(x: 0, y: predictionHeight, width: suggestionsPage.bounds.width, height: correctionHeight)
@@ -191,22 +196,17 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         correctionFade.frame = correctionClip.bounds
         let fade = min(0.2, Self.correctionFadeWidth / max(correctionClip.bounds.width, 1))
         correctionFade.locations = [0, NSNumber(value: Double(fade)), NSNumber(value: Double(1 - fade)), 1]
-        // One physical pixel, on the pixel grid. The row divider spans the prediction row, so it
-        // is centred on the strip like the words; the bottom one spans the whole strip.
+        // One physical pixel, on the pixel grid, along the bottom of the top row.
         let pixel = 1 / max(traitCollection.displayScale, 1)
-        // Stops short of the chevron by the same gap on both sides, and the chevron sits level with it.
-        let dividerY = predictionHeight - pixel
-        rowDivider.frame = CGRect(x: predictionRow.frame.minX + Self.dividerGap, y: dividerY,
-                                  width: max(0, predictionRow.frame.width - 2 * Self.dividerGap), height: pixel)
-        pageChevron.centreY = dividerY + pixel / 2
-        bottomDivider.frame = CGRect(x: 0, y: bounds.height - pixel, width: bounds.width, height: pixel)
+        bottomDivider.frame = CGRect(x: 0, y: predictionHeight - pixel, width: bounds.width, height: pixel)
+        pageChevron.centreY = (predictionHeight / 2).rounded()
         layoutPredictions()
         quickScroll.frame = quickPage.bounds
         // Inset by the chevron's width on both sides, so the message is centred on the strip.
         quickEmptyLabel.frame = quickPage.bounds.inset(by: UIEdgeInsets(top: 0, left: Self.chevronWidth + 6, bottom: 0, right: 6))
-        pageChevron.frame = CGRect(x: page.maxX, y: 0, width: Self.chevronWidth, height: bounds.height)
-        noticeView.frame = bounds
-        searchView.frame = bounds
+        pageChevron.frame = CGRect(x: page.maxX, y: 0, width: Self.chevronWidth, height: predictionHeight)
+        noticeView.frame = topRow
+        searchView.frame = topRow
         layoutItems()
         moveSelection(animated: false)
         layoutQuickInserts()
@@ -222,7 +222,6 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         self.style = style
         language = state.language
         capsule.backgroundColor = style.accent
-        rowDivider.backgroundColor = style.divider
         bottomDivider.backgroundColor = style.divider
         pageChevron.colour = style.text
         pageChevron.language = state.language
@@ -275,7 +274,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             if index < suggestions.count {
                 label.isHidden = false
                 label.text = suggestions[index]
-                label.font = style.font(.regular, 15)
+                label.font = style.font(.regular, 14)
                 // Touches don't reach this row, but VoiceOver can still pick a word from it.
                 label.accessibilityTraits = .button
             } else {
@@ -367,7 +366,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     private func capsuleFrame() -> CGRect? {
         guard let selectedIndex, labels.indices.contains(selectedIndex), selectedIndex < suggestions.count else { return nil }
         let rowHeight = correctionRow.bounds.height
-        let height = min(24, rowHeight - 4)
+        let height = min(24, rowHeight - 2)
         let label = labels[selectedIndex].frame
         return CGRect(x: label.minX, y: (rowHeight - height) / 2, width: label.width, height: height)
     }
@@ -427,7 +426,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func layoutQuickInserts() {
-        let height = bounds.height
+        let height = topRowHeight
         let available = quickPage.bounds.width - Self.horizontalInset * 2
         guard !quickButtons.isEmpty, available > 0 else {
             quickScroll.contentSize = .zero
@@ -654,11 +653,12 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func layoutNotice() {
-        let labelSize = noticeLabel.sizeThatFits(CGSize(width: bounds.width - 60, height: bounds.height))
+        let height = topRowHeight
+        let labelSize = noticeLabel.sizeThatFits(CGSize(width: bounds.width - 60, height: height))
         let total = 20 + 6 + min(labelSize.width, bounds.width - 60)
         let x = (bounds.width - total) / 2
-        noticeIcon.frame = CGRect(x: x, y: 0, width: 20, height: bounds.height)
-        noticeLabel.frame = CGRect(x: x + 26, y: 0, width: total - 26, height: bounds.height)
+        noticeIcon.frame = CGRect(x: x, y: 0, width: 20, height: height)
+        noticeLabel.frame = CGRect(x: x + 26, y: 0, width: total - 26, height: height)
     }
 
     // MARK: Emoji search
@@ -739,7 +739,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
 
     private func layoutSearch() {
         guard isSearching else { return }
-        let height = bounds.height
+        let height = topRowHeight
         let pillHeight = min(32, height - 8)
         let textWidth = min(ceil(searchLabel.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: pillHeight)).width), bounds.width * 0.4)
         let pillWidth = 28 + textWidth + 14

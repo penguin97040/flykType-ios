@@ -59,6 +59,7 @@ final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
 }
 
 /// The suggestion strip on top, then the keys or the emoji panel, with an overlay for popups.
+/// The strip's corrections row lies over the top of the keys.
 final class KeyboardRootView: UIView {
     let strip = SuggestionStripView()
     let keyArea = KeyAreaView()
@@ -73,6 +74,10 @@ final class KeyboardRootView: UIView {
     let overlay = PassthroughView()
     var stripHeight: CGFloat = KeyboardMetrics.stripHeight(landscape: false) {
         didSet { if stripHeight != oldValue { setNeedsLayout() } }
+    }
+    /// The corrections row, which hangs below the strip over the top of the keys.
+    var correctionRowHeight: CGFloat = KeyboardMetrics.correctionRowHeight(landscape: false) {
+        didSet { if correctionRowHeight != oldValue { setNeedsLayout() } }
     }
 
     var showsEmojiPanel = false {
@@ -93,8 +98,9 @@ final class KeyboardRootView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         clipsToBounds = true
-        addSubview(strip)
         addSubview(keyArea)
+        // Above the keys: its corrections row hangs over the first row of keys.
+        addSubview(strip)
         addSubview(overlay)
         keyArea.overlay = overlay
     }
@@ -104,7 +110,8 @@ final class KeyboardRootView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let content = bounds.inset(by: UIEdgeInsets(top: 0, left: safeAreaInsets.left, bottom: 0, right: safeAreaInsets.right))
-        strip.frame = CGRect(x: content.minX, y: 0, width: content.width, height: stripHeight)
+        strip.correctionRowHeight = correctionRowHeight
+        strip.frame = CGRect(x: content.minX, y: 0, width: content.width, height: stripHeight + correctionRowHeight)
         let keysFrame = CGRect(x: content.minX, y: stripHeight, width: content.width, height: max(0, bounds.height - stripHeight - safeAreaInsets.bottom))
         keyArea.frame = keysFrame
         if hasEmojiPanel { emojiPanel.frame = keysFrame }

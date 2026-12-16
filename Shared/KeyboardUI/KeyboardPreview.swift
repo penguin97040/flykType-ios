@@ -73,8 +73,8 @@ final class KeyboardPreviewView: UIView {
         clipsToBounds = true
         layer.cornerRadius = 12
         layer.cornerCurve = .continuous
-        addSubview(strip)
         addSubview(keyArea)
+        addSubview(strip)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -90,7 +90,9 @@ final class KeyboardPreviewView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let stripHeight = KeyboardMetrics.stripHeight(landscape: false)
-        strip.frame = CGRect(x: 0, y: 0, width: bounds.width, height: stripHeight)
+        let correctionHeight = KeyboardMetrics.correctionRowHeight(landscape: false)
+        strip.correctionRowHeight = correctionHeight
+        strip.frame = CGRect(x: 0, y: 0, width: bounds.width, height: stripHeight + correctionHeight)
         keyArea.frame = CGRect(x: 0, y: stripHeight, width: bounds.width, height: bounds.height - stripHeight)
     }
 
