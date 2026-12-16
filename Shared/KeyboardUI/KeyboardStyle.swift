@@ -145,9 +145,12 @@ enum KeyboardMetrics {
     /// The height the suggestion strip takes above the keys: the prediction row. The corrections
     /// row hangs below it, over the top of the first row of keys.
     static func stripHeight(landscape: Bool) -> CGFloat { landscape ? 30 : 34 }
-    /// The corrections row, drawn over the top of the first row of keys. It ignores touches, so
-    /// taps there reach the keys.
-    static func correctionRowHeight(landscape: Bool) -> CGFloat { landscape ? 17 : 20 }
+    /// The corrections row, drawn over the top of the key area. It ignores touches, so taps
+    /// there reach the keys.
+    static func correctionRowHeight(landscape: Bool) -> CGFloat { landscape ? 20 : 22 }
+    /// How far key caps start below the top of the key area, so they clear the corrections row
+    /// with a little room to spare and its capsule never touches them.
+    static func correctionClearance(landscape: Bool) -> CGFloat { correctionRowHeight(landscape: landscape) + 2 }
     /// Row height (key plus the gap below it) at a key scale of 1.
     static func baseRowPitch(landscape: Bool) -> CGFloat { landscape ? 40 : 54 }
     static let keyCornerRadius: CGFloat = 7
@@ -157,15 +160,17 @@ enum KeyboardMetrics {
     /// Layout spacing for the key area. Landscape keys sit closer together; joined keys have
     /// no gaps at all. Touch areas tile the key area in every case.
     static func layoutMetrics(landscape: Bool, style: KeyStyle = .separate) -> LayoutMetrics {
+        // Caps (separate and joined) start below the corrections row, so its words and capsule
+        // sit on the board with room above and below. Without outlines there are no caps to
+        // clash with, and the corrections lie over the top of the first row as Fleksy's do.
+        let clearance = correctionClearance(landscape: landscape)
         if style == .joined {
-            return LayoutMetrics(horizontalGap: 0, verticalGap: 0, edgeInsets: 0, topInset: 0, bottomInset: 0)
+            return LayoutMetrics(horizontalGap: 0, verticalGap: 0, edgeInsets: 0, topInset: clearance, bottomInset: 0)
         }
-        // Separate key caps start a little lower, so the corrections row that hangs over the
-        // first row of keys sits mostly in the gap above the caps rather than across them.
         let clearsCorrections = style == .separate
         return landscape
-            ? LayoutMetrics(horizontalGap: 6, verticalGap: 7, edgeInsets: 3, topInset: clearsCorrections ? 11 : 4, bottomInset: 3)
-            : LayoutMetrics(horizontalGap: 6, verticalGap: 10, edgeInsets: 3, topInset: clearsCorrections ? 13 : 6, bottomInset: 4)
+            ? LayoutMetrics(horizontalGap: 6, verticalGap: 7, edgeInsets: 3, topInset: clearsCorrections ? clearance : 4, bottomInset: 3)
+            : LayoutMetrics(horizontalGap: 6, verticalGap: 10, edgeInsets: 3, topInset: clearsCorrections ? clearance : 6, bottomInset: 4)
     }
 
     /// The key scale to draw with: the user's setting, reduced if the keyboard would otherwise

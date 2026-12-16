@@ -493,6 +493,7 @@ public final class TypingEngine {
             return
         }
         if let current = live, contextEnds(with: current.committed + " ") {
+            if revertCorrection(current) { return }
             // Deleting the space after a word picks the word up again.
             document?.deleteBackward()
             word = reactivated(current)
@@ -508,6 +509,30 @@ public final class TypingEngine {
         autoSpace = false
         document?.deleteBackward()
         afterEdit()
+    }
+
+    /// Backspace straight after a word the keyboard corrected (or that swipe down changed): puts
+    /// the letters as typed back in place of the correction and its space, so an unwanted
+    /// correction is one tap from undone ("godff" corrected to "go sff ", backspace, "godff").
+    /// The letters as typed are picked up again with their taps, selected and locked (so a
+    /// space keeps them), and the other corrections stay on offer; typing on re-decodes as
+    /// usual. The correction's use is taken back. False if the text shows the letters as typed.
+    private func revertCorrection(_ current: LiveWord) -> Bool {
+        let w = current.word
+        guard !w.isRaw, !w.parts.isEmpty, current.committed != w.literal,
+              replaceBeforeCursor(current.committed + " ", with: w.literal) else { return false }
+        if let used = w.recordedUse { undoUses(used) }
+        var typed = w
+        typed.recordedUse = nil
+        typed.documentText = w.literal
+        typed.selected = typed.suggestions.firstIndex(of: w.literal) ?? 0
+        typed.selectionLocked = true
+        word = typed
+        live = nil
+        livePunctuation = nil
+        autoSpace = false
+        afterEdit()
+        return true
     }
 
     /// Backspace straight after an automatic ". " takes away only the space, so the full stop

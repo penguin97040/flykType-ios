@@ -7,8 +7,8 @@ import UIKit
 /// - **Suggestions:** two rows. The top row holds up to three predictions of the next word (or
 ///   of the word being typed), best in the middle; tapping one types it. The smaller bottom row
 ///   lists the corrections that swiping down and up step through, with the letters as typed
-///   first and the selected one in an accent capsule. It hangs over the top of the first row
-///   of keys, to save height, and ignores touches, so taps there reach the keys. The selected
+///   first and the selected one in a soft accent capsule. It hangs over the top of the key area,
+///   to save height, and ignores touches, so taps there reach the keys. The selected
 ///   word is always at the strip's centre: changing the selection slides the whole row under a
 ///   fixed capsule, and words near the edges fade out.
 /// - **Quick inserts:** the user's saved snippets (email, phone number and so on), in the top
@@ -83,7 +83,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     static let itemPadding: CGFloat = 10
     static let itemSpacing: CGFloat = 2
     /// Height of the corrections row at the bottom of the strip, which lies over the keys.
-    var correctionRowHeight: CGFloat = 20 {
+    var correctionRowHeight: CGFloat = 22 {
         didSet { if correctionRowHeight != oldValue { setNeedsLayout() } }
     }
     /// The top row's height: the part of the strip above the keys.
@@ -221,7 +221,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         let languageChanged = state.language != language
         self.style = style
         language = state.language
-        capsule.backgroundColor = style.accent
+        // A soft tint rather than solid accent, so the selection reads without shouting.
+        capsule.backgroundColor = style.accent.withAlphaComponent(0.3)
         bottomDivider.backgroundColor = style.divider
         pageChevron.colour = style.text
         pageChevron.language = state.language
@@ -274,7 +275,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             if index < suggestions.count {
                 label.isHidden = false
                 label.text = suggestions[index]
-                label.font = style.font(.regular, 14)
+                label.font = style.font(.regular, 13)
                 // Touches don't reach this row, but VoiceOver can still pick a word from it.
                 label.accessibilityTraits = .button
             } else {
@@ -289,7 +290,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     private func colourLabels(fading: [Int] = []) {
         guard let style else { return }
         for (index, label) in labels.enumerated() where index < suggestions.count {
-            let colour = index == selectedIndex ? style.onAccent : style.text.withAlphaComponent(0.62)
+            let colour = index == selectedIndex ? style.text.withAlphaComponent(0.9) : style.text.withAlphaComponent(0.55)
             guard label.textColor != colour else { continue }
             if fading.contains(index) {
                 UIView.transition(with: label, duration: Self.slideDuration, options: [.transitionCrossDissolve, .allowUserInteraction]) {
@@ -366,7 +367,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     private func capsuleFrame() -> CGRect? {
         guard let selectedIndex, labels.indices.contains(selectedIndex), selectedIndex < suggestions.count else { return nil }
         let rowHeight = correctionRow.bounds.height
-        let height = min(24, rowHeight - 2)
+        // Room above and below, so it touches neither the line above nor the keys below.
+        let height = max(0, min(18, rowHeight - 6))
         let label = labels[selectedIndex].frame
         return CGRect(x: label.minX, y: (rowHeight - height) / 2, width: label.width, height: height)
     }

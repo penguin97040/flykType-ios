@@ -177,23 +177,16 @@ import Testing
         #expect(user.info(for: "is") == nil)
     }
 
-    @Test func backspacePicksUpOnlyTheSecondWord() throws {
+    @Test func backspaceAfterASplitPutsBackTheRunAsTyped() throws {
         let h = EngineHarness(text: "so ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
         h.type("helloworld ")
-        h.engine.backspace()
-        #expect(h.text == "so hello world")
-        #expect(h.state.suggestionKind == .word)
-        h.engine.space()
         #expect(h.text == "so hello world ")
-        #expect(user.info(for: "hello")?.uses == 1)
-        #expect(user.info(for: "world")?.uses == 1)
-
-        // Changing the second word moves only its use.
         h.engine.backspace()
-        h.engine.backspace()
-        h.type("k ")
-        #expect(user.info(for: "hello")?.uses == 1)
+        #expect(h.text == "so helloworld")
+        #expect(h.state.suggestionKind == .word)
+        #expect(h.state.suggestions.contains("hello world"))
+        #expect(user.info(for: "hello") == nil)
         #expect(user.info(for: "world") == nil)
     }
 

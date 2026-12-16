@@ -131,9 +131,44 @@ import Testing
         #expect(family.text == "x")
     }
 
-    @Test func backspaceAfterAWordPicksItUpAgain() {
+    @Test func backspaceAfterACorrectedWordPutsBackTheLettersAsTyped() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("tge ")
+        #expect(h.text == "so the ")
+        #expect(user.info(for: "the")?.uses == 1)
+        h.engine.backspace()
+        #expect(h.text == "so tge")
+        #expect(h.state.suggestionKind == .word)
+        #expect(h.state.suggestions.contains("the"))
+        #expect(h.state.selectedIndex.map { h.state.suggestions[$0] } == "tge")
+        // The correction's use is taken back.
+        #expect(user.info(for: "the") == nil)
+        // A space keeps the letters as typed.
+        h.engine.space()
+        #expect(h.text == "so tge ")
+    }
+
+    @Test func swipeDownAfterTheRevertedWordStillOffersTheCorrections() {
         let h = EngineHarness(text: "so ")
         h.type("tge ")
+        h.engine.backspace()
+        h.engine.swipe(.down)
+        #expect(h.text != "so tge")
+        #expect(h.text.hasPrefix("so "))
+    }
+
+    @Test func typingOnAfterTheRevertRedecodesTheTaps() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge ")
+        h.engine.backspace()
+        h.type("y ")
+        #expect(h.text == "so they ")
+    }
+
+    @Test func backspaceAfterAWordKeptAsTypedPicksItUpAgain() {
+        let h = EngineHarness(text: "so ")
+        h.type("the ")
         h.engine.backspace()
         #expect(h.text == "so the")
         #expect(h.state.suggestionKind == .word)
@@ -321,7 +356,7 @@ import Testing
 
     @Test func aWordPickedUpAgainIsCountedOnce() throws {
         let h = EngineHarness(text: "so ")
-        h.type("tge ")
+        h.type("the ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
         h.engine.backspace()
         h.engine.space()
