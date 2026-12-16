@@ -1,0 +1,371 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import KeyboardCore
+
+/// Measures how often the decoder's best guess is the word the user meant, with the real
+/// bundled dictionary and the key frames of an iPhone-width keyboard at the default key size.
+///
+/// Taps land around each key centre with Gaussian noise (a fraction of the key cap's width and
+/// height), from a seeded generator so every run is the same. Set `FLYK_DECODER_REPORT=1` to
+/// print every failure, not just the first few.
+@Suite struct DecoderAccuracyTests {
+    /// Repository root, worked out from this file's path.
+    static let repositoryRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent()
+
+    static let dictionaryURL = repositoryRoot.appendingPathComponent("Assets/Dictionaries/en-NZ.fkd")
+    static var hasRealDictionary: Bool { FileManager.default.fileExists(atPath: dictionaryURL.path) }
+    static let verbose = ProcessInfo.processInfo.environment["FLYK_DECODER_REPORT"] != nil
+
+    /// An iPhone 15/16-width keyboard at the default key size: four rows of 54 pt × 1.1.
+    static let keyboardSize = CGSize(width: 393, height: 4 * 54 * 1.1)
+    static let frames = LayoutGeometry.frames(for: LayoutProvider.layout(for: .enNZ, page: .letters), in: keyboardSize)
+
+    nonisolated(unsafe) static let realDictionary: WordDictionary? = try? WordDictionary(contentsOf: dictionaryURL)
+
+    // MARK: Word lists
+
+    /// Everyday texting words, as the user expects them to appear.
+    static let everydayWords: [String] = unique("""
+    the you and that have what with this just know like going really thanks tomorrow because \
+    people should would could there their they're I'm don't can't hello love sorry okay work home \
+    time good great yes not but for are was can get got see now how out about when then them your \
+    here right want need come back think thing make take well also much more some still even only \
+    last next week today tonight morning night later soon maybe sure nice cool fine happy birthday \
+    weekend dinner lunch coffee friends family mum dad baby kids school house car phone call text \
+    message send pick meet after before again always never every something nothing anything \
+    everyone someone where why who which been were will did does said tell talk feel look bad best \
+    better first little big long new old please thank hope miss sleep tired busy free done ready \
+    leaving coming getting doing having I'll you're it's that's didn't won't isn't wasn't couldn't \
+    wouldn't haven't let's we're whānau kia ora aroha kai awesome heaps keen mate cheers sweet \
+    jandals togs sounds plan though thought around money pretty bit yeah nah probably \
+    already actually problem question minutes hour early late stuff parents \
+    yesterday weather beach drive walk
+    """.split(whereSeparator: \.isWhitespace).map(String.init))
+
+    /// Everyday messages, typed word by word. Every word is in the bundled dictionary.
+    static let messages: [String] = [
+        "hey are you still keen for lunch tomorrow",
+        "sorry I'm running late be there in ten minutes",
+        "can you pick up some milk on the way home",
+        "thanks heaps for the lovely dinner last night",
+        "what time does the movie start",
+        "I don't think I can make it today",
+        "let me know when you get home safe",
+        "kia ora whānau hope everyone is well",
+        "did you see the game last night it was awesome",
+        "just got to work now",
+        "we're going to the beach this weekend if the weather is good",
+        "have you finished the report yet",
+        "my phone is about to die I'll call you later",
+        "it's my turn to cook so what do you want",
+        "that sounds great see you then",
+        "can't wait to see you",
+        "how was your day",
+        "the kids are asleep finally",
+        "I love you too",
+        "where did you put the keys",
+        "could you send me the address please",
+        "I would rather stay in tonight",
+        "should we bring anything",
+        "they're coming over at six",
+        "is there anything else you need from the shop",
+        "happy birthday mate have a great day",
+        "no worries at all",
+        "on my way",
+        "I was thinking we could go for a walk after work",
+        "it doesn't matter just do whatever is easiest",
+        "good morning how did you sleep",
+        "the bus was late again",
+        "remember to take your jacket it is cold out",
+        "who else is coming tonight",
+        "okay sounds good to me",
+        "please let me know if anything changes",
+        "I'm not sure yet maybe next week",
+        "we should catch up soon",
+        "that is so funny",
+        "he said he would be here by five",
+    ]
+
+    static let messageWords: [String] = messages.flatMap { $0.split(separator: " ").map(String.init) }
+
+    /// Short words that are easy to confuse, typed on their own.
+    static let shortWords = ["in", "on", "of", "if", "is", "us", "to", "go", "it", "he", "at", "an",
+                             "as", "so", "do", "my", "me", "be", "we", "or", "up", "no", "am", "I", "a"]
+
+    /// Plain lowercase words across the frequency range: every 15th of the 4,500 most common.
+    static func spreadWords(_ dictionary: WordDictionary) -> [String] {
+        rankedPlainWords(dictionary, from: 0, to: 4500, step: 15)
+    }
+
+    /// Plain lowercase words (no capitals or apostrophes) ranked by frequency, every `step`th
+    /// from rank `from` up to `to`.
+    static func rankedPlainWords(_ dictionary: WordDictionary, from: Int, to: Int, step: Int) -> [String] {
+        var plain: [(word: String, frequency: UInt8)] = []
+        for length in 2...12 {
+            for entry in dictionary.entries(withKeyLength: length) where entry.flags.isEmpty && entry.display == entry.keyForm {
+                plain.append((entry.display, entry.frequency))
+            }
+        }
+        let ranked = plain.sorted { $0.frequency > $1.frequency }.map(\.word)
+        return stride(from: from, to: min(to, ranked.count), by: step).map { ranked[$0] }
+    }
+
+    static func unique(_ words: [String]) -> [String] {
+        var seen = Set<String>()
+        return words.filter { seen.insert($0).inserted }
+    }
+
+    // MARK: Simulation
+
+    struct Failure {
+        var word: String
+        var typed: String
+        var got: [String]
+    }
+
+    struct Report {
+        var trials = 0
+        var top1 = 0
+        var top3 = 0
+        /// Candidate slots (of six) taken by another capitalisation of a word already listed.
+        var caseDuplicates = 0
+        var failures: [Failure] = []
+        var rate1: Double { Double(top1) / Double(max(trials, 1)) }
+        var rate3: Double { Double(top3) / Double(max(trials, 1)) }
+
+        mutating func record(_ word: String, typed: String, result: [String]) {
+            trials += 1
+            if result.first == word { top1 += 1 } else { failures.append(Failure(word: word, typed: typed, got: Array(result.prefix(4)))) }
+            if result.prefix(3).contains(word) { top3 += 1 }
+            caseDuplicates += result.count - Set(result.map { $0.lowercased() }).count
+        }
+    }
+
+    enum Slip { case none, dropLetter, extraTap, swapLetters }
+
+    /// Letters to tap for a word: its key form, which drops apostrophes and folds macrons.
+    static func keyLetters(_ word: String) -> [Character] {
+        Array(KeyForm.make(word, language: .enNZ) ?? word.lowercased())
+    }
+
+    static func key(_ c: Character) -> KeyFrame {
+        frames.first { if case .character(let s) = $0.key.kind { s == String(c) } else { false } }!
+    }
+
+    static func tap(_ c: Character, noise: (x: Double, y: Double)?, random: inout SeededRandom) -> CGPoint {
+        let key = key(c)
+        var point = key.centre
+        if let noise {
+            point.x += random.gaussian(sigma: Double(key.frame.width) * noise.x)
+            point.y += random.gaussian(sigma: Double(key.frame.height) * noise.y)
+        }
+        return point
+    }
+
+    static func typedLetters(_ points: [CGPoint]) -> String {
+        String(points.map { point -> Character in
+            if let hit = LayoutGeometry.key(at: point, in: frames), case .character(let s) = hit.key.kind, hit.key.isLetter { return s.first! }
+            return "·"
+        })
+    }
+
+    /// Taps for `word` with noise and, optionally, one slip: a dropped letter (the second of a
+    /// doubled pair if there is one), an extra tap next to one of the letters, or two
+    /// neighbouring letters tapped in the wrong order.
+    static func taps(for word: String, noise: (x: Double, y: Double)?, slip: Slip = .none, random: inout SeededRandom) -> [CGPoint] {
+        var letters = keyLetters(word)
+        switch slip {
+        case .none:
+            break
+        case .dropLetter:
+            if let doubled = (1..<letters.count).first(where: { letters[$0] == letters[$0 - 1] }) {
+                letters.remove(at: doubled)
+            } else {
+                letters.remove(at: Int.random(in: 1..<letters.count, using: &random))
+            }
+        case .extraTap:
+            break
+        case .swapLetters:
+            let pairs = (1..<letters.count).filter { letters[$0] != letters[$0 - 1] }
+            if let i = pairs.randomElement(using: &random) { letters.swapAt(i - 1, i) }
+        }
+        var points = letters.map { tap($0, noise: noise, random: &random) }
+        if slip == .extraTap {
+            // A second touch that lands on a neighbouring key while reaching for a letter.
+            let i = Int.random(in: 0..<points.count, using: &random)
+            let pitch = Double(frames[1].centre.x - frames[0].centre.x)
+            let angle = Double.random(in: 0..<(2 * .pi), using: &random)
+            let extra = CGPoint(x: points[i].x + pitch * cos(angle), y: points[i].y + pitch * 0.8 * sin(angle))
+            points.insert(extra, at: i + 1)
+        }
+        return points
+    }
+
+    static func evaluate(_ words: [String], decoder: SpatialDecoder, noise: (x: Double, y: Double)?, slip: Slip = .none, trialsPerWord: Int, seed: UInt64) -> Report {
+        var random = SeededRandom(seed: seed)
+        var report = Report()
+        for word in words {
+            for _ in 0..<trialsPerWord {
+                let points = taps(for: word, noise: noise, slip: slip, random: &random)
+                let result = decoder.decode(points.map(DecoderInput.point), keyFrames: frames).map(\.word)
+                report.record(word, typed: typedLetters(points), result: result)
+            }
+        }
+        return report
+    }
+
+    static func describe(_ name: String, _ report: Report, limit: Int = 12) {
+        print("\(name): top-1 \(String(format: "%.3f", report.rate1)), top-3 \(String(format: "%.3f", report.rate3)) over \(report.trials) trials; \(report.caseDuplicates) case-duplicate slots")
+        for f in report.failures.prefix(verbose ? report.failures.count : limit) {
+            print("   \(f.word) typed \(f.typed) → \(f.got.joined(separator: ", "))")
+        }
+    }
+
+    struct Results {
+        var centred: Report
+        /// Less common words typed exactly on the key centres: are they left alone?
+        var centredRare: Report
+        var everyday: Report
+        var sloppy: Report
+        var verySloppy: Report
+        var messages: Report
+        var spread: Report
+        var short: Report
+        var dropped: Report
+        var extra: Report
+        var swapped: Report
+
+        var all: [(String, Report)] {
+            [("Centred taps", centred), ("Centred taps, ranks 2,000–30,000", centredRare), ("Everyday words σ 0.35 × 0.30", everyday), ("Everyday words σ 0.45 × 0.35", sloppy), ("Everyday words σ 0.60 × 0.45", verySloppy),
+             ("Message words σ 0.40 × 0.30", messages), ("Frequency-spread words σ 0.40 × 0.30", spread),
+             ("Short words σ 0.35 × 0.30", short), ("Dropped letter σ 0.30 × 0.25", dropped), ("Extra tap σ 0.30 × 0.25", extra), ("Swapped letters σ 0.30 × 0.25", swapped)]
+        }
+    }
+
+    /// Every `step`th item, starting with the first.
+    static func every<T>(_ step: Int, _ items: [T]) -> [T] {
+        stride(from: 0, to: items.count, by: step).map { items[$0] }
+    }
+
+    /// Runs every word list. The thorough run (about 5,000 decodes) takes about a second in a
+    /// release build; debug builds decode far more slowly, so they run a sample of each list
+    /// (about 330 decodes). For the thorough run:
+    /// `swift test -c release -Xswiftc -enable-testing --filter DecoderAccuracyTests`.
+    static func runSuite(_ decoder: SpatialDecoder, dictionary: WordDictionary, thorough: Bool) -> Results {
+        let slipWords = everydayWords.filter { keyLetters($0).count >= 4 }
+        let step = thorough ? 1 : 8
+        let trials = thorough ? 4 : 1
+        func run(_ words: [String], _ noise: (Double, Double)?, slip: Slip = .none, trials: Int = 1, seed: UInt64) -> Report {
+            evaluate(every(step, words), decoder: decoder, noise: noise, slip: slip, trialsPerWord: trials, seed: seed)
+        }
+        return Results(
+            centred: run(unique(everydayWords + shortWords + messageWords), nil, seed: 1),
+            centredRare: run(rankedPlainWords(dictionary, from: 2000, to: 30000, step: 70), nil, seed: 1),
+            everyday: run(everydayWords, (0.35, 0.3), trials: trials, seed: 42),
+            sloppy: run(everydayWords, (0.45, 0.35), trials: trials, seed: 43),
+            verySloppy: run(everydayWords, (0.6, 0.45), trials: trials, seed: 49),
+            messages: run(messageWords, (0.4, 0.3), trials: thorough ? 2 : 1, seed: 45),
+            spread: run(spreadWords(dictionary), (0.4, 0.3), trials: thorough ? 2 : 1, seed: 46),
+            short: evaluate(shortWords, decoder: decoder, noise: (0.35, 0.3), trialsPerWord: thorough ? 8 : 1, seed: 44),
+            dropped: run(slipWords, (0.3, 0.25), slip: .dropLetter, seed: 47),
+            extra: run(slipWords, (0.3, 0.25), slip: .extraTap, seed: 48),
+            swapped: run(slipWords, (0.3, 0.25), slip: .swapLetters, seed: 50)
+        )
+    }
+
+    // MARK: Tests
+
+    @Test(.enabled(if: hasRealDictionary)) func realDictionaryAccuracy() throws {
+        let dictionary = try #require(Self.realDictionary)
+        let decoder = SpatialDecoder(dictionary: dictionary, language: .enNZ)
+        #if DEBUG
+        let thorough = false
+        #else
+        let thorough = true
+        #endif
+        let suite = Self.runSuite(decoder, dictionary: dictionary, thorough: thorough)
+        for (name, report) in suite.all { Self.describe(name + " (real en-NZ)", report) }
+
+        // Floors sit a little below what the decoder scored when they were set (15/12/2026,
+        // thorough run in brackets), so a change that makes it noticeably worse fails here.
+        func check(_ report: Report, _ name: String, top1: Double, top3: Double = 0) {
+            #expect(report.rate1 >= top1, "\(name): top-1 \(report.rate1) is below \(top1)")
+            #expect(report.rate3 >= top3, "\(name): top-3 \(report.rate3) is below \(top3)")
+        }
+        for (name, report) in suite.all {
+            #expect(report.caseDuplicates == 0, "\(name): \(report.caseDuplicates) suggestions differ only in capitals")
+        }
+        if thorough {
+            check(suite.centred, "centred", top1: 0.99, top3: 0.995)           // (0.996, 1.000)
+            check(suite.centredRare, "centred rare", top1: 0.98)              // (1.000)
+            check(suite.everyday, "everyday", top1: 0.965, top3: 0.99)        // (0.980, 0.999)
+            check(suite.sloppy, "sloppy", top1: 0.95, top3: 0.99)             // (0.966, 0.998)
+            check(suite.verySloppy, "very sloppy", top1: 0.90, top3: 0.965)   // (0.922, 0.980)
+            check(suite.messages, "messages", top1: 0.955, top3: 0.99)        // (0.972, 0.998)
+            check(suite.spread, "spread", top1: 0.94, top3: 0.99)             // (0.958, 1.000)
+            check(suite.short, "short", top1: 0.94, top3: 0.98)               // (0.965, 1.000)
+            check(suite.dropped, "dropped letter", top1: 0.47, top3: 0.78)    // (0.534, 0.833)
+            check(suite.extra, "extra tap", top1: 0.87, top3: 0.98)           // (0.908, 0.994)
+            check(suite.swapped, "swapped letters", top1: 0.89, top3: 0.98)   // (0.931, 0.994)
+        } else {
+            // Small samples, so the lists are pooled and the floors are looser.
+            func pooled(_ reports: [Report]) -> Report {
+                reports.reduce(into: Report()) { total, r in
+                    total.trials += r.trials
+                    total.top1 += r.top1
+                    total.top3 += r.top3
+                }
+            }
+            check(pooled([suite.centred, suite.centredRare]), "centred", top1: 0.96, top3: 0.99)
+            check(pooled([suite.everyday, suite.sloppy, suite.verySloppy, suite.messages, suite.spread, suite.short]), "noisy", top1: 0.92, top3: 0.98)
+            check(pooled([suite.dropped, suite.extra, suite.swapped]), "slips", top1: 0.75, top3: 0.93)
+            check(suite.swapped, "swapped letters", top1: 0.8)
+        }
+    }
+
+    /// Prints decode times with the real dictionaries, typing each word one tap at a time as the
+    /// keyboard does. Only debug builds are checked against a limit, a loose one; the figures
+    /// that matter come from a release build.
+    @Test(.enabled(if: hasRealDictionary)) func decodeTimeWithTheRealDictionaries() throws {
+        let samples: [KeyboardLanguage: [String]] = [
+            .enNZ: ["the", "hello", "tomorrow", "because", "something", "everything", "probably", "unfortunately", "whanau"],
+            .ruRU: ["и", "привет", "спасибо", "здравствуйте", "хорошо", "сегодня", "пожалуйста", "достопримечательность"],
+        ]
+        for (language, words) in samples.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+            let url = Self.repositoryRoot.appendingPathComponent("Assets/Dictionaries/\(language.rawValue).fkd")
+            guard let dictionary = try? WordDictionary(contentsOf: url) else { continue }
+            let start = Date()
+            let decoder = SpatialDecoder(dictionary: dictionary, language: language)
+            let setUp = Date().timeIntervalSince(start)
+            let frames = LayoutGeometry.frames(for: LayoutProvider.layout(for: language, page: .letters), in: Self.keyboardSize)
+            var random = SeededRandom(seed: 5)
+            var total = 0.0
+            var worst = 0.0
+            var count = 0
+            for word in words {
+                let points: [CGPoint] = word.map { c in
+                    let key = frames.first { if case .character(let s) = $0.key.kind { s == String(c) } else { false } }!
+                    return CGPoint(x: key.centre.x + random.gaussian(sigma: Double(key.frame.width) * 0.35), y: key.centre.y + random.gaussian(sigma: Double(key.frame.height) * 0.3))
+                }
+                for prefixLength in 1...points.count {
+                    let inputs = points.prefix(prefixLength).map(DecoderInput.point)
+                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    _ = decoder.decode(inputs, keyFrames: frames)
+                    let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000
+                    total += ms
+                    worst = max(worst, ms)
+                    count += 1
+                }
+            }
+            print("Real \(language.rawValue) (\(dictionary.wordCount) entries): set-up \(String(format: "%.0f", setUp * 1000)) ms, average decode \(String(format: "%.2f", total / Double(count))) ms, worst \(String(format: "%.2f", worst)) ms over \(count) decodes")
+            #if DEBUG
+            #expect(worst < 1000, "\(language.rawValue): worst decode \(worst) ms (debug build)")
+            #else
+            #expect(worst < 10, "\(language.rawValue): worst decode \(worst) ms")
+            #endif
+        }
+    }
+}

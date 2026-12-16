@@ -23,8 +23,10 @@ public struct DecoderCandidate: Hashable, Sendable {
 public struct DecoderTuning: Hashable, Sendable {
     /// Horizontal spread of taps around a key centre, as a fraction of the key pitch.
     public var sigmaX: Double = 0.5
-    /// Vertical spread of taps around a key centre, as a fraction of the row pitch.
-    public var sigmaY: Double = 0.55
+    /// Vertical spread of taps around a key centre, as a fraction of the row pitch. Rows are
+    /// taller than keys are wide, but taps don't stray further up and down than sideways, so
+    /// this is smaller than `sigmaX`.
+    public var sigmaY: Double = 0.45
     /// Weight of word frequency. The frequency byte is already logarithmic, so this scales
     /// it to natural-log units: byte 255 contributes `frequencyWeight × 255`.
     public var frequencyWeight: Double = 0.035
@@ -33,16 +35,23 @@ public struct DecoderTuning: Hashable, Sendable {
     /// Cost of one extra tap that matches no letter.
     public var extraTapPenalty: Double = 5.0
     /// Cost of one letter that has no tap.
-    public var missingLetterPenalty: Double = 5.5
+    public var missingLetterPenalty: Double = 4.0
+    /// Cost of two neighbouring letters tapped in the wrong order ("teh" for "the").
+    public var transpositionPenalty: Double = 3.0
     /// Part of the missing-letter penalty given back when the missed letter is one of a
-    /// doubled pair ("helo" for "hello"), the most common way to drop a letter.
-    public var doubledLetterRefund: Double = 4.0
+    /// doubled pair ("helo" for "hello"), the most common way to drop a letter. Not given for
+    /// a single tap, which would otherwise read as "dd", "mm" and the like.
+    public var doubledLetterRefund: Double = 2.5
     /// Lowest score any single tap can contribute, so one wild tap can't rule a word out.
     public var floorPerTap: Double = -24
     /// Bonus for user-added words (in addition to a frequency of `userAddedFrequency`).
     public var userAddedFrequency: UInt8 = 200
     /// Learned words that are not in the dictionary need this many uses before they're offered.
     public var learnedWordMinimumUses: Int = 2
+    /// Cost of a word with capital letters (a name or an acronym such as "Dee" or "MIA") that
+    /// the user hasn't used or added. "I" and its contractions, and New Zealand words such as
+    /// "Māori", are exempt.
+    public var capitalisedPenalty: Double = 1.0
 
     public init() {}
 }
@@ -51,8 +60,9 @@ public struct DecoderTuning: Hashable, Sendable {
 ///
 /// Each tap gives every letter key a log-likelihood from a 2D Gaussian around the key's centre.
 /// A word's score is the sum over its letters plus a frequency term and a boost for words the
-/// user uses or added. Words one letter shorter (one stray tap) or one longer (one missed letter)
-/// are also considered, with a penalty.
+/// user uses or added. Words with two neighbouring letters swapped, one letter shorter (one stray
+/// tap) or one longer (one missed letter) are also considered, with a penalty. Names and acronyms
+/// pay a small penalty, and forms that differ only in capitals are listed once.
 ///
 /// Not thread-safe: use each decoder from one thread (the typing engine uses the main thread).
 public final class SpatialDecoder {
@@ -73,6 +83,8 @@ public final class SpatialDecoder {
     /// Frequency term (plus user boost) per entry; `-infinity` for entries that can't be typed.
     private var baseScores: [Float]
     private var boostedEntries: [Int: Float] = [:]
+    /// Entries that pay `capitalisedPenalty` (see `DecoderTuning`).
+    private var capitalisedEntries: [Bool]
     private var blockedEntries: Set<Int> = []
     private var userOnlyWords: [UserWord] = []
     private var userRevision: Int = -1
@@ -151,13 +163,39 @@ public final class SpatialDecoder {
         self.groupFirst = groupFirst
         self.groupCount = groupCount
         self.baseScores = base
+
+        var capitalised = [Bool](repeating: false, count: dictionary.wordCount)
+        for i in 0..<dictionary.wordCount where base[i] != -.infinity {
+            let flags = dictionary.flags(at: i)
+            guard flags.contains(.hasCapitals), !flags.contains(.nzSpecific) else { continue }
+            capitalised[i] = !Self.isFirstPersonI(dictionary.display(at: i))
+        }
+        capitalisedEntries = capitalised
         rebuildBaseScores()
     }
 
+    /// "I", "I'm", "I'll" and the like: capitalised by grammar, not because they are names.
+    static func isFirstPersonI(_ display: String) -> Bool {
+        guard display.first == "I" else { return false }
+        let rest = display.dropFirst()
+        guard let next = rest.first else { return true }
+        return (next == "'" || next == "\u{2019}") && rest == rest.lowercased()
+    }
+
+    /// Frequency term of an entry the user hasn't used or added.
+    private func plainBase(_ entry: Int) -> Float {
+        let frequency = Float(tuning.frequencyWeight) * Float(dictionary.frequency(at: entry))
+        return capitalisedEntries[entry] ? frequency - Float(tuning.capitalisedPenalty) : frequency
+    }
+
+    /// Frequency term of a word the user has used or added: no capitalised penalty, plus the boost.
+    private func boostedBase(_ entry: Int, boost: Float) -> Float {
+        Float(tuning.frequencyWeight) * Float(dictionary.frequency(at: entry)) + boost
+    }
+
     private func rebuildBaseScores() {
-        let weight = Float(tuning.frequencyWeight)
         for i in 0..<baseScores.count where baseScores[i] != -.infinity {
-            baseScores[i] = weight * Float(dictionary.frequency(at: i)) + (boostedEntries[i] ?? 0)
+            baseScores[i] = boostedEntries[i].map { boostedBase(i, boost: $0) } ?? plainBase(i)
         }
     }
 
@@ -172,7 +210,7 @@ public final class SpatialDecoder {
 
         // Undo the previous boosts.
         for (entry, _) in boostedEntries {
-            baseScores[entry] = weight * Float(dictionary.frequency(at: entry))
+            baseScores[entry] = plainBase(entry)
         }
         boostedEntries = [:]
         blockedEntries = []
@@ -196,7 +234,7 @@ public final class SpatialDecoder {
                         b = max(b, weight * Float(tuning.userAddedFrequency) - weight * Float(dictionary.frequency(at: entry)))
                     }
                     boostedEntries[entry] = b
-                    baseScores[entry] = weight * Float(dictionary.frequency(at: entry)) + b
+                    baseScores[entry] = boostedBase(entry, boost: b)
                 }
             } else if info.added || info.uses >= tuning.learnedWordMinimumUses {
                 let keys = key.compactMap { alphabetIndex[$0] }
@@ -274,7 +312,12 @@ public final class SpatialDecoder {
     ///   - inputs: one entry per typed letter, in order.
     ///   - keyFrames: the frames currently on screen; only letter keys are used.
     ///   - maxResults: how many candidates to return at most.
-    public func decode(_ inputs: [DecoderInput], keyFrames: [KeyFrame], maxResults: Int = 6) -> [DecoderCandidate] {
+    ///   - contextScore: optional extra score for a word (as stored, for example "don't"), such
+    ///     as how likely it is after the previous word, in the same natural-log units as the
+    ///     rest of the score. Nil means no opinion. It is applied to the best few dozen candidates
+    ///     by spatial score and frequency, which are then re-ranked; it can't pull in a word the
+    ///     taps alone rank far lower.
+    public func decode(_ inputs: [DecoderInput], keyFrames: [KeyFrame], maxResults: Int = 6, contextScore: ((String) -> Double?)? = nil) -> [DecoderCandidate] {
         let n = inputs.count
         guard n > 0, maxResults > 0 else { return [] }
         let model = keyModel(for: keyFrames)
@@ -300,19 +343,17 @@ public final class SpatialDecoder {
         }
         let nearest = nearestKeys(inputs, model: model)
 
-        var top = TopK(capacity: maxResults * 2 + 4)
+        var top = TopK(capacity: contextScore == nil ? maxResults * 2 + 4 : maxResults * 4 + 12)
 
         table.withUnsafeBufferPointer { L in
             keyIndices.withUnsafeBufferPointer { keys in
                 baseScores.withUnsafeBufferPointer { base in
-                    // Exact length: one tap per letter.
+                    // Exact length: one tap per letter, perhaps with two neighbouring letters swapped.
+                    let swap = Float(tuning.transpositionPenalty)
                     scoreGroup(length: n, L: L, keys: keys, base: base, a: a, top: &top) { start, threshold in
-                        var s: Float = 0
-                        for i in 0..<n {
-                            s += L[i * a + Int(keys[start + i])]
-                            if s < threshold { return -.infinity }
-                        }
-                        return s
+                        n >= 2
+                            ? Self.bestWithSwap(L: L, keys: keys, start: start, n: n, a: a, penalty: swap, threshold: threshold)
+                            : L[Int(keys[start])] < threshold ? -.infinity : L[Int(keys[start])]
                     } exactCheck: { start in
                         for i in 0..<n where keys[start + i] != nearest[i] { return false }
                         return true
@@ -331,7 +372,7 @@ public final class SpatialDecoder {
                     if n + 1 <= dictionary.maxKeyLength {
                         let m = n + 1
                         let penalty = Float(tuning.missingLetterPenalty)
-                        let refund = Float(tuning.doubledLetterRefund)
+                        let refund = n >= 2 ? Float(tuning.doubledLetterRefund) : 0
                         scoreGroup(length: m, L: L, keys: keys, base: base, a: a, top: &top) { start, threshold in
                             Self.bestSkippingLetter(L: L, keys: keys, start: start, n: n, a: a, doubledRefund: refund, threshold: threshold + penalty) - penalty
                         } exactCheck: { _ in false }
@@ -345,15 +386,18 @@ public final class SpatialDecoder {
             let m = user.keys.count
             var s: Float
             if m == n {
-                s = 0
-                for i in 0..<n { s += table[i * a + Int(user.keys[i])] }
+                s = table.withUnsafeBufferPointer { L in
+                    user.keys.withUnsafeBufferPointer { k in
+                        n >= 2 ? Self.bestWithSwap(L: L, keys: k, start: 0, n: n, a: a, penalty: Float(tuning.transpositionPenalty)) : L[Int(k[0])]
+                    }
+                }
             } else if m == n - 1 {
                 s = table.withUnsafeBufferPointer { L in
                     user.keys.withUnsafeBufferPointer { k in Self.bestSkippingTap(L: L, keys: k, start: 0, m: m, a: a) }
                 } - Float(tuning.extraTapPenalty)
             } else if m == n + 1 {
                 s = table.withUnsafeBufferPointer { L in
-                    user.keys.withUnsafeBufferPointer { k in Self.bestSkippingLetter(L: L, keys: k, start: 0, n: n, a: a, doubledRefund: Float(tuning.doubledLetterRefund)) }
+                    user.keys.withUnsafeBufferPointer { k in Self.bestSkippingLetter(L: L, keys: k, start: 0, n: n, a: a, doubledRefund: n >= 2 ? Float(tuning.doubledLetterRefund) : 0) }
                 } - Float(tuning.missingLetterPenalty)
             } else {
                 continue
@@ -363,16 +407,23 @@ public final class SpatialDecoder {
             top.insert(Scored(score: s + user.base + bonus, entry: -1, userWord: user.word, exact: exact))
         }
 
-        // Resolve to words, dropping duplicates (same display form) and keeping the best score.
+        // Resolve to words. Forms that differ only in capitals ("in", "In", "IN") are one word to
+        // the user, since the engine matches the case they typed, so only the best is kept.
         var seen = Set<String>()
         var result: [DecoderCandidate] = []
         for item in top.sorted() {
             let word = item.userWord ?? dictionary.display(at: item.entry)
-            guard seen.insert(word).inserted else { continue }
-            result.append(DecoderCandidate(word: word, score: Double(item.score), isUserWord: item.entry < 0 || boostedEntries[item.entry] != nil, isExactMatch: item.exact))
-            if result.count == maxResults { break }
+            guard seen.insert(word.lowercased()).inserted else { continue }
+            var score = Double(item.score)
+            if let bonus = contextScore?(word) { score += bonus }
+            result.append(DecoderCandidate(word: word, score: score, isUserWord: item.entry < 0 || boostedEntries[item.entry] != nil, isExactMatch: item.exact))
+            if contextScore == nil && result.count == maxResults { break }
         }
-        return result
+        if contextScore != nil {
+            // Stable, so equal scores keep their spatial order.
+            result = result.enumerated().sorted { $0.element.score != $1.element.score ? $0.element.score > $1.element.score : $0.offset < $1.offset }.map(\.element)
+        }
+        return Array(result.prefix(maxResults))
     }
 
     private func scoreGroup(
@@ -403,6 +454,31 @@ public final class SpatialDecoder {
             if dictionary.flags(at: entry).contains(.offensive) && !exact { continue }
             top.insert(Scored(score: exact ? total + Float(tuning.exactMatchBonus) : total, entry: entry, userWord: nil, exact: exact))
         }
+    }
+
+    /// One tap per letter, or the same with one pair of neighbouring letters tapped in the
+    /// wrong order (at a cost of `penalty`). Returns `-infinity` as soon as the score can no
+    /// longer beat `threshold`.
+    @inline(__always)
+    static func bestWithSwap(L: UnsafeBufferPointer<Float>, keys: UnsafeBufferPointer<UInt8>, start: Int, n: Int, a: Int, penalty: Float, threshold: Float = -.infinity) -> Float {
+        // g: letters so far in order. h: one swap already made. previous: g one letter back.
+        var previous: Float = 0
+        var g: Float = L[Int(keys[start])]
+        var h: Float = -.infinity
+        for i in 1..<n {
+            let k = Int(keys[start + i])
+            let before = Int(keys[start + i - 1])
+            var swapped: Float = -.infinity
+            if k != before {
+                swapped = previous + L[(i - 1) * a + k] + L[i * a + before] - penalty
+            }
+            h = max(h + L[i * a + k], swapped)
+            previous = g
+            g += L[i * a + k]
+            // A swap still to come could start from `previous`.
+            if max(g, h, previous - penalty) < threshold { return -.infinity }
+        }
+        return max(g, h)
     }
 
     /// Best alignment of `m + 1` taps to `m` letters, skipping one tap. Returns `-infinity`

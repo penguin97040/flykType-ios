@@ -151,6 +151,71 @@ import Testing
         }
     }
 
+    @Test func swappedLettersAreCorrected() {
+        let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        #expect(decoder.decode(Self.taps("teh", frames: frames), keyFrames: frames).first?.word == "the")
+        #expect(decoder.decode(Self.taps("mornign", frames: frames), keyFrames: frames).first?.word == "morning")
+        #expect(decoder.decode(Self.taps("becuase", frames: frames), keyFrames: frames).first?.word == "because")
+        // A word typed exactly is not swapped for a more common anagram.
+        let words = Fixtures.dictionary(.enNZ, extra: [.init("form", frequency: 150)])
+        let withForm = SpatialDecoder(dictionary: words, language: .enNZ)
+        #expect(withForm.decode(Self.taps("form", frames: frames), keyFrames: frames).first?.word == "form")
+    }
+
+    @Test func capitalisedFormsAreListedOnce() {
+        let dictionary = Fixtures.dictionary(.enNZ, extra: [.init("In", frequency: 200, flags: 1), .init("IN", frequency: 200, flags: 1)])
+        let decoder = SpatialDecoder(dictionary: dictionary, language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        let words = decoder.decode(Self.taps("in", frames: frames), keyFrames: frames).map(\.word)
+        #expect(words.first == "in")
+        #expect(words.filter { $0.lowercased() == "in" }.count == 1, "\(words)")
+    }
+
+    @Test func namesLoseTiesWithOrdinaryWords() {
+        // The last tap is halfway between t and y, so "bat" and "Bay" match equally well.
+        // No exact-match bonus, so rounding can't hand it to either word.
+        let dictionary = Fixtures.dictionary(.enNZ, extra: [.init("bat", frequency: 150), .init("Bay", frequency: 150, flags: 1)])
+        var tuning = DecoderTuning()
+        tuning.exactMatchBonus = 0
+        let decoder = SpatialDecoder(dictionary: dictionary, language: .enNZ, tuning: tuning)
+        let frames = Fixtures.frames(.enNZ)
+        let p = Self.pitch(frames)
+        let between = [CGVector.zero, .zero, CGVector(dx: p.width / 2, dy: 0)]
+        #expect(decoder.decode(Self.taps("bat", frames: frames, offsets: between), keyFrames: frames).first?.word == "bat")
+
+        // "I" and its contractions are capitalised by grammar, not names.
+        #expect(SpatialDecoder.isFirstPersonI("I"))
+        #expect(SpatialDecoder.isFirstPersonI("I'm"))
+        #expect(SpatialDecoder.isFirstPersonI("I\u{2019}ll"))
+        #expect(!SpatialDecoder.isFirstPersonI("In"))
+        #expect(!SpatialDecoder.isFirstPersonI("IT"))
+        #expect(!SpatialDecoder.isFirstPersonI("I'M"))
+    }
+
+    @Test func oneTapIsNotReadAsADoubledLetter() {
+        let dictionary = Fixtures.dictionary(.enNZ, extra: [.init("dd", frequency: 200)])
+        let decoder = SpatialDecoder(dictionary: dictionary, language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        #expect(decoder.decode(Self.taps("d", frames: frames), keyFrames: frames).first?.word != "dd")
+    }
+
+    @Test func contextScoreReranksCandidates() {
+        let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        let inputs = Self.taps("of", frames: frames)
+        let plain = decoder.decode(inputs, keyFrames: frames)
+        #expect(plain.first?.word == "of")
+        // No opinion changes nothing.
+        #expect(decoder.decode(inputs, keyFrames: frames, contextScore: { _ in nil }) == plain)
+        // A strong context for "if" moves it to the top, with the bonus in its score.
+        let favoured = decoder.decode(inputs, keyFrames: frames, contextScore: { $0 == "if" ? 6 : nil })
+        #expect(favoured.first?.word == "if")
+        #expect(favoured.count == plain.count)
+        let ifScore = plain.first { $0.word == "if" }?.score
+        #expect(ifScore.map { abs(favoured[0].score - ($0 + 6)) < 0.001 } == true)
+    }
+
     @Test func emptyInputGivesNothing() {
         let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
         #expect(decoder.decode([], keyFrames: Fixtures.frames(.enNZ)).isEmpty)

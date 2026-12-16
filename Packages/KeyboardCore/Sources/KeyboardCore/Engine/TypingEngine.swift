@@ -789,6 +789,11 @@ public final class TypingEngine {
             autoSpace = false
             return
         }
+        // Deleting the word just committed takes back its use, so a wrong correction swiped
+        // away isn't learned (and made more likely next time).
+        if let current = live, contextEnds(with: current.committed + " "), let used = current.word.recordedUse {
+            resources.userDictionary(for: language)?.undoUse(used)
+        }
         live = nil
         livePunctuation = nil
         autoSpace = false
@@ -1049,7 +1054,7 @@ public final class TypingEngine {
             if let userDictionary = resources.userDictionary(for: language) {
                 decoder.applyUserDictionary(userDictionary.snapshot)
             }
-            let candidates = decoder.decode(inputs, keyFrames: letterFrames, maxResults: Self.maxSuggestions)
+            let candidates = decoder.decode(inputs, keyFrames: letterFrames, maxResults: Self.maxSuggestions, contextScore: contextScorer(for: w))
             let letterParts = w.parts.filter { $0.input != nil }
             let allCaps = letterParts.count >= 2 && letterParts.allSatisfy { $0.text != $0.text.lowercased() }
             let firstCap = letterParts.first.map { $0.text != $0.text.lowercased() } ?? false
@@ -1081,6 +1086,24 @@ public final class TypingEngine {
         }
         word = w
     }
+
+    /// A nudge for words that often follow the previous word, from the word-pair data: none
+    /// for pairs it doesn't know, up to `maxContextBonus` (natural-log units) for very likely ones.
+    private func contextScorer(for w: ActiveWord) -> ((String) -> Double?)? {
+        guard w.attachedPrefix.isEmpty, contextEnds(with: w.documentText), let model = nextWordModel(for: language) else { return nil }
+        let context = Substring(document?.documentContextBeforeInput ?? "")
+        guard case .some(let previous) = Self.previousWord(in: context.dropLast(w.documentText.count)) else { return nil }
+        return { word in
+            guard let p = model.score(of: word, after: previous), p > 0 else { return nil }
+            let bonus = Self.contextWeight * log(p / Self.contextBaseline)
+            return bonus > 0 ? min(bonus, Self.maxContextBonus) : nil
+        }
+    }
+
+    /// Pairs likelier than this get a bonus; the bonus grows with the log of how much likelier.
+    static let contextBaseline = 0.01
+    static let contextWeight = 0.6
+    static let maxContextBonus = 2.5
 
     private func autocorrectApplies(to w: ActiveWord) -> Bool {
         settings.autocorrect

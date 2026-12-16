@@ -86,3 +86,56 @@ import Testing
         #expect(TypingEngine.previousWord(in: "(see ") == .some("see"))
     }
 }
+
+@MainActor
+@Suite struct LearningUndoTests {
+    @Test func swipingAwayACommittedWordTakesBackItsUse() {
+        let h = EngineHarness()
+        h.type("hello ", matchCase: false)
+        let user = h.resources.userDictionary(for: .enNZ)!
+        #expect((user.info(for: "hello")?.uses ?? 0) == 1)
+        h.engine.swipe(.left)
+        #expect(h.text == "")
+        #expect((user.info(for: "hello")?.uses ?? 0) == 0)
+    }
+
+    @Test func deletingAnOlderWordKeepsItsUse() {
+        let h = EngineHarness()
+        h.type("hello there ", matchCase: false)
+        let user = h.resources.userDictionary(for: .enNZ)!
+        h.engine.swipe(.left)
+        h.engine.swipe(.left)
+        // Only the word still live ("there") is taken back.
+        #expect((user.info(for: "hello")?.uses ?? 0) == 1)
+        #expect((user.info(for: "there")?.uses ?? 0) == 0)
+    }
+}
+
+@MainActor
+@Suite struct ContextCorrectionTests {
+    private func harness(pairs: [BigramWriter.Pair]) -> EngineHarness {
+        let resources = FixtureResources()
+        resources.nextWordModels[.enNZ] = try! BigramModel(data: BigramWriter.makeData(pairs: pairs, language: .enNZ))
+        return EngineHarness(resources: resources)
+    }
+
+    /// Taps halfway between "i" and "o", then "n".
+    private func tapAmbiguous(_ h: EngineHarness) {
+        let frames = Fixtures.frames(.enNZ)
+        let i = Fixtures.centre(of: "i", in: frames)!, o = Fixtures.centre(of: "o", in: frames)!
+        h.engine.tapLetter(at: CGPoint(x: (i.x + o.x) / 2, y: i.y))
+        h.engine.tapLetter(at: Fixtures.centre(of: "n", in: frames)!)
+    }
+
+    @Test func thePreviousWordTipsAnAmbiguousWord() {
+        let on = harness(pairs: [.init("see", "on", probability: 0.4)])
+        on.type("see ", matchCase: false)
+        tapAmbiguous(on)
+        #expect(on.state.suggestions[on.state.selectedIndex ?? 0] == "on")
+
+        let into = harness(pairs: [.init("see", "in", probability: 0.4)])
+        into.type("see ", matchCase: false)
+        tapAmbiguous(into)
+        #expect(into.state.suggestions[into.state.selectedIndex ?? 0] == "in")
+    }
+}
