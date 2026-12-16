@@ -2,11 +2,11 @@ import SwiftUI
 import UIKit
 
 enum SetUpRoute: Hashable {
-    case playground, acknowledgements
+    case acknowledgements
 }
 
 struct SetUpView: View {
-    @State private var path: [SetUpRoute] = LaunchArguments.bool(PlaygroundView.launchKey) ? [.playground] : []
+    @State private var path: [SetUpRoute] = []
     @Environment(\.openURL) private var openURL
 
     private let steps = [
@@ -35,7 +35,7 @@ struct SetUpView: View {
                 } header: {
                     SectionTitle("Turn the keyboard on")
                 } footer: {
-                    Text("Then switch to flykType with the globe key whenever you are typing.")
+                    Text("Then switch to flykType with the globe key whenever you are typing. You can try it in Practise first, even before turning it on.")
                 }
 
                 Section {
@@ -44,12 +44,6 @@ struct SetUpView: View {
                         .foregroundStyle(.secondary)
                 } header: {
                     SectionTitle("About Full Access")
-                }
-
-                Section {
-                    NavigationLink("Practise typing", value: SetUpRoute.playground)
-                } footer: {
-                    Text("Try the keyboard here, even before you have turned it on in Settings.")
                 }
 
                 Section {
@@ -71,7 +65,6 @@ struct SetUpView: View {
             .navigationTitle("Set up")
             .navigationDestination(for: SetUpRoute.self) { route in
                 switch route {
-                case .playground: PlaygroundView()
                 case .acknowledgements: AcknowledgementsView()
                 }
             }

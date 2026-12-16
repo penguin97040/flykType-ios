@@ -7,6 +7,12 @@ struct TypingView: View {
     @Environment(AppModel.self) private var model
     /// `-flykQuickInserts YES` opens the quick inserts screen straight away, for screenshots (Debug only).
     @State private var path: [TypingRoute] = LaunchArguments.bool("flykQuickInserts") ? [.quickInserts] : []
+    /// Edit mode for reordering languages only. It is off until asked for: a list in edit mode
+    /// ignores taps on its navigation rows, which once left Quick inserts impossible to open.
+    @State private var editMode: EditMode = .inactive
+
+    private var isReordering: Bool { editMode.isEditing }
+    private var canReorder: Bool { model.settings.enabledLanguages.count > 1 }
 
     var body: some View {
         @Bindable var model = model
@@ -24,18 +30,33 @@ struct TypingView: View {
                         ForEach(model.settings.enabledLanguages, id: \.self) { Text($0.displayName).tag($0) }
                     }
                 } header: {
-                    SectionTitle("Languages")
+                    HStack {
+                        SectionTitle("Languages")
+                        Spacer()
+                        if canReorder || isReordering {
+                            Button(isReordering ? "Done" : "Reorder") {
+                                withAnimation { editMode = isReordering ? .inactive : .active }
+                            }
+                            .font(.geist(.secondary, weight: .medium))
+                            .textCase(nil)
+                        }
+                    }
                 } footer: {
-                    Text("At least one language stays on. Drag the handles to set the order a swipe on the space bar cycles through.")
+                    Text(canReorder
+                        ? "At least one language stays on. Tap Reorder, then drag the handles to set the order a swipe on the space bar cycles through."
+                        : "At least one language stays on. Turn on another to switch between them with a quick swipe on the space bar.")
                 }
 
                 Section {
                     Toggle("Autocorrect", isOn: $model.settings.autocorrect)
                     Toggle("Auto-capitalise", isOn: $model.settings.autoCapitalise)
                     Toggle("Double-tap space for full stop", isOn: $model.settings.doubleSpaceFullStop)
+                    Toggle("Space after full stop", isOn: $model.settings.spaceAfterFullStop)
                     Toggle("Learn new words", isOn: $model.settings.learnNewWords)
                 } header: {
                     SectionTitle("Writing")
+                } footer: {
+                    Text("Space after full stop adds a space as soon as you type a full stop. Backspace removes just the space, so you can keep typing a web address. Turn it off to keep full stops inside words without a space until you finish the word.")
                 }
 
                 Section {
@@ -58,7 +79,10 @@ struct TypingView: View {
                     Text("Swipe sideways on the suggestion bar to type these in one tap. \(model.quickInsertsStorageNote)")
                 }
             }
-            .environment(\.editMode, .constant(.active))
+            .environment(\.editMode, $editMode)
+            // Leaving reordering on would block the rows again once the user comes back.
+            .onChange(of: path) { if !path.isEmpty { editMode = .inactive } }
+            .onChange(of: canReorder) { if !canReorder { editMode = .inactive } }
             .navigationTitle("Typing")
             .navigationDestination(for: TypingRoute.self) { _ in QuickInsertsView() }
         }

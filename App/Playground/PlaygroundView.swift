@@ -2,12 +2,13 @@ import KeyboardCore
 import SwiftUI
 import UIKit
 
-/// A text area inside the app that uses the flykType keyboard directly, so it can be tried
-/// without turning the keyboard on in Settings.
+/// The Practise tab: a text area inside the app that uses the flykType keyboard directly, so it
+/// can be tried without turning the keyboard on in Settings. The keyboard comes up whenever the
+/// tab is shown, and a button in the navigation bar hides it (it covers the tab bar).
 ///
 /// Launch arguments, for testing and screenshots (read through `LaunchArguments`, so Debug
 /// builds only):
-/// - `-flykPlayground YES`: the app opens straight to this screen (routed by the app).
+/// - `-flykPlayground YES`: the app opens on this tab (as does `-flykTab practise`).
 /// - `-flykPlaygroundText "<text>"`: starts with this text.
 /// - `-flykEmojiPanel YES`: opens the emoji panel.
 /// - `-flykSampleQuickInserts YES`: shows made-up quick inserts (not saved to settings).
@@ -53,7 +54,14 @@ struct PlaygroundView: View {
     /// True when the app was launched with `-flykPlayground YES`.
     static var isRequestedAtLaunch: Bool { LaunchArguments.bool(launchKey) }
 
-    init() {}
+    /// True while the Practise tab is the one showing.
+    var isActive: Bool
+    /// Whether the keyboard should be up. Set again each time the tab is shown.
+    @State private var wantsKeyboard = true
+
+    init(isActive: Bool = true) {
+        self.isActive = isActive
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -66,13 +74,26 @@ struct PlaygroundView: View {
                 opensEmojiPanel: LaunchArguments.bool(Self.emojiPanelKey),
                 quickInserts: LaunchArguments.bool(Self.sampleQuickInsertsKey) ? Self.sampleQuickInserts : nil,
                 opensQuickInserts: LaunchArguments.bool(Self.quickInsertStripKey),
-                sampleTaps: LaunchArguments.string(Self.tapsKey) ?? ""
+                sampleTaps: LaunchArguments.string(Self.tapsKey) ?? "",
+                showsKeyboard: isActive && wantsKeyboard,
+                wantsKeyboard: $wantsKeyboard
             )
             .padding(.horizontal, 14)
         }
         .padding(.top, 8)
-        .navigationTitle("Playground")
+        .navigationTitle("Practise")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    wantsKeyboard.toggle()
+                } label: {
+                    Image(systemName: wantsKeyboard ? "keyboard.chevron.compact.down" : "keyboard")
+                }
+                .accessibilityLabel(wantsKeyboard ? "Hide keyboard" : "Show keyboard")
+            }
+        }
+        .onChange(of: isActive) { if isActive { wantsKeyboard = true } }
     }
 }
 
@@ -83,6 +104,10 @@ private struct PlaygroundTextView: UIViewRepresentable {
     var quickInserts: [QuickInsert]?
     var opensQuickInserts: Bool
     var sampleTaps: String
+    /// Brings the keyboard up, or puts it away.
+    var showsKeyboard: Bool
+    /// Kept in step when the text view starts or stops editing on its own (a tap on it).
+    @Binding var wantsKeyboard: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -102,8 +127,10 @@ private struct PlaygroundTextView: UIViewRepresentable {
         let opensEmojiPanel = opensEmojiPanel
         let opensQuickInserts = opensQuickInserts
         let sampleTaps = sampleTaps
+        let showsKeyboard = showsKeyboard
+        context.coordinator.showsKeyboard = showsKeyboard
         DispatchQueue.main.async {
-            textView.becomeFirstResponder()
+            if showsKeyboard { textView.becomeFirstResponder() }
             if opensEmojiPanel { context.coordinator.controller?.setEmojiPanel(visible: true) }
             if opensQuickInserts { context.coordinator.controller?.showQuickInserts() }
         }
@@ -116,7 +143,23 @@ private struct PlaygroundTextView: UIViewRepresentable {
         return textView
     }
 
-    func updateUIView(_ uiView: UITextView, context: Context) {}
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        let wantsKeyboard = $wantsKeyboard
+        context.coordinator.onEditingChange = { editing in
+            if wantsKeyboard.wrappedValue != editing { wantsKeyboard.wrappedValue = editing }
+        }
+        guard showsKeyboard != context.coordinator.showsKeyboard else { return }
+        context.coordinator.showsKeyboard = showsKeyboard
+        let shows = showsKeyboard
+        // After this update pass, as the editing callbacks change SwiftUI state.
+        DispatchQueue.main.async {
+            if shows, !uiView.isFirstResponder {
+                uiView.becomeFirstResponder()
+            } else if !shows, uiView.isFirstResponder {
+                uiView.resignFirstResponder()
+            }
+        }
+    }
 
     static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {
         coordinator.controller?.keyboardWillDisappear()
@@ -128,6 +171,9 @@ private struct PlaygroundTextView: UIViewRepresentable {
         private var document: TextViewDocument?
         private weak var textView: UITextView?
         private var styleObservation: (any UITraitChangeRegistration)?
+        /// What the view last asked for, so each change is acted on once.
+        var showsKeyboard = true
+        var onEditingChange: ((Bool) -> Void)?
 
         func attach(to textView: UITextView) {
             self.textView = textView
@@ -153,10 +199,17 @@ private struct PlaygroundTextView: UIViewRepresentable {
 
         func textViewDidBeginEditing(_ textView: UITextView) {
             controller?.keyboardWillAppear()
+            if showsKeyboard == false { showsKeyboard = true }
+            onEditingChange?(true)
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
             controller?.keyboardWillDisappear()
+            // Only a hide the user asked for counts; leaving the tab also ends editing.
+            if textView.window != nil {
+                showsKeyboard = false
+                onEditingChange?(false)
+            }
         }
 
         func textViewDidChange(_ textView: UITextView) {

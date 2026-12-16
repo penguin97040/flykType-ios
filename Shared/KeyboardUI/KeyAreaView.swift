@@ -40,15 +40,18 @@ final class KeyAreaView: UIView {
     private var style: KeyboardStyle?
     var showsKeyPopups = true
     /// When false (Reduce Motion), popups and pressed keys go at once instead of fading, and
-    /// the swipe flash is shorter.
+    /// the swipe glow only fades (no growing).
     var animatesEffects = true
     /// Makes the key area non-interactive, for the settings preview.
     var isStatic = false
 
     /// Hairlines between keys, for the Joined key style.
     private let dividers = CAShapeLayer()
-    /// Washes over the keys for a moment when a swipe is recognised.
-    private let flashView = UIView()
+    /// Full-width bands behind every other row, when rows are shaded.
+    private let rowBands = CAShapeLayer()
+    /// A soft glow in the middle of the keys, shown for a moment when a swipe is recognised.
+    private let glowView = SwipeGlowView()
+    private var swipeGlow: CAGradientLayer { glowView.gradient }
     /// Popups not in use. Each finger gets its own, and a released one fades out on its own, so
     /// fast typing leaves a short trail of fading letters.
     private var idlePopups: [KeyPopupView] = []
@@ -113,11 +116,11 @@ final class KeyAreaView: UIView {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         isExclusiveTouch = false
-        flashView.isUserInteractionEnabled = false
-        flashView.alpha = 0
-        addSubview(flashView)
+        rowBands.actions = ["path": NSNull(), "fillColor": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        layer.addSublayer(rowBands)
         dividers.fillColor = nil
         dividers.actions = ["path": NSNull(), "strokeColor": NSNull(), "lineWidth": NSNull()]
+        addSubview(glowView)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -135,12 +138,18 @@ final class KeyAreaView: UIView {
     func apply(state: TypingState, style: KeyboardStyle) {
         let languageChanged = state.language != self.state.language
         let styleChanged = self.style?.keyStyle != style.keyStyle
+        let accentChanged = self.style?.accent != style.accent
         self.state = state
         self.style = style
         backgroundColor = .clear
         if styleChanged { placeKeyViews() }
+        if accentChanged {
+            let accent = style.accent
+            swipeGlow.colors = [accent.cgColor, accent.withAlphaComponent(0.55).cgColor, accent.withAlphaComponent(0).cgColor]
+        }
         refreshKeys()
         updateDividers()
+        updateRowBands()
         if languageChanged, case .languageChanged? = state.notice,
            let space = keyViews.first(where: { $0.definition?.kind == .space }) {
             space.crossFadeLabel(animated: animatesEffects)
@@ -149,7 +158,9 @@ final class KeyAreaView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        flashView.frame = bounds
+        // About two thirds of the width and half the height, in the middle of the keys.
+        let glowSize = CGSize(width: min(bounds.width * 0.62, 320), height: bounds.height * 0.55)
+        glowView.frame = CGRect(x: bounds.midX - glowSize.width / 2, y: bounds.midY - glowSize.height / 2, width: glowSize.width, height: glowSize.height)
         if bounds.size != framesSize { rebuildFrames() }
     }
 
@@ -159,7 +170,7 @@ final class KeyAreaView: UIView {
         frames = LayoutGeometry.frames(for: keyboardLayout, in: bounds.size, metrics: layoutMetrics)
         while keyViews.count < frames.count {
             let view = KeyCapView()
-            insertSubview(view, belowSubview: flashView)
+            insertSubview(view, belowSubview: glowView)
             keyViews.append(view)
         }
         while keyViews.count > frames.count {
@@ -168,6 +179,7 @@ final class KeyAreaView: UIView {
         placeKeyViews()
         refreshKeys()
         updateDividers()
+        updateRowBands()
         delegate?.keyArea(self, didUpdate: frames)
     }
 
@@ -192,7 +204,7 @@ final class KeyAreaView: UIView {
         guard let style else { return }
         for (view, frame) in zip(keyViews, frames) {
             view.fadesRelease = animatesEffects
-            view.configure(frame.key, state: state, style: style, dimLetters: isInCursorMode)
+            view.configure(frame.key, state: state, style: style, dimLetters: isInCursorMode, shadedRow: Self.isShaded(row: frame.row, style: style))
         }
     }
 
@@ -204,7 +216,7 @@ final class KeyAreaView: UIView {
             return
         }
         // Re-inserted each time so keys added since stay underneath.
-        layer.insertSublayer(dividers, below: flashView.layer)
+        layer.insertSublayer(dividers, below: glowView.layer)
         let scale = max(traitCollection.displayScale, 1)
         let pixel = 1 / scale
         // The line fills the one pixel just after the shared edge, rounded to the pixel grid.
@@ -233,6 +245,34 @@ final class KeyAreaView: UIView {
         dividers.path = path.cgPath
         dividers.lineWidth = pixel
         dividers.strokeColor = style.board.cgColor
+    }
+
+    /// Rows 2, 4 and so on (counting the number row when it is shown, and the bottom row like
+    /// any other) are shaded, so the rows read dark, lighter, dark, lighter from the top.
+    static func isShaded(row: Int, style: KeyboardStyle) -> Bool {
+        style.shadesAlternateRows && row % 2 == 1
+    }
+
+    /// Fills a full-width band behind each shaded row, from the top of its touch area to the
+    /// bottom, so neighbouring bands meet the unshaded rows with no gap. Joined caps cover the
+    /// band, so for them the caps are tinted instead (see `KeyCapView`).
+    private func updateRowBands() {
+        guard let style, style.shadesAlternateRows, style.keyStyle != .joined, !frames.isEmpty else {
+            rowBands.isHidden = true
+            return
+        }
+        let scale = max(traitCollection.displayScale, 1)
+        func snap(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
+        let path = UIBezierPath()
+        for (row, keys) in Dictionary(grouping: frames, by: \.row) where Self.isShaded(row: row, style: style) {
+            let top = snap(keys.map(\.hitFrame.minY).min() ?? 0)
+            let bottom = snap(keys.map(\.hitFrame.maxY).max() ?? 0)
+            path.append(UIBezierPath(rect: CGRect(x: 0, y: top, width: bounds.width, height: bottom - top)))
+        }
+        rowBands.isHidden = false
+        rowBands.frame = bounds
+        rowBands.path = path.cgPath
+        rowBands.fillColor = style.rowShade.cgColor
     }
 
     private func keyView(for key: KeyFrame) -> KeyCapView? {
@@ -550,18 +590,51 @@ final class KeyAreaView: UIView {
         if allowsHaptics { selectionFeedback.selectionChanged() }
     }
 
-    // MARK: Swipe flash
+    // MARK: Swipe glow
 
-    /// Briefly washes the keys in the accent colour to show a swipe was recognised. With Reduce
-    /// Motion the wash is shorter and fainter.
+    /// A short, soft glow in the accent colour in the middle of the keys, to show a swipe was
+    /// recognised without washing over the whole keyboard. It brightens in about 60 ms and has
+    /// faded by about a quarter of a second, growing slightly as it goes. With Reduce Motion it
+    /// only fades, and is fainter.
     private func flash() {
-        guard let style else { return }
-        flashView.layer.removeAllAnimations()
-        flashView.backgroundColor = style.accent
-        let peak: CGFloat = animatesEffects ? 0.16 : 0.1
-        flashView.alpha = peak
-        UIView.animate(withDuration: animatesEffects ? 0.22 : 0.12, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-            self.flashView.alpha = 0
+        guard style != nil else { return }
+        swipeGlow.removeAllAnimations()
+        let peak: Float = animatesEffects ? 0.22 : 0.14
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [0, peak, 0]
+        fade.keyTimes = [0, 0.25, 1]
+        fade.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn)]
+        var animations: [CAAnimation] = [fade]
+        if animatesEffects {
+            let grow = CABasicAnimation(keyPath: "transform.scale")
+            grow.fromValue = 0.85
+            grow.toValue = 1.08
+            grow.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            animations.append(grow)
         }
+        let group = CAAnimationGroup()
+        group.animations = animations
+        group.duration = animatesEffects ? 0.24 : 0.16
+        swipeGlow.opacity = 0
+        swipeGlow.add(group, forKey: "glow")
     }
+}
+
+/// Holds the swipe glow: a radial gradient that fades to nothing at its edges, so it has no
+/// visible outline. A view rather than a bare layer so key views can be inserted below it.
+private final class SwipeGlowView: UIView {
+    override class var layerClass: AnyClass { CAGradientLayer.self }
+    var gradient: CAGradientLayer { layer as! CAGradientLayer }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        gradient.type = .radial
+        gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
+        gradient.endPoint = CGPoint(x: 1, y: 1)
+        gradient.locations = [0, 0.45, 1]
+        gradient.opacity = 0
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 }

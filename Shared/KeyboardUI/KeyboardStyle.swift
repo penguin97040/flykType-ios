@@ -72,6 +72,8 @@ struct KeyboardStyle {
     var isDark: Bool
     var font: KeyboardFont
     var keyStyle: KeyStyle
+    /// Every other row of keys sits on a slightly lighter (dark) or darker (light) band.
+    var shadesAlternateRows: Bool
     /// The key scale in use, after any cap for the screen height (see `KeyboardMetrics`).
     /// Labels and symbols are sized by it.
     var keyScale: CGFloat
@@ -90,8 +92,20 @@ struct KeyboardStyle {
         self.isDark = isDark
         font = settings.font
         keyStyle = settings.keyStyle
+        shadesAlternateRows = settings.shadeAlternateRows
         keyScale = CGFloat(settings.keyScale)
     }
+
+    /// The hairlines between the strip's rows and between the strip and the keys: the text
+    /// colour, faint, so they suit every theme.
+    var divider: UIColor { text.withAlphaComponent(isDark ? 0.16 : 0.14) }
+
+    /// The band behind a shaded row: the board moved a little towards the text colour, so
+    /// it is lighter on a dark board and darker on a light one.
+    var rowShade: UIColor { Self.blend(board, with: text, amount: isDark ? 0.07 : 0.05) }
+
+    /// A key cap in a shaded row (joined keys cover the band, so the caps carry it).
+    func shaded(_ colour: UIColor) -> UIColor { Self.blend(colour, with: text, amount: isDark ? 0.06 : 0.045) }
 
     /// A letter label's point size.
     var letterSize: CGFloat { 23 * keyScale }

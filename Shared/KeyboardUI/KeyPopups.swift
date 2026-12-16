@@ -28,11 +28,13 @@ final class KeyPopupView: UIView {
     }
 
     /// Shows `text` above `keyRect` (both in the overlay's coordinates), kept inside `bounds`.
-    /// Animated, it pops up from slightly smaller in a few frames.
+    /// Animated, it rises a few points and fades in over a few frames, with no bounce.
     func show(_ text: String, above keyRect: CGRect, within container: CGRect, style: KeyboardStyle, animated: Bool) {
         stopFading()
         backgroundColor = style.key
-        layer.borderColor = style.accent.withAlphaComponent(0.55).cgColor
+        // A one-pixel accent edge: enough to lift it off a key of the same colour.
+        layer.borderWidth = 1 / max(traitCollection.displayScale, 1)
+        layer.borderColor = style.accent.withAlphaComponent(0.5).cgColor
         layer.shadowColor = UIColor.black.cgColor
         // Grows gently with the key size, so it stays bigger than the letter on the key.
         let grow = style.functionSize(1)
@@ -48,9 +50,11 @@ final class KeyPopupView: UIView {
         isHidden = false
         alpha = 1
         guard animated else { return }
-        transform = CGAffineTransform(scaleX: 0.88, y: 0.88).translatedBy(x: 0, y: 6)
-        UIView.animate(withDuration: 0.07, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]) {
+        transform = CGAffineTransform(scaleX: 0.95, y: 0.95).translatedBy(x: 0, y: 4)
+        alpha = 0.4
+        UIView.animate(withDuration: 0.08, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]) {
             self.transform = .identity
+            self.alpha = 1
         }
     }
 
@@ -66,9 +70,9 @@ final class KeyPopupView: UIView {
             completion()
             return
         }
-        UIView.animate(withDuration: duration, delay: 0, options: [.curveEaseIn, .allowUserInteraction, .beginFromCurrentState]) {
+        UIView.animate(withDuration: duration, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]) {
             self.alpha = 0
-            self.transform = CGAffineTransform(translationX: 0, y: -4)
+            self.transform = CGAffineTransform(translationX: 0, y: -3)
         } completion: { _ in
             // A popup taken back into use meanwhile has a new generation; leave it alone.
             guard self.fadeGeneration == generation else { return }

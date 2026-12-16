@@ -2,7 +2,7 @@ import SwiftUI
 import KeyboardCore
 
 enum AppTab: String, Hashable {
-    case setup, look, typing, words
+    case setup, practise, look, typing, words
 }
 
 @main
@@ -30,14 +30,19 @@ struct RootView: View {
     @Environment(\.colorScheme) private var colourScheme
     @State private var tab: AppTab = Self.launchTab
 
-    /// `-flykTab look|typing|words|setup` picks the starting tab, for automated screenshots (Debug only).
+    /// `-flykTab setup|practise|look|typing|words` picks the starting tab, and `-flykPlayground YES`
+    /// opens Practise, for automated screenshots (Debug only).
     private static var launchTab: AppTab {
-        LaunchArguments.string("flykTab").flatMap(AppTab.init(rawValue:)) ?? .setup
+        if let tab = LaunchArguments.string("flykTab").flatMap(AppTab.init(rawValue:)) { return tab }
+        return PlaygroundView.isRequestedAtLaunch ? .practise : .setup
     }
 
     var body: some View {
         TabView(selection: $tab) {
             Tab("Set up", systemImage: "checklist", value: AppTab.setup) { SetUpView() }
+            Tab("Practise", systemImage: "character.cursor.ibeam", value: AppTab.practise) {
+                NavigationStack { PlaygroundView(isActive: tab == .practise) }
+            }
             Tab("Look", systemImage: "paintpalette", value: AppTab.look) { LookView() }
             Tab("Typing", systemImage: "keyboard", value: AppTab.typing) { TypingView() }
             Tab("Words", systemImage: "text.book.closed", value: AppTab.words) { WordsView() }

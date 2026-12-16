@@ -126,10 +126,11 @@ struct LookView: View {
                 ForEach(KeyStyle.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }
             .pickerStyle(.segmented)
+            Toggle("Shade alternate rows", isOn: $model.settings.shadeAlternateRows)
         } header: {
             SectionTitle("Keys")
         } footer: {
-            Text("Bigger keys make the keyboard taller, never wider. It stops growing before it covers half the screen.")
+            Text("Bigger keys make the keyboard taller, never wider. It stops growing before it covers half the screen. Shading every other row keeps the rows apart, even with no outlines.")
         }
     }
 

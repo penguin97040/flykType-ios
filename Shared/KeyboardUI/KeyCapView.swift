@@ -6,42 +6,46 @@ import UIKit
 /// - Separate: flat and rounded, with a thin darker edge along the bottom.
 /// - Joined: square, filling its cell; `KeyAreaView` draws the hairlines between keys.
 /// - No outlines: no fill or edge, only the label or symbol (accent fills for an active shift
-///   or action return key, and a faint fill while pressed).
+///   or action return key).
+///
+/// A press shows a highlight layer over the cap that eases in very quickly and fades out
+/// softly, the same way in every style. With outlines it covers the cap in the pressed key
+/// colour; without, it is a soft rounded shape behind the label.
 final class KeyCapView: UIView {
     private let label = UILabel()
     private let symbol = UIImageView()
+    private let highlight = CALayer()
     private(set) var definition: KeyDefinition?
-    private var baseColour: UIColor = .clear
-    private var pressedColour: UIColor = .clear
     private var cornerRadius = KeyboardMetrics.keyCornerRadius
+    private var usesRoundHighlight = false
     /// Where the label and symbol are centred, in this view's coordinates. Nil for the whole
     /// view; a joined cap can be wider than its key, but its label stays over the key.
     var contentRect: CGRect? {
         didSet { if contentRect != oldValue { setNeedsLayout() } }
     }
 
-    /// Fades the pressed colour out on release instead of snapping back (off with Reduce Motion).
+    /// Eases the highlight in and out instead of snapping (off with Reduce Motion).
     var fadesRelease = true
-    /// The colour a release fade is heading for, while one runs.
-    private var releaseTarget: UIColor?
+
+    /// The highlight takes this long to appear: short enough that a tap never feels late,
+    /// long enough to soften the change.
+    static let pressDuration: CFTimeInterval = 0.05
+    static let releaseDuration: CFTimeInterval = 0.2
 
     var isPressed = false {
         didSet {
             guard isPressed != oldValue else { return }
-            layer.removeAnimation(forKey: "backgroundColor")
-            releaseTarget = nil
-            if isPressed || !fadesRelease {
-                backgroundColor = isPressed ? pressedColour : baseColour
-            } else {
-                // Let go softly rather than snapping back.
-                let target = baseColour
-                releaseTarget = target
-                UIView.animate(withDuration: 0.14, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-                    self.backgroundColor = target
-                } completion: { _ in
-                    if self.releaseTarget === target { self.releaseTarget = nil }
-                }
-            }
+            let target: Float = isPressed ? 1 : 0
+            let current = highlight.presentation()?.opacity ?? highlight.opacity
+            highlight.removeAnimation(forKey: "press")
+            highlight.opacity = target
+            guard fadesRelease, current != target else { return }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = current
+            fade.toValue = target
+            fade.duration = isPressed ? Self.pressDuration : Self.releaseDuration
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            highlight.add(fade, forKey: "press")
         }
     }
 
@@ -58,6 +62,11 @@ final class KeyCapView: UIView {
         label.minimumScaleFactor = 0.6
         label.baselineAdjustment = .alignCenters
         symbol.contentMode = .center
+        highlight.opacity = 0
+        highlight.cornerCurve = .continuous
+        // No implicit animations: frames and colours change at once; presses are animated by hand.
+        highlight.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull(), "backgroundColor": NSNull(), "cornerRadius": NSNull()]
+        layer.addSublayer(highlight)
         addSubview(label)
         addSubview(symbol)
     }
@@ -70,13 +79,28 @@ final class KeyCapView: UIView {
         label.frame = content.insetBy(dx: 2, dy: 0)
         symbol.frame = content
         layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: cornerRadius).cgPath
+        layoutHighlight()
+    }
+
+    /// With outlines the highlight is the cap itself. Without, it is a rounded shape a little
+    /// inside the key, so it reads as a soft glow behind the letter rather than a box.
+    private func layoutHighlight() {
+        if usesRoundHighlight {
+            let content = contentRect ?? bounds
+            let shape = content.insetBy(dx: min(2, content.width * 0.06), dy: min(4, content.height * 0.08))
+            highlight.frame = shape
+            highlight.cornerRadius = min(shape.width, shape.height) * 0.4
+        } else {
+            highlight.frame = bounds
+            highlight.cornerRadius = cornerRadius
+        }
     }
 
     /// Text shown on the key, for the key popup.
     var displayedText: String? { label.isHidden ? nil : label.text }
 
     /// Sets the key's look from the layout, the engine state and the style.
-    func configure(_ key: KeyDefinition, state: TypingState, style: KeyboardStyle, dimLetters: Bool) {
+    func configure(_ key: KeyDefinition, state: TypingState, style: KeyboardStyle, dimLetters: Bool, shadedRow: Bool = false) {
         definition = key
         var text: String?
         var font = style.font(.medium, style.letterSize)
@@ -127,13 +151,15 @@ final class KeyCapView: UIView {
         }
 
         let outlineFree = style.keyStyle == .outlineFree
+        var baseColour: UIColor
+        var pressedColour: UIColor
         if useAccent {
             baseColour = style.accent
             pressedColour = KeyboardStyle.blend(style.accent, with: style.board, amount: 0.3)
             foreground = style.onAccent
         } else if outlineFree {
             baseColour = .clear
-            pressedColour = style.text.withAlphaComponent(style.isDark ? 0.14 : 0.1)
+            pressedColour = style.text.withAlphaComponent(style.isDark ? 0.13 : 0.09)
             if isFunction { alpha = 0.7 }
         } else if isFunction {
             baseColour = style.functionKey
@@ -142,14 +168,18 @@ final class KeyCapView: UIView {
             baseColour = style.key
             pressedColour = style.keyPressed
         }
-        // Leave a release fade running if it already ends on the right colour. If the key's own
-        // tap changed its colour (shift turning on), go straight to the new one.
-        if isPressed || releaseTarget == nil || releaseTarget != baseColour {
-            if !isPressed, releaseTarget != nil {
-                layer.removeAnimation(forKey: "backgroundColor")
-                releaseTarget = nil
-            }
-            backgroundColor = isPressed ? pressedColour : baseColour
+        // Joined caps hide the row band behind them, so a shaded row tints the caps instead.
+        if shadedRow && style.keyStyle == .joined && !useAccent {
+            baseColour = style.shaded(baseColour)
+            pressedColour = style.shaded(pressedColour)
+        }
+        backgroundColor = baseColour
+        highlight.backgroundColor = pressedColour.cgColor
+        // An accent cap keeps a full-cap highlight even without outlines.
+        let roundHighlight = outlineFree && !useAccent
+        if roundHighlight != usesRoundHighlight {
+            usesRoundHighlight = roundHighlight
+            setNeedsLayout()
         }
 
         // Joined keys are square and edgeless; the hairlines between them do the work.

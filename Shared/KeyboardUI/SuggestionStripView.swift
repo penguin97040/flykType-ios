@@ -8,9 +8,14 @@ import UIKit
 ///   of the word being typed), best in the middle; tapping one types it. The smaller bottom row
 ///   lists the corrections that swiping down and up step through, with the letters as typed
 ///   first and the selected one in an accent capsule. It can't be tapped, so it also keeps
-///   stray touches near the keys from picking a word. When its words don't fit, the row
-///   scrolls with the capsule so the selection stays at the strip's centre.
+///   stray touches near the keys from picking a word. The selected word is always at the
+///   strip's centre: changing the selection slides the whole row under a fixed capsule, and
+///   words near the edges fade out.
 /// - **Quick inserts:** the user's saved snippets (email, phone number and so on).
+///
+/// Hairlines in a faint text colour divide the two suggestion rows, and the strip from the
+/// keys below, in every theme and key style. The one between the rows belongs to the
+/// suggestions page and slides with it; the one along the bottom stays put.
 ///
 /// It also shows brief "added"/"removed" confirmations, and the query and results while
 /// searching emojis.
@@ -30,8 +35,18 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     private let predictionRow = UIView()
     private var predictionSlots: [PredictionSlot] = []
     private var predictionSeparators: [UIView] = []
+    /// Between the predictions and the corrections.
+    private let rowDivider = UIView()
+    /// Along the bottom edge, between the strip and the keys.
+    private let bottomDivider = UIView()
     private var predictions: [String] = []
-    private let scrollView = UIScrollView()
+    /// Clips and fades the corrections at its edges. It doesn't move.
+    private let correctionClip = UIView()
+    private let correctionFade = CAGradientLayer()
+    /// The corrections and the capsule. Its bounds' x origin slides the row (set in code only).
+    private let correctionRow = UIView()
+    /// Width of the laid-out corrections, from the first word's left edge to the last's right.
+    private var correctionRowWidth: CGFloat = 0
     private let capsule = UIView()
     private var labels: [CorrectionLabel] = []
     private var suggestions: [String] = []
@@ -80,13 +95,18 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         super.init(frame: frame)
         clipsToBounds = true
 
-        // Suggestions only scroll to follow the selection; a finger drag switches pages instead.
-        scrollView.isScrollEnabled = false
-        scrollView.showsHorizontalScrollIndicator = false
-        scrollView.isUserInteractionEnabled = false
-        scrollView.addSubview(capsule)
+        // The corrections only slide to follow the selection; a finger drag switches pages instead.
+        correctionRow.isUserInteractionEnabled = false
+        correctionRow.addSubview(capsule)
         capsule.layer.cornerCurve = .continuous
-        suggestionsPage.addSubview(scrollView)
+        correctionClip.isUserInteractionEnabled = false
+        correctionClip.addSubview(correctionRow)
+        correctionFade.startPoint = CGPoint(x: 0, y: 0.5)
+        correctionFade.endPoint = CGPoint(x: 1, y: 0.5)
+        correctionFade.colors = [UIColor.clear.cgColor, UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
+        correctionFade.actions = ["bounds": NSNull(), "position": NSNull(), "locations": NSNull()]
+        correctionClip.layer.mask = correctionFade
+        suggestionsPage.addSubview(correctionClip)
         for position in 0..<Self.predictionOrder.count {
             let slot = PredictionSlot()
             slot.addAction(UIAction { [weak self] _ in self?.predictionTapped(position) }, for: .touchUpInside)
@@ -100,6 +120,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             }
         }
         suggestionsPage.addSubview(predictionRow)
+        rowDivider.isUserInteractionEnabled = false
+        suggestionsPage.addSubview(rowDivider)
         addSubview(suggestionsPage)
 
         quickScroll.showsHorizontalScrollIndicator = false
@@ -139,6 +161,10 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         resultsView.delaysContentTouches = false
         searchView.addSubview(resultsView)
         addSubview(searchView)
+
+        // Last, so a notice or the search doesn't cover it.
+        bottomDivider.isUserInteractionEnabled = false
+        addSubview(bottomDivider)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -156,7 +182,18 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         let predictionHeight = bounds.height - correctionHeight
         // Centred on the strip, clear of the dots on both sides.
         predictionRow.frame = CGRect(x: Self.dotsWidth, y: 0, width: max(0, suggestionsPage.bounds.width - Self.dotsWidth), height: predictionHeight)
-        scrollView.frame = CGRect(x: 0, y: predictionHeight, width: suggestionsPage.bounds.width, height: correctionHeight)
+        correctionClip.frame = CGRect(x: 0, y: predictionHeight, width: suggestionsPage.bounds.width, height: correctionHeight)
+        // Keep the slide (the bounds' origin) while resizing.
+        correctionRow.bounds.size = correctionClip.bounds.size
+        correctionRow.center = CGPoint(x: correctionClip.bounds.midX, y: correctionClip.bounds.midY)
+        correctionFade.frame = correctionClip.bounds
+        let fade = min(0.2, Self.correctionFadeWidth / max(correctionClip.bounds.width, 1))
+        correctionFade.locations = [0, NSNumber(value: Double(fade)), NSNumber(value: Double(1 - fade)), 1]
+        // One physical pixel, on the pixel grid. The row divider spans the prediction row, so it
+        // is centred on the strip like the words; the bottom one spans the whole strip.
+        let pixel = 1 / max(traitCollection.displayScale, 1)
+        rowDivider.frame = CGRect(x: predictionRow.frame.minX, y: predictionHeight - pixel, width: predictionRow.frame.width, height: pixel)
+        bottomDivider.frame = CGRect(x: 0, y: bounds.height - pixel, width: bounds.width, height: pixel)
         layoutPredictions()
         quickScroll.frame = quickPage.bounds
         // Inset by the dots' width on both sides, so the message is centred on the strip.
@@ -179,6 +216,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         self.style = style
         language = state.language
         capsule.backgroundColor = style.accent
+        rowDivider.backgroundColor = style.divider
+        bottomDivider.backgroundColor = style.divider
         pageDots.colour = style.text
         pageDots.language = state.language
         if state.predictions != predictions || styleChanged {
@@ -190,14 +229,16 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         let oldSelection = selectedIndex
         selectedIndex = state.selectedIndex
 
+        var slides = false
         if !sameWords {
             rebuildLabels()
             layoutItems()
             moveSelection(animated: false)
         } else if oldSelection != selectedIndex {
-            moveSelection(animated: animates && oldSelection != nil && selectedIndex != nil)
+            slides = animates && oldSelection != nil && selectedIndex != nil
+            moveSelection(animated: slides)
         }
-        colourLabels()
+        colourLabels(fading: slides ? [oldSelection, selectedIndex].compactMap { $0 } : [])
         if styleChanged || languageChanged { rebuildQuickInserts() }
 
         switch state.notice {
@@ -221,7 +262,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
                 self.onSelectSuggestion?(index)
                 return true
             }
-            scrollView.addSubview(label)
+            correctionRow.addSubview(label)
             labels.append(label)
         }
         for (index, label) in labels.enumerated() {
@@ -238,10 +279,20 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    private func colourLabels() {
+    /// Colours the corrections. The words in `fading` (the old and new selection, while the
+    /// row slides) change colour over the slide, so neither word flashes as it passes the capsule.
+    private func colourLabels(fading: [Int] = []) {
         guard let style else { return }
         for (index, label) in labels.enumerated() where index < suggestions.count {
-            label.textColor = index == selectedIndex ? style.onAccent : style.text.withAlphaComponent(0.62)
+            let colour = index == selectedIndex ? style.onAccent : style.text.withAlphaComponent(0.62)
+            guard label.textColor != colour else { continue }
+            if fading.contains(index) {
+                UIView.transition(with: label, duration: Self.slideDuration, options: [.transitionCrossDissolve, .allowUserInteraction]) {
+                    label.textColor = colour
+                }
+            } else {
+                label.textColor = colour
+            }
         }
     }
 
@@ -284,67 +335,59 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         onSelectPrediction?(index)
     }
 
-    /// The strip's centre, in the scroll view's frame coordinates. The page stops short of the
+    /// The strip's centre, in the corrections' clip coordinates. The page stops short of the
     /// dots on the right, so this is right of the page's own centre.
     private var centreX: CGFloat { bounds.width / 2 }
 
-    /// Lays the words out in a row. When the whole row fits, it doesn't scroll and is centred on
-    /// the strip, or as near as it can be without reaching the dots; otherwise it starts at the
-    /// left and scrolls to follow the selection.
+    /// How long the corrections take to slide to a new selection.
+    static let slideDuration: TimeInterval = 0.18
+
+    /// How far in from each side the corrections fade out.
+    static let correctionFadeWidth: CGFloat = 28
+
+    /// Lays the words out in a row at their natural widths, from x = 0 in the row's own
+    /// coordinates. Where the row sits on screen is set by its slide (see `targetOffset`).
     private func layoutItems() {
-        let height = scrollView.bounds.height
-        var widths: [CGFloat] = []
+        let height = correctionRow.bounds.height
+        var x: CGFloat = 0
         for (index, label) in labels.enumerated() where index < suggestions.count {
-            let width = ceil(label.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: height)).width) + Self.itemPadding * 2
-            widths.append(max(width, 32))
-        }
-        let rowWidth = widths.reduce(0, +) + Self.itemSpacing * CGFloat(max(0, widths.count - 1))
-        let pageWidth = scrollView.bounds.width
-        let fits = rowWidth <= pageWidth - 2 * Self.horizontalInset
-        var x = Self.horizontalInset
-        if fits {
-            let centred = centreX - rowWidth / 2
-            x = min(max(Self.horizontalInset, centred), pageWidth - Self.horizontalInset - rowWidth).rounded()
-        }
-        for (label, width) in zip(labels, widths) {
+            let width = max(ceil(label.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: height)).width) + Self.itemPadding * 2, 32)
             label.frame = CGRect(x: x, y: 0, width: width, height: height)
             x += width + Self.itemSpacing
         }
-        let contentWidth = fits ? scrollView.bounds.width : rowWidth + Self.horizontalInset * 2
-        scrollView.contentSize = CGSize(width: max(contentWidth, scrollView.bounds.width), height: height)
+        correctionRowWidth = max(0, x - Self.itemSpacing)
     }
 
     private func capsuleFrame() -> CGRect? {
         guard let selectedIndex, labels.indices.contains(selectedIndex), selectedIndex < suggestions.count else { return nil }
-        let rowHeight = scrollView.bounds.height
+        let rowHeight = correctionRow.bounds.height
         let height = min(24, rowHeight - 4)
         let label = labels[selectedIndex].frame
         return CGRect(x: label.minX, y: (rowHeight - height) / 2, width: label.width, height: height)
     }
 
-    /// The scroll offset that puts the selected word at the strip's centre, clamped so the row
-    /// never scrolls past either end. Zero when the row fits without scrolling.
+    /// The slide that puts the selected word's centre at the strip's centre, however far that
+    /// pushes the other words off either side. With nothing selected, the row is centred.
     private func targetOffset(for capsule: CGRect?) -> CGFloat {
-        let maxOffset = max(0, scrollView.contentSize.width - scrollView.bounds.width)
-        guard let capsule, maxOffset > 0 else { return 0 }
-        return min(max(0, (capsule.midX - centreX).rounded()), maxOffset)
+        let midX = capsule?.midX ?? correctionRowWidth / 2
+        return (midX - centreX).rounded()
     }
 
-    /// Moves the capsule to the selected word and scrolls (in code only) to keep it centred.
-    /// Both move with the same spring, so the words appear to roll through the centre.
+    /// Moves the capsule to the selected word and slides the row by the same amount, in one
+    /// short ease, so the capsule stays at the centre and the words pass under it.
     private func moveSelection(animated: Bool) {
         let target = capsuleFrame()
-        let offset = CGPoint(x: targetOffset(for: target), y: 0)
+        let offset = targetOffset(for: target)
         let apply = {
             if let target { self.capsule.frame = target }
-            self.scrollView.contentOffset = offset
+            self.correctionRow.bounds.origin.x = offset
         }
         if let target { capsule.layer.cornerRadius = target.height / 2 }
         if animated && target != nil && !capsule.isHidden {
-            UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.84, initialSpringVelocity: 0, options: [.allowUserInteraction, .beginFromCurrentState], animations: apply)
+            UIView.animate(withDuration: Self.slideDuration, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState], animations: apply)
         } else {
             capsule.layer.removeAllAnimations()
-            scrollView.layer.removeAllAnimations()
+            correctionRow.layer.removeAllAnimations()
             apply()
         }
         capsule.isHidden = target == nil
