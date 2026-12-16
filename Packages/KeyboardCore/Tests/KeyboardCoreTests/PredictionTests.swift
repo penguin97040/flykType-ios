@@ -182,12 +182,14 @@ import Testing
         let on = harness(pairs: [.init("see", "on", probability: 0.4)])
         on.type("see ", matchCase: false)
         tapAmbiguous(on)
-        #expect(on.state.suggestions[on.state.selectedIndex ?? 0] == "on")
+        on.engine.space()
+        #expect(on.text.lowercased() == "see on ")
 
         let into = harness(pairs: [.init("see", "in", probability: 0.4)])
         into.type("see ", matchCase: false)
         tapAmbiguous(into)
-        #expect(into.state.suggestions[into.state.selectedIndex ?? 0] == "in")
+        into.engine.space()
+        #expect(into.text.lowercased() == "see in ")
     }
 }
 

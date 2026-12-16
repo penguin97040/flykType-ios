@@ -140,11 +140,10 @@ import Testing
 
     @Test func swipeDownPicksUpTheLastWordWithItsTaps() throws {
         let h = hostLike("The quick ")
-        h.typeNotifying("brownfx")
+        h.typeNotifying("brownfx ")
         h.engine.swipe(.down)
         h.engine.documentDidChange()
         let chosen = try #require(h.state.selectedIndex.map { h.state.suggestions[$0] })
-        h.typeNotifying(" ")
         #expect(h.text == "The quick \(chosen) ")
         loseTrack(h)
 

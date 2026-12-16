@@ -67,19 +67,102 @@ import Testing
         h.engine.swipe(.up)
         h.engine.swipe(.up)
         #expect(h.text == "so tge ")
-        // Typing a new letter ends the live word.
+        // Typing a new letter starts a word; the row still shows the word before it, which
+        // swipes down and up now change.
         h.type("a")
-        #expect(h.state.suggestionKind == .word)
+        #expect(h.state.suggestionKind == .committedWord)
+        #expect(h.state.suggestions.first == "tge")
         h.engine.swipe(.left)
         #expect(h.text == "so tge ")
     }
 
-    @Test func swipeUpOnTheLiteralAddsThenRemovesTheWord() throws {
+    @Test func swipesWhileTypingAWordChangeTheWordBefore() {
+        // As Fleksy does: "America unt", swipe, changes "America" and leaves "unt" being typed.
+        let h = EngineHarness(text: "so ")
+        h.type("tge ")
+        let suggestions = h.state.suggestions
+        let chosen = h.state.selectedIndex
+        #expect(suggestions.count > 2)
+        h.type("unt")
+        // The row shows the word before, which the swipes change.
+        #expect(h.state.suggestionKind == .committedWord)
+        #expect(h.state.suggestions == suggestions)
+        #expect(h.state.selectedIndex == chosen)
+        h.engine.swipe(.down)
+        #expect(h.text == "so \(suggestions[2]) unt")
+        #expect(h.state.selectedIndex == 2)
+        h.engine.swipe(.up)
+        h.engine.swipe(.up)
+        #expect(h.text == "so tge unt")
+        #expect(h.state.selectedIndex == 0)
+        // The word in progress carries on as it was.
+        h.engine.backspace()
+        #expect(h.text == "so tge un")
+        #expect(h.state.suggestionKind == .committedWord)
+        h.engine.swipe(.left)
+        #expect(h.text == "so tge ")
+    }
+
+    @Test func aWordReadFromTheTextIsTheWordBefore() {
+        // Not typed here: read from the text when the next word starts.
+        let h = EngineHarness(text: "so tge ")
+        h.type("unt")
+        #expect(h.state.suggestionKind == .committedWord)
+        #expect(h.state.suggestions.first == "tge")
+        h.engine.swipe(.down)
+        #expect(h.text != "so tge unt")
+        #expect(h.text.hasPrefix("so "))
+        #expect(h.text.hasSuffix(" unt"))
+    }
+
+    @Test func swipeUpTwiceWhileTypingAddsTheWordBefore() throws {
         let h = EngineHarness(text: "kia ora ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("ponga ")
+        h.type("unt")
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        #expect(h.text == "kia ora ponga unt")
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .wordAdded("ponga"))
+        #expect(user.isAdded("ponga"))
+        #expect(!user.isAdded("unt"))
+        #expect(h.text == "kia ora ponga unt")
+    }
+
+    @Test func withNoWordBeforeSwipesChangeTheWordBeingTyped() {
+        for start in ["", "so, ", "so\n"] {
+            let h = EngineHarness(text: start)
+            h.type("tge", matchCase: false)
+            #expect(h.state.suggestionKind == .word)
+            let suggestions = h.state.suggestions
+            let next = ((h.state.selectedIndex ?? 0) + 1) % suggestions.count
+            h.engine.swipe(.down)
+            #expect(h.text == start + suggestions[next])
+        }
+    }
+
+    @Test func aWordPickedUpAgainByBackspaceIsTheOneSwipesChange() {
+        let h = EngineHarness(text: "so ")
+        h.type("tge ")
+        h.type("this ")
+        // Backspace on the space picks "this" up again; it is no longer typed afresh.
+        h.engine.backspace()
+        #expect(h.text == "so the this")
+        #expect(h.state.suggestionKind == .word)
+        h.engine.swipe(.down)
+        #expect(h.text.hasPrefix("so the "))
+        #expect(h.text != "so the this")
+    }
+
+    @Test func swipeUpOnTheLiteralAddsThenRemovesTheWord() throws {
+        // After a comma no word comes straight before, so swipes change the word in progress.
+        let h = EngineHarness(text: "kia ora, ")
         h.type("ponga")
         if h.state.selectedIndex != 0 { h.engine.swipe(.up) }
         #expect(h.state.selectedIndex == 0)
-        #expect(h.text == "kia ora ponga")
+        #expect(h.text == "kia ora, ponga")
         // The first swipe up only asks for a second; the second adds the word.
         h.engine.swipe(.up)
         #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
@@ -89,12 +172,12 @@ import Testing
         #expect(h.feedback.contains(.wordAdded))
         #expect(h.resources.userDictionary(for: .enNZ)?.isAdded("ponga") == true)
         #expect(h.state.literalIsUserWord)
-        #expect(h.text == "kia ora ponga")
+        #expect(h.text == "kia ora, ponga")
 
         // Now it's suggested and accepted as typed.
         h.engine.space()
         h.type("ponga ")
-        #expect(h.text == "kia ora ponga ponga ")
+        #expect(h.text == "kia ora, ponga ponga ")
 
         // Swiping up on the live word's literal removes it again, with one swipe.
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
@@ -497,7 +580,7 @@ import Testing
     @Test func swipeUpReportsAWordThatCouldNotBeSaved() {
         let resources = FixtureResources(folder: Fixtures.unwritableFolder())
         let h = EngineHarness(text: "kia ora ", resources: resources)
-        h.type("ponga")
+        h.type("ponga ")
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
         h.engine.swipe(.up)
         h.engine.swipe(.up)
@@ -515,7 +598,7 @@ import Testing
 
     @Test func swipeUpWithoutFullAccessSaysTheWordIsKeptForNow() {
         let h = EngineHarness(text: "kia ora ", resources: FixtureResources(inMemory: true))
-        h.type("ponga")
+        h.type("ponga ")
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
         h.engine.swipe(.up)
         #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
@@ -1540,10 +1623,10 @@ import Testing
         notifying(h) { h.engine.swipe(.left) }
         #expect(h.text == "so ")
         tapFleksy(h)
-        #expect(h.state.selectedIndex == 0)
-        #expect(h.state.suggestions.contains("flesh"))
         notifying(h) { h.engine.space() }
         #expect(h.text == "so fleksy ")
+        #expect(h.state.selectedIndex == 0)
+        #expect(h.state.suggestions.contains("flesh"))
         // Other words are still corrected.
         h.typeNotifying("tge ")
         #expect(h.text == "so fleksy the ")
@@ -1651,14 +1734,16 @@ import Testing
         #expect(user.info(for: "this") == nil)
         #expect(user.info(for: "is") == nil)
         // Chosen by the user (a swipe down then back, or a tap), it counts.
-        h.type("tge")
+        h.type("tge ")
         h.engine.swipe(.down)
         h.engine.swipe(.up)
-        h.engine.space()
         #expect(h.text == "so the this is the ")
         #expect(user.info(for: "the")?.uses == 1)
         h.type("tge")
+        h.engine.space()
+        #expect(user.info(for: "the")?.uses == 1)
         h.engine.selectSuggestion(at: 1)
+        #expect(h.text == "so the this is the the ")
         #expect(user.info(for: "the")?.uses == 2)
         // Words typed exactly still count.
         h.type("help ")
@@ -1686,7 +1771,8 @@ import Testing
     }
 
     @Test func swipeUpOnADictionaryWordDoesNothing() throws {
-        let h = EngineHarness(text: "the quick ")
+        // After a comma no word comes straight before, so swipes change the word in progress.
+        let h = EngineHarness(text: "the quick, ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
         h.type("brown")
         #expect(h.state.selectedIndex == 0)
@@ -1695,7 +1781,7 @@ import Testing
         #expect(h.notices.isEmpty)
         #expect(!user.isAdded("brown"))
         #expect(!h.feedback.contains(.wordAdded))
-        #expect(h.text == "the quick brown")
+        #expect(h.text == "the quick, brown")
         // Nor on the word just committed.
         h.engine.space()
         h.engine.swipe(.up)
@@ -1705,14 +1791,15 @@ import Testing
         // A word the user did add is still removed with one swipe.
         user.add("ponga")
         h.engine.reloadUserDictionaries()
-        h.type("ponga")
+        h.type("ponga ")
         h.engine.swipe(.up)
         #expect(h.notices.last == .wordRemoved("ponga"))
         #expect(!user.isAdded("ponga"))
     }
 
     @Test func addingNeedsASecondSwipeUpWithinFourSeconds() throws {
-        let h = EngineHarness(text: "kia ora ")
+        // After a comma no word comes straight before, so swipes change the word in progress.
+        let h = EngineHarness(text: "kia ora, ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
         #expect(TypingEngine.addConfirmationInterval == 4)
         h.type("ponga")

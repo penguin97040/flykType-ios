@@ -65,6 +65,14 @@ public final class TypingEngine {
     private var missingDictionaries: Set<KeyboardLanguage> = []
 
     private var word: ActiveWord?
+    /// The word before a word being typed afresh, with the space between them as its `tail`:
+    /// what swipes down and up change while the word is in progress, as Fleksy does (typing
+    /// "America unt" and swiping down changes "America", not "unt"). Set when the first letter
+    /// starts the word, from the word just committed or else read from the text; nil where no
+    /// word comes straight before (the start of the text, a new line, punctuation), and for a
+    /// word picked up again by backspace, which swipes change as before. Only used while the
+    /// text still ends with it, its space and the word in progress (`wordBeforeWordInProgress`).
+    private var wordBefore: LiveWord?
     private var live: LiveWord?
     private var livePunctuation: LivePunctuation?
     /// The word that an automatic ". " just ended, so backspace can take the space away and
@@ -655,11 +663,12 @@ public final class TypingEngine {
         if word == nil, let stop, backspaceAfterFullStop(stop) { return }
         if var w = word {
             if let raw = w.raw {
-                guard !raw.isEmpty else { word = nil; return }
+                guard !raw.isEmpty else { word = nil; wordBefore = nil; return }
                 w.raw = String(raw.dropLast())
                 w.documentText = String(w.documentText.dropLast())
                 document?.deleteBackward()
                 word = w.raw!.isEmpty ? nil : w
+                if word == nil { wordBefore = nil }
                 if word == nil, let used = w.recordedUse { undoUses(used) }
             } else {
                 ensureDocumentShowsLiteral()
@@ -675,6 +684,7 @@ public final class TypingEngine {
                 w.keptAsTyped = false
                 w.undoneCorrection = nil
                 word = (w.parts.isEmpty && w.suffix.isEmpty) ? nil : w
+                if word == nil { wordBefore = nil }
                 if word != nil {
                     refreshSuggestions()
                 } else if let used = w.recordedUse {
@@ -908,7 +918,12 @@ public final class TypingEngine {
         fullStop = nil
         onFeedback?(.keyTap)
         defer { publish() }
-        if var w = word, !w.isRaw, w.suggestions.indices.contains(index) {
+        if let w = word, let previous = wordBeforeWordInProgress() {
+            // The row shows the word before the one in progress (see `publish`).
+            guard previous.word.suggestions.indices.contains(index), hostAllowsEditAfterCursorMove() else { return }
+            forgetCursorMove()
+            replaceLiveWord(previous, with: index, before: w.documentText)
+        } else if var w = word, !w.isRaw, w.suggestions.indices.contains(index) {
             forgetCursorMove()
             w.selected = index
             w.selectionLocked = true
@@ -1272,6 +1287,7 @@ public final class TypingEngine {
         pendingAdd = nil
         pendingPickUp = nil
         word = nil
+        wordBefore = nil
         live = nil
         livePunctuation = nil
         fullStop = nil
@@ -1281,6 +1297,7 @@ public final class TypingEngine {
     }
 
     private func appendLetter(_ letter: String, input: DecoderInput, isAlternate: Bool) {
+        let previous = live
         live = nil
         livePunctuation = nil
         autoSpace = false
@@ -1294,7 +1311,10 @@ public final class TypingEngine {
 
         if word == nil { continueAddress() }
         fullStop = nil
-        if word == nil { word = startWord() }
+        if word == nil {
+            word = startWord()
+            wordBefore = word?.attachedPrefix.isEmpty == true ? liveWordBeforeNewWord(previous) : nil
+        }
         guard var w = word else { return }
         if w.isRaw || !w.suffix.isEmpty {
             appendRaw(text, recordPart: Part(text: text, input: input, autoCapitalised: autoCapitalised, isAlternate: isAlternate))
@@ -1598,6 +1618,16 @@ public final class TypingEngine {
 
     /// Swipe down (+1) or up (-1). `armed` is an add asked for by the swipe up before, if any.
     private func cycle(by delta: Int, armed: PendingAdd? = nil) {
+        if let w = word, let previous = wordBeforeWordInProgress() {
+            if delta < 0 && previous.word.selected == 0 {
+                toggleUserWord(previous.word, armed: armed, refreshingWordInProgress: false)
+                return
+            }
+            let count = previous.word.suggestions.count
+            guard count > 1 else { return }
+            replaceLiveWord(previous, with: (previous.word.selected + delta + count) % count, before: w.documentText)
+            return
+        }
         if var w = word {
             guard !w.isRaw, !w.suggestions.isEmpty else { return }
             if delta < 0 && w.selected == 0 {
@@ -1660,14 +1690,22 @@ public final class TypingEngine {
         return true
     }
 
-    private func replaceLiveWord(_ current: LiveWord, with index: Int) {
+    /// Puts suggestion `index` of `current` in its place. `following` is the word in progress
+    /// after it (`wordBefore`), which stays as it is, or "" for the word just before the cursor.
+    private func replaceLiveWord(_ current: LiveWord, with index: Int, before following: String = "") {
         // The host may not show where the space bar left the cursor: the word stays shown, but
         // the text isn't changed.
         guard hostAllowsEditAfterCursorMove() else { return }
         let text = current.word.suggestions[index]
-        let tail = current.tail
+        let tail = current.tail + following
         guard replaceBeforeCursor(current.committed + tail, with: text + tail), contextEnds(with: text + tail) else {
-            resetWordState()
+            if following.isEmpty {
+                resetWordState()
+            } else {
+                // The text changed under the words: leave them alone, and swipes go back to the
+                // word in progress.
+                wordBefore = nil
+            }
             return
         }
         if let document { shownCursorMove?.shown = shownContext(of: document) }
@@ -1694,10 +1732,16 @@ public final class TypingEngine {
             // Count the word now in the text, not the one it replaced.
             updated.word.recordedUse = learn(updated.word)
         }
-        live = updated
         rememberCommit(updated.word, as: text, replacing: current.committed)
-        // A word picked up from the text has whatever space the user left after it.
-        if !current.word.pickedUp { autoSpace = true }
+        if following.isEmpty {
+            live = updated
+            // A word picked up from the text has whatever space the user left after it.
+            if !current.word.pickedUp { autoSpace = true }
+        } else {
+            wordBefore = updated
+            // The word in progress now follows a different word, which may change its best guess.
+            refreshSuggestions()
+        }
         afterEdit()
     }
 
@@ -1716,7 +1760,8 @@ public final class TypingEngine {
     /// first only says so), since a tap that drifts upward can read as a swipe up; removing takes
     /// one. A word the bundled dictionary already has, and the user didn't add, is left alone.
     /// `armed` is the add a previous swipe up asked for, if any.
-    private func toggleUserWord(_ w: ActiveWord, armed: PendingAdd?) {
+    /// `refreshingWordInProgress` is false when `w` is the word before the one in progress.
+    private func toggleUserWord(_ w: ActiveWord, armed: PendingAdd?, refreshingWordInProgress: Bool = true) {
         // Nothing typed in a password, user name, code or card field is ever stored.
         guard !traits.isSensitive, let userDictionary = resources.userDictionary(for: language) else { return }
         let candidate = learnableForm(of: w)
@@ -1757,7 +1802,7 @@ public final class TypingEngine {
                 onFeedback?(.gesture)
             }
         }
-        if word != nil {
+        if word != nil, refreshingWordInProgress {
             word?.selectionLocked = true
             refreshSuggestions()
         }
@@ -1779,6 +1824,7 @@ public final class TypingEngine {
         lastCommitted = nil
         guard var w = word else { return }
         word = nil
+        wordBefore = nil
         let final = w.selectedText
         if final != w.documentText {
             guard replaceBeforeCursor(w.documentText, with: final) else {
@@ -2072,6 +2118,27 @@ public final class TypingEngine {
         guard word == nil, live == nil, livePunctuation == nil, let picked = pickUpWordBeforeCursor() else { return }
         live = picked
         afterEdit()
+    }
+
+    /// The word before a word that has just started (`wordBefore`): `previous`, the word just
+    /// committed, if a space follows it, or else the word just before the cursor read from the
+    /// text, if a space follows that. Called before the new word's first letter is typed.
+    private func liveWordBeforeNewWord(_ previous: LiveWord?) -> LiveWord? {
+        if let previous {
+            return previous.tail == " " && contextEnds(with: previous.committed + " ") ? previous : nil
+        }
+        guard let picked = pickUpWordBeforeCursor(), picked.tail == " " else { return nil }
+        return picked
+    }
+
+    /// `wordBefore`, while the text before the cursor still ends with it, its space and the word
+    /// in progress. Nil in sensitive and literal fields, and for a word glued to the text before
+    /// it.
+    private func wordBeforeWordInProgress() -> LiveWord? {
+        guard let w = word, let previous = wordBefore, w.attachedPrefix.isEmpty, !w.documentText.isEmpty,
+              !traits.isSensitive, !traits.isLiteral,
+              contextEnds(with: previous.committed + previous.tail + w.documentText) else { return nil }
+        return previous
     }
 
     /// Swipe down or up with the cursor inside a word ("bro|wns"): moves the cursor to the end
@@ -2555,6 +2622,12 @@ public final class TypingEngine {
         s.notice = notice
         if traits.isSensitive {
             // Show nothing typed in a password, user name, code or card field.
+        } else if word != nil, let previous = wordBeforeWordInProgress() {
+            // While a word is typed afresh, the row shows the word before it, which swipes change.
+            s.suggestions = previous.word.suggestions
+            s.selectedIndex = previous.word.selected
+            s.suggestionKind = .committedWord
+            s.literalIsUserWord = resources.userDictionary(for: language)?.isAdded(learnableForm(of: previous.word)) ?? false
         } else if let word {
             s.suggestions = word.isRaw ? [word.literal] : word.suggestions
             s.selectedIndex = s.suggestions.isEmpty ? nil : (word.isRaw ? 0 : word.selected)
