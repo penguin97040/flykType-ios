@@ -191,7 +191,10 @@ import Testing
     @Test func bothWordsAreLearnedAsOneUseEach() throws {
         let h = EngineHarness(text: "so ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
-        h.type("thisis ")
+        // Chosen by the user: a split the keyboard chose on its own isn't counted.
+        h.type("thisis")
+        h.engine.selectSuggestion(at: try #require(h.state.suggestions.firstIndex(of: "this is")))
+        #expect(h.text == "so this is ")
         #expect(user.info(for: "this")?.uses == 1)
         #expect(user.info(for: "is")?.uses == 1)
         #expect(user.info(for: "thisis") == nil)

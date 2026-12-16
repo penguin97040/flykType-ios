@@ -57,8 +57,10 @@ public struct DecoderTuning: Hashable, Sendable {
     public var floorPerTap: Double = -24
     /// Bonus for user-added words (in addition to a frequency of `userAddedFrequency`).
     public var userAddedFrequency: UInt8 = 200
-    /// Learned words that are not in the dictionary need this many uses before they're offered.
-    public var learnedWordMinimumUses: Int = 2
+    /// Learned words that are not in the dictionary need this many uses before they're offered,
+    /// so junk typed twice isn't learned. A word the user keeps on purpose (undoing a correction
+    /// or swiping back to the letters as typed) is given this many uses at once.
+    public var learnedWordMinimumUses: Int = 3
     /// Cost of a word with capital letters (a name or an acronym such as "Dee" or "MIA") that
     /// the user hasn't used or added. "I" and its contractions, and New Zealand words such as
     /// "Māori", are exempt.
@@ -268,12 +270,12 @@ public final class SpatialDecoder {
                 blockedEntries.formUnion(matches)
                 continue
             }
-            let boost = Self.useBoost(info.uses) + (info.added ? 1.5 : 0)
             if !matches.isEmpty {
                 for entry in matches where baseScores[entry] != -.infinity {
-                    var b = boost
+                    let frequency = Float(dictionary.frequency(at: entry))
+                    var b = cappedUseBoost(info.uses, frequency: frequency) + (info.added ? 1.5 : 0)
                     if info.added {
-                        b = max(b, weight * Float(tuning.userAddedFrequency) - weight * Float(dictionary.frequency(at: entry)))
+                        b = max(b, weight * Float(tuning.userAddedFrequency) - weight * frequency)
                     }
                     boostedEntries[entry] = b
                     baseScores[entry] = boostedBase(entry, boost: b)
@@ -282,10 +284,20 @@ public final class SpatialDecoder {
                 let keys = key.compactMap { alphabetIndex[$0] }
                 guard keys.count == key.count else { continue }
                 let frequency: Float = info.added ? Float(tuning.userAddedFrequency) : Float(110)
+                let boost = cappedUseBoost(info.uses, frequency: frequency) + (info.added ? 1.5 : 0)
                 userOnlyWords.append(UserWord(word: word, keys: keys, base: weight * frequency + boost))
             }
         }
         userOnlyWords.sort { $0.word < $1.word }
+    }
+
+    /// The boost for use, capped so use lifts a word's frequency term at most to that of an
+    /// added word (`userAddedFrequency`). A rare word used often can then rival an added one, but
+    /// a common word ("know") gains nothing, so a wrong correction that slipped through and was
+    /// counted can't make itself likelier still.
+    private func cappedUseBoost(_ uses: Int, frequency: Float) -> Float {
+        let room = Float(tuning.frequencyWeight) * (Float(tuning.userAddedFrequency) - frequency)
+        return min(Self.useBoost(uses), max(0, room))
     }
 
     static func useBoost(_ uses: Int) -> Float {

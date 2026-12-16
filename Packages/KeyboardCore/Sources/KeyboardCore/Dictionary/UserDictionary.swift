@@ -159,7 +159,7 @@ public final class UserDictionary: @unchecked Sendable {
         case block(String, Int)
         case unblock(String)
         case use(String, Int, Int)
-        case unuse(String)
+        case unuse(String, Int)
         case merge(String, WordInfo)
         case delete(String)
         case clear
@@ -168,7 +168,7 @@ public final class UserDictionary: @unchecked Sendable {
         /// The word a use (or undone use) counts for; nil for other changes.
         var usedWord: String? {
             switch self {
-            case .use(let word, _, _), .unuse(let word): word
+            case .use(let word, _, _), .unuse(let word, _): word
             default: nil
             }
         }
@@ -436,19 +436,20 @@ public final class UserDictionary: @unchecked Sendable {
         return save()
     }
 
-    /// Notes that a word was typed. Saved with the next `save()`.
-    public func recordUse(_ word: String) {
-        guard Self.isStorable(word) else { return }
+    /// Notes that a word was typed (`count` times at once, for a word the user kept on purpose).
+    /// Saved with the next `save()`.
+    public func recordUse(_ word: String, count: Int = 1) {
+        guard Self.isStorable(word), count > 0 else { return }
         let stored = storedForm(of: word) ?? word
-        mutate(.use(stored, 1, timestamp))
+        mutate(.use(stored, count, timestamp))
     }
 
-    /// Takes back one `recordUse(_:)`, for a word that was replaced straight after it was typed.
-    /// A learned word whose count reaches zero is forgotten; added and blocked words are kept.
-    /// Saved with the next `save()`.
-    public func undoUse(_ word: String) {
-        guard let stored = storedForm(of: word) else { return }
-        mutate(.unuse(stored))
+    /// Takes back a `recordUse(_:count:)` of the same count, for a word that was replaced straight
+    /// after it was typed. A learned word whose count reaches zero is forgotten; added and
+    /// blocked words are kept. Saved with the next `save()`.
+    public func undoUse(_ word: String, count: Int = 1) {
+        guard count > 0, let stored = storedForm(of: word) else { return }
+        mutate(.unuse(stored, count))
     }
 
     /// Merges words from elsewhere (an older copy kept outside the shared container) and saves.
@@ -582,9 +583,9 @@ public final class UserDictionary: @unchecked Sendable {
             info.uses = addingUses(info.uses, count)
             info.lastUsed = max(info.lastUsed, time)
             words[word] = info
-        case .unuse(let word):
+        case .unuse(let word, let count):
             guard var info = words[word] else { return }
-            info.uses = max(0, info.uses - 1)
+            info.uses = max(0, info.uses - count)
             if info.added || info.blocked || info.uses > 0 { words[word] = info } else { words[word] = nil }
         case .merge(let word, let other):
             var info = words[word] ?? WordInfo()

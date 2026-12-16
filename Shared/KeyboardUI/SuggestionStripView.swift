@@ -252,6 +252,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         case .wordRemoved(let word): showNotice(.removed(word))
         case .wordSaveFailed: showNotice(.saveFailed)
         case .wordKeptForNow(let word, let added): showNotice(.keptForNow(word, added: added))
+        case .swipeUpAgainToAdd(let word): showNotice(.confirmAdd(word))
         default: break
         }
         if isSearching { styleSearch() }
@@ -597,6 +598,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         case saveFailed
         /// Added or removed until the keyboard closes; saving needs Full Access.
         case keptForNow(String, added: Bool)
+        /// A first swipe up: a second one adds the word.
+        case confirmAdd(String)
     }
 
     private func showNotice(_ notice: Notice) {
@@ -627,6 +630,13 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             }
             symbolName = added ? "plus.circle" : "minus.circle"
             displayTime = 2.4
+        case .confirmAdd(let word):
+            noticeLabel.text = russian
+                ? "Смахните вверх ещё раз, чтобы добавить «\(word)»"
+                : "Swipe up again to add \u{201C}\(word)\u{201D}"
+            symbolName = "arrow.up.circle"
+            // Shown for as long as the second swipe up is waited for.
+            displayTime = TypingEngine.addConfirmationInterval
         }
         noticeLabel.font = style.font(.regular, 15)
         noticeLabel.textColor = style.text

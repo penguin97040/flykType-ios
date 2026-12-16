@@ -6,7 +6,8 @@ import Testing
 @MainActor
 @Suite struct PredictionTests {
     private func harness(text: String = "", traits: TextFieldTraits = TextFieldTraits()) -> EngineHarness {
-        let resources = FixtureResources()
+        // "browns" is a word the pair data knows nothing about.
+        let resources = FixtureResources(extra: [.enNZ: [DictionaryWriter.Word("browns", frequency: 60)]])
         let pairs: [BigramWriter.Pair] = [
             .init(nil, "I", probability: 0.2),
             .init(nil, "the", probability: 0.1),
@@ -24,7 +25,8 @@ import Testing
     @Test func predictsTheNextWordAfterAWord() {
         let h = harness()
         h.type("love ", matchCase: false)
-        #expect(h.state.predictions == ["you"])
+        // The pair data knows only one word after "love"; common words fill the other slots.
+        #expect(h.state.predictions == ["you", "and", "is"])
     }
 
     @Test func capitalisesPredictionsAtTheStartOfASentence() {
@@ -81,7 +83,47 @@ import Testing
         let h = harness()
         _ = h.resources.userDictionary(for: .enNZ)?.block("you")
         h.type("love ", matchCase: false)
-        #expect(h.state.predictions.isEmpty)
+        #expect(h.state.predictions == ["and", "is", "the"])
+    }
+
+    @Test func commonWordsFillTheRowAfterARareWord() {
+        let h = harness()
+        h.type("the quick browns ", matchCase: false)
+        #expect(h.text == "The quick browns ")
+        #expect(h.state.predictions == ["and", "is", "the"])
+        // The bottom row still shows the word just typed and its corrections.
+        #expect(h.state.suggestionKind == .committedWord)
+        #expect(h.state.suggestions.first == "browns")
+
+        // Never the word just typed, nor a blocked word.
+        let and = harness()
+        and.type("browns and ", matchCase: false)
+        #expect(and.state.predictions == ["is", "the", "to"])
+        let blocked = harness()
+        _ = blocked.resources.userDictionary(for: .enNZ)?.block("is")
+        blocked.type("browns ", matchCase: false)
+        #expect(blocked.state.predictions == ["and", "the", "to"])
+
+        // Nothing after a number or an address, or in sensitive or address fields.
+        let number = harness()
+        number.type("at 3 ", matchCase: false)
+        #expect(number.state.predictions.isEmpty)
+        let address = harness()
+        address.typeAddress("see example.co.nz ", matchCase: false)
+        #expect(address.state.predictions.isEmpty)
+        let password = harness(traits: TextFieldTraits(isSecureEntry: true))
+        password.type("browns ", matchCase: false)
+        #expect(password.state.predictions.isEmpty)
+        let url = harness(traits: TextFieldTraits(keyboardType: .url))
+        url.type("browns ", matchCase: false)
+        #expect(url.state.predictions.isEmpty)
+
+        // Russian has its own.
+        let resources = FixtureResources()
+        resources.nextWordModels[.ruRU] = try! BigramModel(data: BigramWriter.makeData(pairs: [.init(nil, "я", probability: 0.2)], language: .ruRU))
+        let russian = EngineHarness(language: .ruRU, resources: resources)
+        russian.type("привет ", matchCase: false)
+        #expect(russian.state.predictions == ["и", "в", "не"])
     }
 
     @Test func findsThePreviousWord() {

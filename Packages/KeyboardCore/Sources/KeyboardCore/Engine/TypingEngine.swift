@@ -36,6 +36,11 @@ public final class TypingEngine {
     public static let doubleSpaceInterval: TimeInterval = 0.45
     /// Saved learning is written to disk after this many committed words.
     public static let usesPerSave = 10
+    /// After a first swipe up on letters that aren't a word yet, a second swipe up within this
+    /// time adds them.
+    public static let addConfirmationInterval: TimeInterval = 4
+    /// Corrections the user turned down that are remembered, in memory only.
+    static let maxRejectedCorrections = 32
 
     // MARK: Private state
 
@@ -68,6 +73,31 @@ public final class TypingEngine {
     private var missingNextWordModels: Set<KeyboardLanguage> = []
     /// The last predictions worked out (as stored, before capitals), and what they depended on.
     private var predictionCache: (key: PredictionKey, words: [String])?
+    /// A first swipe up asked to add this word; a second one before `until` adds it.
+    private var pendingAdd: PendingAdd?
+    /// Corrections the user undid or swiped away, oldest first. Kept in memory only, never
+    /// saved, and forgotten when the keyboard goes away.
+    private var rejectedCorrections: [RejectedCorrection] = []
+
+    struct PendingAdd {
+        var word: String
+        var language: KeyboardLanguage
+        var until: TimeInterval
+    }
+
+    /// Letters as typed (lowercased) whose correction (lowercased) the user turned down.
+    struct RejectedCorrection: Equatable {
+        var language: KeyboardLanguage
+        var typed: String
+        var correction: String
+    }
+
+    /// The uses `learn` recorded for a committed word, so they can be taken back exactly.
+    struct RecordedUse: Equatable {
+        /// The form counted; two words for a split, each counted `count` times.
+        var form: String
+        var count = 1
+    }
 
     /// What the prediction row depends on.
     private struct PredictionKey: Equatable {
@@ -114,9 +144,12 @@ public final class TypingEngine {
         var selectionLocked = false
         /// The form whose use was recorded when this word was committed, so the use can be taken
         /// back if the word is changed or committed again.
-        var recordedUse: String?
+        var recordedUse: RecordedUse?
         /// Typed by tapping a prediction: chosen on purpose, so backspace doesn't undo it.
         var picked = false
+        /// The user chose the letters as typed over a correction (undoing it, swiping back to
+        /// them or tapping them), so committing them learns them at once.
+        var keptAsTyped = false
 
         var isRaw: Bool { raw != nil }
         var letters: String { parts.map(\.text).joined() }
@@ -243,6 +276,7 @@ public final class TypingEngine {
     // MARK: Pages and languages
 
     public func setPage(_ page: KeyboardPage) {
+        pendingAdd = nil
         self.page = page
         publish()
     }
@@ -300,6 +334,7 @@ public final class TypingEngine {
 
     /// A tap in the letter area: types the nearest letter and updates the suggestions.
     public func tapLetter(at point: CGPoint) {
+        pendingAdd = nil
         guard let key = LayoutGeometry.key(at: point, in: letterFrames), case .character(let c) = key.key.kind else { return }
         lastSpaceTap = nil
         onFeedback?(.keyTap)
@@ -309,6 +344,7 @@ public final class TypingEngine {
 
     /// A character chosen from a long-press (for example "ā" or ".co.nz").
     public func insertAlternate(_ text: String) {
+        pendingAdd = nil
         lastSpaceTap = nil
         if text.count != 1 { fullStop = nil }
         if text.count == 1, let c = text.first, c.isLetter {
@@ -326,6 +362,7 @@ public final class TypingEngine {
 
     /// A non-letter key: punctuation, digits or symbols.
     public func insertCharacter(_ text: String) {
+        pendingAdd = nil
         lastSpaceTap = nil
         onFeedback?(.keyTap)
         defer { publish() }
@@ -349,6 +386,7 @@ public final class TypingEngine {
             w = word ?? w
             w.parts.append(Part(text: text, input: nil))
             w.documentText += text
+            w.keptAsTyped = false
             word = w
             document?.insertText(text)
             refreshSuggestions()
@@ -363,6 +401,7 @@ public final class TypingEngine {
 
     /// Types an emoji, accepting the word in progress first.
     public func insertEmoji(_ emoji: String) {
+        pendingAdd = nil
         lastSpaceTap = nil
         fullStop = nil
         onFeedback?(.keyTap)
@@ -378,6 +417,7 @@ public final class TypingEngine {
     /// Types a saved quick insert (an email address, phone number and so on) exactly as stored,
     /// accepting the word in progress first. No autocorrect or auto-space is applied to it.
     public func insertQuickInsert(_ text: String) {
+        pendingAdd = nil
         guard !text.isEmpty else { return }
         lastSpaceTap = nil
         fullStop = nil
@@ -392,6 +432,7 @@ public final class TypingEngine {
     }
 
     public func space() {
+        pendingAdd = nil
         let now = clock()
         let previousWord = live
         let stop = fullStop
@@ -443,6 +484,7 @@ public final class TypingEngine {
     }
 
     public func returnKey() {
+        pendingAdd = nil
         lastSpaceTap = nil
         fullStop = nil
         onFeedback?(.keyTap)
@@ -458,6 +500,7 @@ public final class TypingEngine {
     /// Backspace: removes the last letter of the word in progress (and re-decodes), otherwise
     /// one character.
     public func backspace() {
+        pendingAdd = nil
         lastSpaceTap = nil
         onFeedback?(.delete)
         defer { publish() }
@@ -483,6 +526,7 @@ public final class TypingEngine {
                 w.documentText = String(w.documentText.dropLast())
                 document?.deleteBackward()
                 w.selectionLocked = false
+                w.keptAsTyped = false
                 word = (w.parts.isEmpty && w.suffix.isEmpty) ? nil : w
                 if word != nil {
                     refreshSuggestions()
@@ -519,23 +563,89 @@ public final class TypingEngine {
     /// one tap from undone ("tge" corrected to "the ", backspace, "tge"), as Fleksy does. The
     /// letters as typed are picked up again with their taps, selected and locked (so a space
     /// keeps them), and the other corrections stay on offer; typing on re-decodes as usual. The
-    /// correction's use is taken back. False if the text shows the letters as typed or the word
-    /// was a tapped prediction, which the user chose on purpose.
+    /// correction's use is taken back, and the correction is remembered as turned down for
+    /// these letters (see `rememberRejection`); committing the letters then learns them at once.
+    /// False if the text shows the letters as typed or the word was a tapped prediction, which
+    /// the user chose on purpose.
     private func revertCorrection(_ w: ActiveWord, committed: String, followedBy tail: String) -> Bool {
         guard !w.isRaw, !w.picked, !w.parts.isEmpty, committed != w.literal,
               replaceBeforeCursor(committed + tail, with: w.literal) else { return false }
         if let used = w.recordedUse { undoUses(used) }
+        rememberRejection(of: w, committed: committed)
         var typed = w
         typed.recordedUse = nil
         typed.documentText = w.literal
         typed.selected = typed.suggestions.firstIndex(of: w.literal) ?? 0
         typed.selectionLocked = true
+        typed.keptAsTyped = true
         word = typed
         live = nil
         livePunctuation = nil
         autoSpace = false
         afterEdit()
         return true
+    }
+
+    /// Remembers that the user turned down `committed` for the letters typed in `w`, so the same
+    /// letters (or nearly the same, with the same best guess) are kept as typed next time, even
+    /// where nothing is learned. Kept in memory only, the latest `maxRejectedCorrections`. Not
+    /// for a change of case only ("i" → "I"), which backspace also undoes on the way to
+    /// deleting the word.
+    private func rememberRejection(of w: ActiveWord, committed: String) {
+        let typed = w.letters.lowercased()
+        let base = w.bases.indices.contains(w.selected) ? w.bases[w.selected] : nil
+        let correction = (base ?? committed).lowercased()
+        guard !typed.isEmpty, correction != typed else { return }
+        let rejection = RejectedCorrection(language: language, typed: typed, correction: correction)
+        rejectedCorrections.removeAll { $0.language == language && $0.typed == typed }
+        rejectedCorrections.append(rejection)
+        if rejectedCorrections.count > Self.maxRejectedCorrections {
+            rejectedCorrections.removeFirst(rejectedCorrections.count - Self.maxRejectedCorrections)
+        }
+    }
+
+    /// Swipe left on a correction the keyboard chose turns it down, as undoing it does. Not for a
+    /// word the user chose (by a swipe, a tap or a prediction).
+    private func rememberDeletedCorrection(_ current: LiveWord) {
+        let w = current.word
+        guard !w.isRaw, !w.picked, !w.selectionLocked, !w.parts.isEmpty, current.committed != w.literal else { return }
+        rememberRejection(of: w, committed: current.committed)
+    }
+
+    /// True if the user turned down a correction for these letters: the same letters (ignoring
+    /// case), or letters one letter different whose best guess is the correction turned down.
+    private func correctionWasRejected(typed letters: String, best: String?) -> Bool {
+        let typed = letters.lowercased()
+        let best = best?.lowercased()
+        return rejectedCorrections.contains { rejection in
+            rejection.language == language
+                && (rejection.typed == typed || (rejection.correction == best && Self.isWithinOneEdit(rejection.typed, typed)))
+        }
+    }
+
+    /// True if `a` and `b` differ by at most one letter added, left out or changed.
+    static func isWithinOneEdit(_ a: String, _ b: String) -> Bool {
+        let x = Array(a), y = Array(b)
+        guard abs(x.count - y.count) <= 1 else { return false }
+        var i = 0, j = 0, edits = 0
+        while i < x.count, j < y.count {
+            if x[i] == y[j] {
+                i += 1
+                j += 1
+                continue
+            }
+            edits += 1
+            if edits > 1 { return false }
+            if x.count > y.count {
+                i += 1
+            } else if x.count < y.count {
+                j += 1
+            } else {
+                i += 1
+                j += 1
+            }
+        }
+        return edits + (x.count - i) + (y.count - j) <= 1
     }
 
     /// Backspace straight after an automatic ". " takes away only the space, so the full stop
@@ -592,6 +702,7 @@ public final class TypingEngine {
     }
 
     public func shiftTapped() {
+        pendingAdd = nil
         let now = clock()
         lastSpaceTap = nil
         onFeedback?(.keyTap)
@@ -611,6 +722,8 @@ public final class TypingEngine {
 
     public func swipe(_ direction: SwipeDirection) {
         lastSpaceTap = nil
+        let armed = pendingAdd
+        pendingAdd = nil
         let stop = fullStop
         fullStop = nil
         let awaiting = wordAwaitingDelete
@@ -621,13 +734,14 @@ public final class TypingEngine {
         case .left:
             if !deleteAwaitingWord(awaiting) && !deleteWordBeforePunctuation() && !deleteWordBeforeFullStop(stop) { deleteWord() }
         case .down: cycle(by: 1)
-        case .up: cycle(by: -1)
+        case .up: cycle(by: -1, armed: armed)
         }
         publish()
     }
 
     /// Picks a suggestion by tapping it in the suggestion bar.
     public func selectSuggestion(at index: Int) {
+        pendingAdd = nil
         lastSpaceTap = nil
         fullStop = nil
         onFeedback?(.keyTap)
@@ -635,6 +749,7 @@ public final class TypingEngine {
         if var w = word, !w.isRaw, w.suggestions.indices.contains(index) {
             w.selected = index
             w.selectionLocked = true
+            w.keptAsTyped = index == 0
             word = w
             commitWord(trailingSpace: true)
             afterEdit()
@@ -652,6 +767,7 @@ public final class TypingEngine {
         guard shown.indices.contains(index),
               let prediction = currentPredictions().first(where: { $0.shown == shown[index] }) else { return }
         lastSpaceTap = nil
+        pendingAdd = nil
         fullStop = nil
         onFeedback?(.keyTap)
         defer { publish() }
@@ -766,6 +882,7 @@ public final class TypingEngine {
     private static let openingCharacters: Set<Character> = ["(", "[", "{", "\"", "'", "\u{201C}", "\u{2018}", "\u{00AB}", "\u{201E}", "-", "\u{2014}", "\u{2013}"]
 
     private func resetWordState() {
+        pendingAdd = nil
         word = nil
         live = nil
         livePunctuation = nil
@@ -801,6 +918,7 @@ public final class TypingEngine {
         w.parts.append(Part(text: text, input: input, autoCapitalised: autoCapitalised, isAlternate: isAlternate))
         w.documentText += text
         w.selectionLocked = false
+        w.keptAsTyped = false
         word = w
         document?.insertText(text)
         refreshSuggestions()
@@ -893,6 +1011,7 @@ public final class TypingEngine {
                 w.suffix += mark
                 w.documentText += mark
                 w.selectionLocked = false
+                w.keptAsTyped = false
                 word = w
                 document?.insertText(mark)
                 refreshSuggestions()
@@ -1026,6 +1145,7 @@ public final class TypingEngine {
               contextEnds(with: awaiting.word.committed) else { return false }
         for _ in 0..<awaiting.word.committed.count { document?.deleteBackward() }
         if let used = awaiting.word.word.recordedUse { undoUses(used) }
+        rememberDeletedCorrection(awaiting.word)
         live = nil
         livePunctuation = nil
         autoSpace = false
@@ -1051,6 +1171,7 @@ public final class TypingEngine {
         // away isn't learned (and made more likely next time).
         if let current = live, contextEnds(with: current.committed + " ") {
             if let used = current.word.recordedUse { undoUses(used) }
+            rememberDeletedCorrection(current)
             if current.committed.contains(" ") {
                 // Two words split from one run of taps go together, as they were typed.
                 for _ in 0..<(current.committed.count + 1) { document?.deleteBackward() }
@@ -1086,12 +1207,12 @@ public final class TypingEngine {
         c.isLetter || c.isNumber || c == "'" || c == "\u{2019}" || c == "-" || c == "_"
     }
 
-    /// Swipe down (+1) or up (-1).
-    private func cycle(by delta: Int) {
+    /// Swipe down (+1) or up (-1). `armed` is an add asked for by the swipe up before, if any.
+    private func cycle(by delta: Int, armed: PendingAdd? = nil) {
         if var w = word {
             guard !w.isRaw, !w.suggestions.isEmpty else { return }
             if delta < 0 && w.selected == 0 {
-                toggleUserWord(w)
+                toggleUserWord(w, armed: armed)
                 return
             }
             let next = (w.selected + delta + w.suggestions.count) % w.suggestions.count
@@ -1100,6 +1221,7 @@ public final class TypingEngine {
                 w.documentText = w.suggestions[next]
                 w.selected = next
                 w.selectionLocked = true
+                w.keptAsTyped = next == 0
                 word = w
             } else {
                 resetWordState()
@@ -1113,7 +1235,7 @@ public final class TypingEngine {
                 return
             }
             if delta < 0 && current.word.selected == 0 {
-                toggleUserWord(current.word)
+                toggleUserWord(current.word, armed: armed)
                 return
             }
             let count = current.word.suggestions.count
@@ -1136,6 +1258,8 @@ public final class TypingEngine {
         }
         var updated = current
         updated.word.selected = index
+        updated.word.selectionLocked = true
+        updated.word.keptAsTyped = index == 0
         updated.word.documentText = text
         updated.word.picked = false
         updated.committed = text
@@ -1157,16 +1281,31 @@ public final class TypingEngine {
     }
 
     /// Swipe up on the letters as typed: add them to the user dictionary, or remove them if the
-    /// user added them before.
-    private func toggleUserWord(_ w: ActiveWord) {
+    /// user added them before. Adding takes two swipes up within `addConfirmationInterval` (the
+    /// first only says so), since a tap that drifts upward can read as a swipe up; removing takes
+    /// one. A word the bundled dictionary already has, and the user didn't add, is left alone.
+    /// `armed` is the add a previous swipe up asked for, if any.
+    private func toggleUserWord(_ w: ActiveWord, armed: PendingAdd?) {
         // Nothing typed in a password, user name, code or card field is ever stored.
         guard !traits.isSensitive, let userDictionary = resources.userDictionary(for: language) else { return }
         let candidate = learnableForm(of: w)
         guard KeyForm.make(candidate, language: language) != nil else { return }
+        let adding = !userDictionary.isAdded(candidate)
+        if adding {
+            if !userDictionary.isBlocked(candidate), let dictionary = decoder(for: language)?.dictionary,
+               !dictionary.entries(matching: candidate, language: language).isEmpty {
+                return
+            }
+            let now = clock()
+            guard let armed, armed.word == candidate, armed.language == language, now <= armed.until else {
+                pendingAdd = PendingAdd(word: candidate, language: language, until: now + Self.addConfirmationInterval)
+                pendingNotice = .swipeUpAgainToAdd(candidate)
+                return
+            }
+        }
         let notice: TypingNotice
         if userDictionary.isInMemory {
             // Without Full Access nothing is written to disk, by design; say so plainly.
-            let adding = !userDictionary.isAdded(candidate)
             _ = adding ? userDictionary.add(candidate) : userDictionary.remove(candidate)
             notice = .wordKeptForNow(candidate, added: adding)
             onFeedback?(adding ? .wordAdded : .wordRemoved)
@@ -1231,33 +1370,50 @@ public final class TypingEngine {
         lastCommitted = w.isRaw ? nil : LiveWord(word: w, committed: final)
     }
 
-    /// Records a use of the committed word and returns the form recorded, or nil if nothing was.
+    /// Records a use of the committed word and returns what was recorded, or nil if nothing was.
     /// A word committed before (picked up again by deleting its space, or changed by a swipe)
     /// has its earlier use taken back first, so one word is never counted twice.
-    private func learn(_ w: ActiveWord) -> String? {
+    ///
+    /// Letters the user kept on purpose that aren't a word yet are given enough uses at once to
+    /// reach `learnedWordMinimumUses`, so they are offered (as typed) from then on ("fleksy"
+    /// after undoing "flesh"). Kept implicitly (no close correction), they need that many uses.
+    private func learn(_ w: ActiveWord) -> RecordedUse? {
         guard let userDictionary = resources.userDictionary(for: language) else { return nil }
-        let base = learnedForm(of: w)
+        var wanted: RecordedUse?
+        if let base = learnedForm(of: w) {
+            wanted = RecordedUse(form: base)
+            // `bases[0]` is set when the letters as typed are already a word the decoder knows.
+            if w.keptAsTyped, w.selected == 0, w.bases.first.flatMap({ $0 }) == nil, !base.contains(" "),
+               let minimum = decoder(for: language)?.tuning.learnedWordMinimumUses {
+                let ownUses = w.recordedUse?.form == base ? w.recordedUse!.count : 0
+                let earlier = (userDictionary.info(for: base)?.uses ?? 0) - ownUses
+                wanted?.count = max(1, minimum - earlier)
+            }
+        }
         if let previous = w.recordedUse {
-            if previous == base { return previous }
+            if previous == wanted { return previous }
             undoUses(previous)
         }
-        guard let base else { return nil }
+        guard let wanted else { return nil }
         // Two words split from one run of taps are counted as two uses, one of each word.
-        for part in base.split(separator: " ") {
-            userDictionary.recordUse(String(part))
+        for part in wanted.form.split(separator: " ") {
+            userDictionary.recordUse(String(part), count: wanted.count)
             usesSinceSave += 1
         }
         if usesSinceSave >= Self.usesPerSave {
             userDictionary.save()
             usesSinceSave = 0
         }
-        return base
+        return wanted
     }
 
     /// The form of a committed word to count, or nil if it mustn't be learned. Never learns from
     /// address, web-search, password, user name, code, card, autocorrect-off, name or phone fields.
+    /// A correction the keyboard chose that the user didn't pick isn't counted either: a wrong
+    /// one the user doesn't notice ("humps") would otherwise make itself likelier each time.
     private func learnedForm(of w: ActiveWord) -> String? {
         guard settings.learnNewWords, traits.allowsLearning, !w.isRaw else { return nil }
+        if w.selected != 0, !w.selectionLocked, !w.picked { return nil }
         let base: String
         if w.bases.indices.contains(w.selected), let stored = w.bases[w.selected] {
             base = stored
@@ -1268,10 +1424,10 @@ public final class TypingEngine {
         return !parts.isEmpty && parts.allSatisfy({ KeyForm.make(String($0), language: language) != nil }) ? base : nil
     }
 
-    /// Takes back a use recorded by `learn` (both words of a split).
-    private func undoUses(_ form: String) {
+    /// Takes back the uses recorded by `learn` (both words of a split).
+    private func undoUses(_ used: RecordedUse) {
         guard let userDictionary = resources.userDictionary(for: language) else { return }
-        for part in form.split(separator: " ") { userDictionary.undoUse(String(part)) }
+        for part in used.form.split(separator: " ") { userDictionary.undoUse(String(part), count: used.count) }
     }
 
     /// Turns a committed word back into a word in progress (after its space is deleted).
@@ -1281,7 +1437,9 @@ public final class TypingEngine {
             // stays in the text and stays counted; the second's use moves to the word picked up.
             let second = String(current.committed[current.committed.index(after: space)...])
             var single = ActiveWord()
-            single.recordedUse = current.word.recordedUse?.split(separator: " ").last.map(String.init)
+            single.recordedUse = current.word.recordedUse.flatMap { used in
+                used.form.split(separator: " ").last.map { RecordedUse(form: String($0), count: used.count) }
+            }
             return reactivated(LiveWord(word: single, committed: second))
         }
         var w = current.word
@@ -1354,11 +1512,14 @@ public final class TypingEngine {
             let budget = Self.correctionBudget(forTaps: inputs.count)
             let withinBudget = candidates.filter { $0.typingCost <= budget }
             candidates = withinBudget + candidates.filter { $0.typingCost > budget }
+            // A correction the user undid or swiped away for these letters isn't chosen again;
+            // it stays one swipe down.
+            let rejected = correctionWasRejected(typed: w.letters, best: withinBudget.first?.word)
             let letterParts = w.parts.filter { $0.input != nil }
             let allCaps = letterParts.count >= 2 && letterParts.allSatisfy { $0.text != $0.text.lowercased() }
             let firstCap = letterParts.first.map { $0.text != $0.text.lowercased() } ?? false
             for (rank, candidate) in candidates.enumerated() {
-                let chosen = rank == 0 && !withinBudget.isEmpty
+                let chosen = rank == 0 && !withinBudget.isEmpty && !rejected
                 let shown = Self.applyCase(candidate.word, allCaps: allCaps, firstCapital: firstCap) + w.suffix
                 if chosen { bestIndex = shown == literal ? 0 : nil }
                 if let existing = suggestions.firstIndex(of: shown) {
@@ -1663,6 +1824,15 @@ public final class TypingEngine {
     /// Completions scoring under this fraction of the best one aren't shown.
     static let weakPredictionFraction = 0.7
 
+    /// Common words that fill the prediction row after a word with few or no known next words,
+    /// in order.
+    static func fallbackPredictions(for language: KeyboardLanguage) -> [String] {
+        switch language {
+        case .enNZ: ["and", "is", "the", "to", "in", "I"]
+        case .ruRU: ["и", "в", "не", "на", "что"]
+        }
+    }
+
     /// The best words for `key`, as stored, best first.
     private func predictedWords(for key: PredictionKey, model: BigramModel) -> [String] {
         let user = resources.userDictionary(for: language)
@@ -1673,6 +1843,15 @@ public final class TypingEngine {
             for prediction in model.predictions(after: key.previous, limit: Self.maxPredictions * 3) where allowed(prediction.word) {
                 if !result.contains(prediction.word) { result.append(prediction.word) }
                 if result.count == Self.maxPredictions { break }
+            }
+            // After a word the pair data knows little or nothing about (a rare word or one it
+            // lacks, "browns"), the empty slots get common words rather than staying blank.
+            if let previous = key.previous {
+                for word in Self.fallbackPredictions(for: key.language) where result.count < Self.maxPredictions {
+                    guard word.lowercased() != previous, allowed(word),
+                          !result.contains(where: { $0.lowercased() == word.lowercased() }) else { continue }
+                    result.append(word)
+                }
             }
             return result
         }

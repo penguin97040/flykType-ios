@@ -80,6 +80,10 @@ import Testing
         if h.state.selectedIndex != 0 { h.engine.swipe(.up) }
         #expect(h.state.selectedIndex == 0)
         #expect(h.text == "kia ora ponga")
+        // The first swipe up only asks for a second; the second adds the word.
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
+        #expect(h.resources.userDictionary(for: .enNZ)?.isAdded("ponga") == false)
         h.engine.swipe(.up)
         #expect(h.notices.last == .wordAdded("ponga"))
         #expect(h.feedback.contains(.wordAdded))
@@ -92,7 +96,7 @@ import Testing
         h.type("ponga ")
         #expect(h.text == "kia ora ponga ponga ")
 
-        // Swiping up on the live word's literal removes it again.
+        // Swiping up on the live word's literal removes it again, with one swipe.
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
         h.engine.swipe(.up)
         #expect(h.notices.last == .wordRemoved("ponga"))
@@ -104,6 +108,8 @@ import Testing
         h.type("ponga", matchCase: false)
         #expect(h.text.hasPrefix("P"))
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
         h.engine.swipe(.up)
         #expect(h.notices.last == .wordAdded("ponga"))
     }
@@ -136,17 +142,18 @@ import Testing
         let user = try #require(h.resources.userDictionary(for: .enNZ))
         h.type("tge ")
         #expect(h.text == "so the ")
-        #expect(user.info(for: "the")?.uses == 1)
+        // Chosen by the keyboard, not the user, so not counted.
+        #expect(user.info(for: "the") == nil)
         h.engine.backspace()
         #expect(h.text == "so tge")
         #expect(h.state.suggestionKind == .word)
         #expect(h.state.suggestions.contains("the"))
         #expect(h.state.selectedIndex.map { h.state.suggestions[$0] } == "tge")
-        // The correction's use is taken back.
         #expect(user.info(for: "the") == nil)
-        // A space keeps the letters as typed.
+        // A space keeps the letters as typed, and learns them at once.
         h.engine.space()
         #expect(h.text == "so tge ")
+        #expect(user.info(for: "tge")?.uses == DecoderTuning().learnedWordMinimumUses)
     }
 
     @Test func swipeDownAfterTheRevertedWordStillOffersTheCorrections() {
@@ -239,7 +246,9 @@ import Testing
 
     @Test func learningRecordsCommittedWords() {
         let h = EngineHarness(text: "so ")
-        h.type("tge the ")
+        // The "the" the keyboard chose for "tge" isn't counted; the two typed are.
+        h.type("the tge the ")
+        #expect(h.text == "so the the the ")
         #expect(h.resources.userDictionary(for: .enNZ)?.info(for: "the")?.uses == 2)
         h.engine.flush()
         #expect(UserDictionary(folder: h.resources.folder, language: .enNZ).info(for: "the")?.uses == 2)
@@ -349,7 +358,8 @@ import Testing
         let h = EngineHarness(text: "so ")
         h.type("tge ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
-        #expect(user.info(for: "the")?.uses == 1)
+        // The keyboard's choice isn't counted; one the user swipes to is.
+        #expect(user.info(for: "the") == nil)
         let third = h.state.suggestions[2]
         h.engine.swipe(.down)
         #expect(h.text == "so \(third) ")
@@ -406,6 +416,7 @@ import Testing
         h.type("ponga")
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
         h.engine.swipe(.up)
+        h.engine.swipe(.up)
         #expect(h.notices.last == .wordSaveFailed("ponga"))
         #expect(!h.notices.contains(.wordAdded("ponga")))
         #expect(!h.feedback.contains(.wordAdded))
@@ -422,6 +433,8 @@ import Testing
         let h = EngineHarness(text: "kia ora ", resources: FixtureResources(inMemory: true))
         h.type("ponga")
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
         h.engine.swipe(.up)
         #expect(h.notices.last == .wordKeptForNow("ponga", added: true))
         #expect(!h.notices.contains(.wordSaveFailed("ponga")))
@@ -731,7 +744,7 @@ import Testing
     @Test func swipeLeftAfterTheFullStopDeletesTheMarkFirstThenTheWordAndItsUse() throws {
         let h = EngineHarness(text: "so ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
-        h.type("tge.")
+        h.type("the.")
         #expect(h.text == "so the. ")
         #expect(user.info(for: "the")?.uses == 1)
         h.engine.swipe(.left)
@@ -765,7 +778,7 @@ import Testing
     @Test func typingAfterTheMarkSwipeMakesTheNextSwipeAnOrdinaryWordDelete() throws {
         let h = EngineHarness(text: "so ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
-        h.type("tge.")
+        h.type("the.")
         h.engine.swipe(.left)
         #expect(h.text == "so the")
         h.type("x")
@@ -1396,5 +1409,268 @@ import Testing
         #expect(h.state.selectedIndex == 0)
         h.engine.space()
         #expect(h.text == "so yjod ")
+    }
+}
+
+/// Corrections the user turns down aren't chosen again, words kept on purpose are learned at
+/// once, and swipe up needs a second swipe to add a word.
+@MainActor
+@Suite struct RetypingAndLearningTests {
+    /// "flesh" is a dictionary word here, and "fleksy" isn't.
+    private static let extra: [KeyboardLanguage: [DictionaryWriter.Word]] = [.enNZ: [DictionaryWriter.Word("flesh", frequency: 200)]]
+
+    /// Like a real host: it shares only the sentence before the cursor and reports every change.
+    private func hostLike(_ text: String, resources: FixtureResources = FixtureResources(extra: extra)) -> EngineHarness {
+        let h = EngineHarness(text: text, resources: resources)
+        h.engine.setDocument(SentenceContextDocument(h.document))
+        return h
+    }
+
+    /// The last tap lands a little towards "h", so "flesh" is close enough to be chosen.
+    private static func fleksyOffsets() -> [CGVector] {
+        let p = SpatialDecoderTests.pitch(Fixtures.frames(.enNZ))
+        return [.zero, .zero, .zero, .zero, .zero, CGVector(dx: p.width / 4, dy: p.height * 0.4)]
+    }
+
+    private func tapFleksy(_ h: EngineHarness) {
+        let offsets = Self.fleksyOffsets()
+        for (i, c) in "fleksy".enumerated() {
+            h.tap(String(c), offsets: [offsets[i]])
+            h.engine.documentDidChange()
+        }
+    }
+
+    private func notifying(_ h: EngineHarness, _ action: () -> Void) {
+        action()
+        h.engine.documentDidChange()
+    }
+
+    @Test func aCorrectionSwipedAwayIsntChosenAgainForTheSameTaps() {
+        let h = hostLike("so ")
+        tapFleksy(h)
+        notifying(h) { h.engine.space() }
+        #expect(h.text == "so flesh ")
+        notifying(h) { h.engine.swipe(.left) }
+        #expect(h.text == "so ")
+        tapFleksy(h)
+        #expect(h.state.selectedIndex == 0)
+        #expect(h.state.suggestions.contains("flesh"))
+        notifying(h) { h.engine.space() }
+        #expect(h.text == "so fleksy ")
+        // Other words are still corrected.
+        h.typeNotifying("tge ")
+        #expect(h.text == "so fleksy the ")
+    }
+
+    @Test func nearlyTheSameLettersWithTheSameGuessAreKeptToo() {
+        let h = hostLike("so ")
+        h.typeNotifying("tge ")
+        #expect(h.text == "so the ")
+        h.backspaceNotifying()
+        h.typeNotifying(". ")
+        // One letter different, and still "the" is the best guess: kept as typed.
+        h.typeNotifying("tgw ")
+        #expect(h.text.hasSuffix(" tgw "))
+        // Where nothing was turned down, it is corrected.
+        let other = hostLike("so ")
+        other.typeNotifying("tgw ")
+        #expect(other.text == "so the ")
+        #expect(TypingEngine.isWithinOneEdit("tge", "tgw"))
+        #expect(TypingEngine.isWithinOneEdit("fleksy", "flesy"))
+        #expect(TypingEngine.isWithinOneEdit("flesy", "fleksy"))
+        #expect(!TypingEngine.isWithinOneEdit("fleksy", "flesh"))
+    }
+
+    @Test func aChangeOfCaseUndoneOnTheWayToDeletingIsntRemembered() {
+        let h = EngineHarness(text: "so ")
+        h.type("i ")
+        #expect(h.text == "so I ")
+        h.engine.backspace()
+        #expect(h.text == "so i")
+        h.engine.backspace()
+        h.type("i ")
+        #expect(h.text == "so I ")
+    }
+
+    @Test func undoingACorrectionLearnsTheLettersAtOnce() throws {
+        let resources = FixtureResources(extra: Self.extra)
+        let h = hostLike("so ", resources: resources)
+        let user = try #require(resources.userDictionary(for: .enNZ))
+        tapFleksy(h)
+        notifying(h) { h.engine.space() }
+        #expect(h.text == "so flesh ")
+        #expect(user.info(for: "flesh") == nil)
+        h.backspaceNotifying()
+        #expect(h.text == "so fleksy")
+        h.typeNotifying(". ")
+        #expect(h.text == "so fleksy. ")
+        #expect(user.info(for: "fleksy")?.uses == DecoderTuning().learnedWordMinimumUses)
+
+        // From then on the same taps spell it exactly.
+        h.engine.flush()
+        let decoder = SpatialDecoder(dictionary: try #require(resources.dictionaries[.enNZ]), language: .enNZ)
+        decoder.applyUserDictionary(user.snapshot)
+        let frames = Fixtures.frames(.enNZ)
+        let best = decoder.decode(SpatialDecoderTests.taps("fleksy", frames: frames, offsets: Self.fleksyOffsets()), keyFrames: frames).first
+        #expect(best?.word == "fleksy")
+        #expect(best?.isExactMatch == true)
+
+        // A new keyboard (nothing remembered in memory) keeps it from what was learned.
+        let fresh = hostLike("so ", resources: FixtureResources(extra: Self.extra, folder: resources.folder))
+        tapFleksy(fresh)
+        #expect(fresh.state.selectedIndex.map { fresh.state.suggestions[$0] } == "fleksy")
+
+        // The uses are taken back exactly, as any use is: picked up again and deleted.
+        h.backspaceNotifying()
+        h.backspaceNotifying()
+        #expect(h.text == "so fleksy")
+        notifying(h) { h.engine.swipe(.left) }
+        #expect(h.text == "so ")
+        #expect(user.info(for: "fleksy") == nil)
+    }
+
+    @Test func swipingBackToTheLettersLearnsThemAtOnce() throws {
+        let h = EngineHarness(text: "so ", resources: FixtureResources(extra: Self.extra))
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        tapFleksy(h)
+        h.engine.swipe(.right)
+        #expect(h.text == "so flesh ")
+        h.engine.swipe(.up)
+        #expect(h.text == "so fleksy ")
+        #expect(user.info(for: "fleksy")?.uses == DecoderTuning().learnedWordMinimumUses)
+        #expect(user.info(for: "flesh") == nil)
+        // Swiping on to the correction moves the uses back exactly.
+        h.engine.swipe(.down)
+        #expect(h.text == "so flesh ")
+        #expect(user.info(for: "fleksy") == nil)
+        #expect(user.info(for: "flesh")?.uses == 1)
+    }
+
+    @Test func lettersKeptWithoutAskingNeedThreeUses() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("zxcvb zxcvb ")
+        #expect(user.info(for: "zxcvb")?.uses == 2)
+        h.type("zxcvb ")
+        #expect(user.info(for: "zxcvb")?.uses == 3)
+    }
+
+    @Test func aCorrectionTheKeyboardChoseRecordsNoUse() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("tge thisis ")
+        #expect(h.text == "so the this is ")
+        #expect(user.info(for: "the") == nil)
+        #expect(user.info(for: "this") == nil)
+        #expect(user.info(for: "is") == nil)
+        // Chosen by the user (a swipe down then back, or a tap), it counts.
+        h.type("tge")
+        h.engine.swipe(.down)
+        h.engine.swipe(.up)
+        h.engine.space()
+        #expect(h.text == "so the this is the ")
+        #expect(user.info(for: "the")?.uses == 1)
+        h.type("tge")
+        h.engine.selectSuggestion(at: 1)
+        #expect(user.info(for: "the")?.uses == 2)
+        // Words typed exactly still count.
+        h.type("help ")
+        #expect(user.info(for: "help")?.uses == 1)
+    }
+
+    @Test func nothingIsLearnedFromAKeepWhereLearningIsOff() {
+        var settings = KeyboardSettings()
+        settings.learnNewWords = false
+        let off = EngineHarness(text: "so ", settings: settings)
+        off.type("tge ")
+        off.engine.backspace()
+        off.engine.space()
+        #expect(off.text == "so tge ")
+        #expect(off.resources.userDictionary(for: .enNZ)?.items().isEmpty == true)
+        // The correction is still not chosen again for now.
+        off.type("tge ")
+        #expect(off.text == "so tge tge ")
+
+        let literal = EngineHarness(text: "", traits: TextFieldTraits(keyboardType: .webSearch))
+        literal.type("tge ")
+        literal.engine.backspace()
+        literal.engine.space()
+        #expect(literal.resources.userDictionary(for: .enNZ)?.items().isEmpty == true)
+    }
+
+    @Test func swipeUpOnADictionaryWordDoesNothing() throws {
+        let h = EngineHarness(text: "the quick ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("brown")
+        #expect(h.state.selectedIndex == 0)
+        h.engine.swipe(.up)
+        h.engine.swipe(.up)
+        #expect(h.notices.isEmpty)
+        #expect(!user.isAdded("brown"))
+        #expect(!h.feedback.contains(.wordAdded))
+        #expect(h.text == "the quick brown")
+        // Nor on the word just committed.
+        h.engine.space()
+        h.engine.swipe(.up)
+        h.engine.swipe(.up)
+        #expect(h.notices.isEmpty)
+        #expect(!user.isAdded("brown"))
+        // A word the user did add is still removed with one swipe.
+        user.add("ponga")
+        h.engine.reloadUserDictionaries()
+        h.type("ponga")
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .wordRemoved("ponga"))
+        #expect(!user.isAdded("ponga"))
+    }
+
+    @Test func addingNeedsASecondSwipeUpWithinFourSeconds() throws {
+        let h = EngineHarness(text: "kia ora ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        #expect(TypingEngine.addConfirmationInterval == 4)
+        h.type("ponga")
+        // The fixture corrects it; swipe up first goes back to the letters as typed.
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        #expect(h.notices.isEmpty)
+        h.engine.swipe(.up)
+        #expect(h.notices == [.swipeUpAgainToAdd("ponga")])
+        #expect(!user.isAdded("ponga"))
+
+        // Too late: the second swipe only asks again.
+        h.clock.now += 5
+        h.engine.swipe(.up)
+        #expect(h.notices == [.swipeUpAgainToAdd("ponga"), .swipeUpAgainToAdd("ponga")])
+        #expect(!user.isAdded("ponga"))
+
+        // Any other input in between cancels it.
+        h.engine.backspace()
+        h.type("a")
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        let asked = h.notices.count
+        h.engine.swipe(.up)
+        #expect(h.notices.count == asked + 1)
+        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
+        #expect(!user.isAdded("ponga"))
+        h.engine.shiftTapped()
+        h.engine.shiftTapped()
+        h.engine.swipe(.up)
+        #expect(h.notices.count == asked + 2)
+        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
+        #expect(!user.isAdded("ponga"))
+
+        // In time, it adds.
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .wordAdded("ponga"))
+        #expect(user.isAdded("ponga"))
+
+        // The same for the word just committed.
+        let live = EngineHarness(text: "kia ora ")
+        live.type("ponga ")
+        while live.state.selectedIndex != 0 { live.engine.swipe(.up) }
+        live.engine.swipe(.up)
+        #expect(live.notices.last == .swipeUpAgainToAdd("ponga"))
+        live.engine.swipe(.up)
+        #expect(live.notices.last == .wordAdded("ponga"))
+        #expect(live.text == "kia ora ponga ")
     }
 }

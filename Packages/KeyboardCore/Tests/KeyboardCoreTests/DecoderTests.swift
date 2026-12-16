@@ -123,10 +123,36 @@ import Testing
         #expect(after.first == "tsp")
     }
 
+    @Test func useLiftsAWordAtMostToAnAddedWordsLevel() throws {
+        let dictionary = Fixtures.dictionary(.enNZ, extra: [DictionaryWriter.Word("zonk", frequency: 150)])
+        let decoder = SpatialDecoder(dictionary: dictionary, language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        let user = UserDictionary(folder: Fixtures.temporaryFolder(), language: .enNZ)
+        func score(_ word: String) throws -> Double {
+            decoder.applyUserDictionary(user.snapshot)
+            return try #require(decoder.decode(Self.taps(word, frames: frames), keyFrames: frames).first { $0.word == word }).score
+        }
+        // A common word gains nothing from use, however often.
+        let know = try #require(dictionary.entries(matching: "know", language: .enNZ).first)
+        #expect(know.frequency >= decoder.tuning.userAddedFrequency)
+        let knowBefore = try score("know")
+        for _ in 0..<50 { user.recordUse("know") }
+        #expect(try score("know") == knowBefore)
+        // A rarer one gains up to the frequency of an added word, and no more.
+        let zonkBefore = try score("zonk")
+        for _ in 0..<50 { user.recordUse("zonk") }
+        let gain = try score("zonk") - zonkBefore
+        #expect(abs(gain - decoder.tuning.frequencyWeight * Double(200 - 150)) < 0.001)
+        #expect(Float(gain) < SpatialDecoder.useBoost(50))
+    }
+
     @Test func learnedWordsNeedRepeatedUse() {
         let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
         let frames = Fixtures.frames(.enNZ)
         let user = UserDictionary(folder: Fixtures.temporaryFolder(), language: .enNZ)
+        #expect(decoder.tuning.learnedWordMinimumUses == 3)
+        // Typed twice isn't enough: junk typed twice isn't learned.
+        user.recordUse("zxcv")
         user.recordUse("zxcv")
         decoder.applyUserDictionary(user.snapshot)
         #expect(!decoder.decode(Self.taps("zxcv", frames: frames), keyFrames: frames).map(\.word).contains("zxcv"))
