@@ -31,6 +31,9 @@ FLAG_NZ = 4
 MAX_KEY_LENGTH = 30          # keys longer than this are not useful for tapping
 
 EN_LETTERS = set("abcdefghijklmnopqrstuvwxyz")
+# Letters that make a lowercase English entry look like a word rather than an
+# abbreviation ("ltd", "mph"); see clean_english.
+EN_VOWELS = set("aeiouy")
 RU_LAYOUT = set("йцукенгшщзхфывапролджэячсмитьбю")
 RU_SINGLE_WORDS = {"а", "я", "и", "в", "с", "к", "у", "о"}
 EN_SINGLE_WORDS = {"a", "i"}
@@ -52,6 +55,11 @@ RU_YO_TWIN_DEMOTION = 10
 # A capitalised entry that has a lowercase twin shares the corpus count of the
 # lowercase word, so it is pushed down on the log scale (about one tenth).
 CAPITAL_TWIN_PENALTY = 34
+# In English the twin ("Will", "Good", "May") is pushed further down (about one
+# hundredth): the lowercase word is nearly always what was meant, and the keyboard
+# capitalises it when the user types a capital. The twin is kept for proper nouns
+# ("English", "God", "Japan"), which the word-pair builder writes capitalised.
+EN_CAPITAL_TWIN_PENALTY = 68
 
 # The English frequency list was tokenised at apostrophes ("don't" became "don" and
 # "'t"), so contraction counts are estimated from the pieces. Each ending's total
@@ -185,6 +193,19 @@ def read_pairs(path):
     return pairs
 
 
+def read_keep(path):
+    """Reads '<form>' or '<form> <frequency floor>' lines: {form: floor or None}."""
+    keep = {}
+    for line in open(path, encoding="utf-8"):
+        parts = line.split("#")[0].split()
+        if not parts:
+            continue
+        if len(parts) > 2 or (len(parts) == 2 and not parts[1].isdigit()):
+            raise SystemExit(f"{path}: bad line {line.strip()!r}")
+        keep[parts[0].replace("’", "'")] = int(parts[1]) if len(parts) == 2 else None
+    return keep
+
+
 def read_words(path):
     words = []
     for line in open(path, encoding="utf-8"):
@@ -287,6 +308,45 @@ def estimate_contractions(freq):
     return counts
 
 
+def clean_english(forms, keep, supplement):
+    """Drops two-letter junk, vowel-less abbreviations and all-capitals twins.
+
+    `forms` are the word-list forms, `keep` the forms en-NZ-keep.txt protects and
+    `supplement` the NZ supplement's forms (never dropped here, but they count as
+    twins: "KIA" goes because the supplement has "kia"). Returns (kept forms,
+    {rule: number dropped})."""
+    dropped = {"two-letter": 0, "no vowel": 0, "capital twin": 0}
+    words = set()
+    for form in forms:
+        if form in keep:
+            words.add(form)
+            continue
+        key = key_en(form)
+        if len(key) == 2:
+            # Abbreviations, symbols and letter names: only listed ones are words.
+            dropped["two-letter"] += 1
+        elif form == form.lower() and not set(key) & EN_VOWELS:
+            dropped["no vowel"] += 1
+        else:
+            words.add(form)
+
+    # Forms that differ only in capitals. The engine matches the case the user
+    # typed, so "NOW" or "NeWS" next to "now" or "news" ("MIA" next to "Mia") is
+    # never shown and only takes candidate slots. A twin with just its first letter
+    # capitalised stays, ranked well below (EN_CAPITAL_TWIN_PENALTY), because it is
+    # often a proper noun ("English", "God").
+    other_case = {f.lower() for f in words | supplement
+                  if f == f.lower() or (f[0].isupper() and f[1:] == f[1:].lower())}
+    kept = set()
+    for form in words:
+        first_only = form[0].isupper() and form[1:] == form[1:].lower()
+        if form != form.lower() and not first_only and form not in keep and form.lower() in other_case:
+            dropped["capital twin"] += 1
+            continue
+        kept.add(form)
+    return kept, dropped
+
+
 def build_english(cache, data):
     freq = read_counts(cache / "freq-en" / "en_full.txt")
     max_count = max(freq.values())
@@ -350,22 +410,32 @@ def build_english(cache, data):
             continue
         kept.add(form)
 
+    supplement = [(display.replace("’", "'"), frequency)
+                  for display, frequency in read_pairs(data / "en-NZ-extra.txt")]
+    keep = read_keep(data / "en-NZ-keep.txt")
+    for form in keep:
+        if not english_display_ok(form):
+            raise SystemExit(f"en-NZ-keep.txt: {form!r} is not a valid entry")
+    kept, dropped = clean_english(kept | set(keep), keep, {d for d, _ in supplement})
+    print("  dropped: " + ", ".join(f"{rule} {number}" for rule, number in dropped.items()))
+
     lower_set = {f for f in kept if f == f.lower()}
     entries = {}
     for display in kept:
         count = count_of(display)
         frequency = scale_frequency(count, max_count) if count else 1
+        if keep.get(display):
+            frequency = max(frequency, keep[display])
         flags = 0
         if display != display.lower():
             flags |= FLAG_CAPITAL
             if display.lower() in lower_set and count:
-                frequency = max(1, frequency - CAPITAL_TWIN_PENALTY)
+                frequency = max(1, frequency - EN_CAPITAL_TWIN_PENALTY)
         entries[display] = [display, key_en(display), frequency, flags]
 
     # NZ supplement.
     nz_count = 0
-    for display, frequency in read_pairs(data / "en-NZ-extra.txt"):
-        display = display.replace("’", "'")
+    for display, frequency in supplement:
         if not english_display_ok(display):
             print(f"  skipped NZ extra (not valid): {display!r}")
             continue

@@ -111,7 +111,7 @@ Sorted index: wordCount × u32 entry numbers, ordered by key-form bytes then fre
 String pool: UTF-8 bytes.
 ```
 
-Several entries may share a key form (`dont` → "dont", "don't"; `maori` → "Māori"). Frequency for a given word is the number of times in a large corpus mapped to `round(255 × log(count) / log(maxCount))`, minimum 1.
+Several entries may share a key form (`dont` → "dont", "don't"; `maori` → "Māori"). Frequency for a given word is the number of times in a large corpus mapped to `round(255 × log(count) / log(maxCount))`, minimum 1. The corpus is lowercased, so a capitalised twin of a lowercase word is ranked lower (about a hundredth as high in English, a tenth in Russian). The en-NZ build also drops two-letter abbreviations and symbols, lowercase forms with no vowel and all-capitals twins, apart from a listed few (`Tools/SOURCES.md` has the rules).
 
 ### Word-pair file (`.fkb`, little-endian, version 1)
 

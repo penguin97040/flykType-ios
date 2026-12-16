@@ -1,0 +1,132 @@
+# Forms the en-NZ clean-up keeps (written for flykType). See "How the dictionaries
+# are built" in Tools/SOURCES.md for the rules in Tools/build_dictionaries.py:
+#
+#   - an entry whose tapped letters are exactly two ("in", "I'm", "Mr") is dropped
+#     unless it is listed here, because the word lists hold hundreds of two-letter
+#     abbreviations, symbols and letter names ("dd", "th", "Lt", "In") that the
+#     subtitle counts rank as highly as real words;
+#   - a lowercase entry with no vowel (a, e, i, o, u or y) is dropped unless it is
+#     listed here ("ltd", "mph", "std");
+#   - an all-capitals or mixed-case entry is dropped when the same word exists in
+#     lowercase or with only its first letter capitalised ("NOW" next to "now",
+#     "MIA" next to "Mia"), unless it is listed here. The keyboard already
+#     capitalises a word the way it was typed, so these twins only crowd out other
+#     suggestions. First-letter capitals ("Will", "English") stay, ranked well
+#     below their lowercase twin.
+#
+# Every form listed here is in the dictionary: one the word lists lack is added and
+# ranked by its corpus count. An optional number after the form (0-255, the
+# dictionary's frequency scale) is a floor for its frequency. Exact display forms,
+# one per line. The NZ supplement (en-NZ-extra.txt) is never touched by the rules.
+
+# --- Two-letter words ---
+ad
+ah
+am
+an
+as
+at
+aw
+be
+bi
+by
+do
+eh
+er
+ex
+go
+ha
+he
+hi
+# A short "hmm"; well used in the corpus (about 21,000 times).
+hm
+if
+in
+is
+it
+km
+kg
+cm
+ma
+me
+ml
+# Agreement or thinking ("mm, sounds good"), and millimetres.
+mm
+# "Wait a mo"; also a moustache (Movember).
+mo
+my
+no
+of
+oh
+oi
+on
+# "Op shop".
+op
+or
+ow
+ox
+pa
+pi
+pm
+so
+ta
+to
+uh
+um
+up
+us
+vs
+we
+# Kisses at the end of a message.
+xx
+ya
+yo
+I'm
+I'd
+Mr
+Ms
+Dr
+St
+Mt
+Rd
+Oz
+AI
+CD
+CV
+DJ
+EU
+GP
+HQ
+ID
+IQ
+MP
+NZ
+OK
+PC
+PE
+PM
+PS
+TV
+UK
+UN
+US
+UV
+
+# --- Words without a vowel ---
+hmm
+shh
+brr
+psst
+nth
+xxx
+
+# --- All-capitals forms kept next to a twin ---
+AIDS
+PIN
+GPS
+SOS
+
+# --- Texting words written in lowercase ---
+# The word lists only have "LOL"; subtitles rarely write it, so its corpus count
+# (953) undersells how often it is typed. The floor puts it level with "nah".
+lol 150
