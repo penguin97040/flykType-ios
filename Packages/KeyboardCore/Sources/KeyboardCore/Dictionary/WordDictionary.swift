@@ -235,17 +235,46 @@ public final class WordDictionary: @unchecked Sendable {
         !entryIndices(forKeyForm: keyForm).isEmpty
     }
 
-    func entryIndices(forKeyForm keyForm: String) -> [Int] {
-        let target = Array(keyForm.utf8)
-        // Lower bound in the sorted index.
+    /// The most frequent entries whose key form starts with `prefix` and is longer than it, most
+    /// frequent first, skipping entries with any of `excluding`. Looks at no more than
+    /// `scanLimit` entries, so a very short prefix stays quick.
+    public func completions(ofKeyPrefix prefix: String, limit: Int, excluding: Flags = [], scanLimit: Int = 20_000) -> [Entry] {
+        let target = Array(prefix.utf8)
+        guard !target.isEmpty, limit > 0 else { return [] }
+        var position = lowerBound(target)
+        var best: [(index: Int, frequency: UInt8)] = []
+        var scanned = 0
+        while position < wordCount, scanned < scanLimit {
+            let index = sortedEntry(position)
+            let bytes = keyBytes(at: index)
+            guard bytes.count >= target.count, zip(bytes, target).allSatisfy({ $0 == $1 }) else { break }
+            position += 1
+            scanned += 1
+            guard bytes.count > target.count, flags(at: index).isDisjoint(with: excluding) else { continue }
+            let frequency = frequency(at: index)
+            if best.count == limit, let last = best.last, last.frequency >= frequency { continue }
+            let insertAt = best.firstIndex { $0.frequency < frequency } ?? best.count
+            best.insert((index, frequency), at: insertAt)
+            if best.count > limit { best.removeLast() }
+        }
+        return best.map { entry(at: $0.index) }
+    }
+
+    /// The first position in the sorted index whose key form is not less than `target`.
+    private func lowerBound(_ target: [UInt8]) -> Int {
         var low = 0
         var high = wordCount
         while low < high {
             let mid = (low + high) / 2
             if compare(sortedEntry(mid), target) < 0 { low = mid + 1 } else { high = mid }
         }
+        return low
+    }
+
+    func entryIndices(forKeyForm keyForm: String) -> [Int] {
+        let target = Array(keyForm.utf8)
         var result: [Int] = []
-        var position = low
+        var position = lowerBound(target)
         while position < wordCount {
             let index = sortedEntry(position)
             guard compare(index, target) == 0 else { break }

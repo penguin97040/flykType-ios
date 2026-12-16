@@ -22,6 +22,19 @@ public enum KeyStyle: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// How strong the keyboard's haptic feedback is. Off means none at all.
+public enum HapticStrength: String, Codable, CaseIterable, Sendable {
+    case off, light, normal
+
+    public var displayName: String {
+        switch self {
+        case .off: "Off"
+        case .light: "Light"
+        case .normal: "Normal"
+        }
+    }
+}
+
 /// Named key sizes offered above the key size slider. They are values of `keyScale`, not a
 /// setting of their own: a scale between them is simply a custom size.
 public enum KeySizePreset: String, CaseIterable, Sendable, Identifiable {
@@ -77,7 +90,7 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
     public var autoCapitalise = true
     /// Double-tap the space bar to type ". ".
     public var doubleSpaceFullStop = true
-    public var hapticFeedback = true
+    public var haptics: HapticStrength = .normal
     public var keyClickSound = false
     /// Shows the enlarged letter above the finger on key press.
     public var keyPopups = true
@@ -102,7 +115,7 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case enabledLanguages, currentLanguage, showNumberRow, keyScale, keyStyle, appearance, themeID, customTheme, font
-        case autocorrect, autoCapitalise, doubleSpaceFullStop, hapticFeedback, keyClickSound, keyPopups
+        case autocorrect, autoCapitalise, doubleSpaceFullStop, haptics, hapticFeedback, keyClickSound, keyPopups
         case learnNewWords, quickInserts
     }
 
@@ -128,7 +141,9 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
         autocorrect = value(.autocorrect, d.autocorrect)
         autoCapitalise = value(.autoCapitalise, d.autoCapitalise)
         doubleSpaceFullStop = value(.doubleSpaceFullStop, d.doubleSpaceFullStop)
-        hapticFeedback = value(.hapticFeedback, d.hapticFeedback)
+        // Settings from before the strength choice only have an on/off switch.
+        let legacyHaptics: Bool? = try? c.decodeIfPresent(Bool.self, forKey: .hapticFeedback)
+        haptics = value(.haptics, legacyHaptics.map { $0 ? HapticStrength.normal : .off } ?? d.haptics)
         keyClickSound = value(.keyClickSound, d.keyClickSound)
         keyPopups = value(.keyPopups, d.keyPopups)
         learnNewWords = value(.learnNewWords, d.learnNewWords)
@@ -150,7 +165,9 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
         try c.encode(autocorrect, forKey: .autocorrect)
         try c.encode(autoCapitalise, forKey: .autoCapitalise)
         try c.encode(doubleSpaceFullStop, forKey: .doubleSpaceFullStop)
-        try c.encode(hapticFeedback, forKey: .hapticFeedback)
+        try c.encode(haptics, forKey: .haptics)
+        // Still written for older builds, which read only this.
+        try c.encode(haptics != .off, forKey: .hapticFeedback)
         try c.encode(keyClickSound, forKey: .keyClickSound)
         try c.encode(keyPopups, forKey: .keyPopups)
         try c.encode(learnNewWords, forKey: .learnNewWords)

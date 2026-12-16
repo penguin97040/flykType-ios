@@ -28,6 +28,8 @@ public final class TypingEngine {
     public static let punctuationCycle = [".", ",", "?", "!", ":", ";"]
     /// Most suggestions shown, including the letters as typed.
     public static let maxSuggestions = 6
+    /// Predictions shown in the top row.
+    public static let maxPredictions = 3
     /// Two shift taps within this time turn on caps lock.
     public static let capsLockInterval: TimeInterval = 0.3
     /// Two space taps within this time type ". ".
@@ -55,6 +57,26 @@ public final class TypingEngine {
     private var expectedAfterContext: String?
     private var usesSinceSave = 0
     private var pendingNotice: TypingNotice?
+    private var nextWordModels: [KeyboardLanguage: BigramModel] = [:]
+    private var missingNextWordModels: Set<KeyboardLanguage> = []
+    /// The last predictions worked out (as stored, before capitals), and what they depended on.
+    private var predictionCache: (key: PredictionKey, words: [String])?
+
+    /// What the prediction row depends on.
+    private struct PredictionKey: Equatable {
+        var language: KeyboardLanguage
+        /// The word before, lowercased; nil at the start of a sentence.
+        var previous: String?
+        /// Key forms the words must start with (the word in progress); empty for the next word.
+        var prefixes: [String]
+        var userRevision: Int
+    }
+
+    /// One prediction: the word as stored (for learning) and how it is shown.
+    private struct Prediction: Equatable {
+        var stored: String
+        var shown: String
+    }
 
     /// One typed character of the current word.
     struct Part {
@@ -463,6 +485,68 @@ public final class TypingEngine {
         } else if livePunctuation != nil, Self.punctuationCycle.indices.contains(index) {
             replaceLivePunctuation(with: Self.punctuationCycle[index])
         }
+    }
+
+    /// Types a prediction from the top row and a space. A word in progress is replaced by it.
+    /// The word then stays live, so swipes can still change it.
+    public func selectPrediction(at index: Int) {
+        let shown = state.predictions
+        guard shown.indices.contains(index),
+              let prediction = currentPredictions().first(where: { $0.shown == shown[index] }) else { return }
+        lastSpaceTap = nil
+        onFeedback?(.keyTap)
+        defer { publish() }
+        if var w = word {
+            guard !w.isRaw else { return }
+            if let existing = w.suggestions.firstIndex(of: prediction.shown) {
+                w.selected = existing
+            } else {
+                w.suggestions.append(prediction.shown)
+                w.bases.append(prediction.stored)
+                w.selected = w.suggestions.count - 1
+            }
+            w.selectionLocked = true
+            word = w
+            commitWord(trailingSpace: true)
+            afterEdit()
+            return
+        }
+        guard canPredictNextWord() else { return }
+        live = nil
+        livePunctuation = nil
+        autoSpace = false
+        let text = prediction.shown
+        if shift == .on {
+            shift = .off
+            shiftIsAuto = false
+        }
+        document?.insertText(text)
+        // A word made of its own letters, already in the text, so committing it only adds the
+        // space and learns it, and swipes can change it like any other word.
+        var w = ActiveWord()
+        for c in text {
+            if Self.wordJoiners.contains(c) {
+                w.parts.append(Part(text: String(c), input: nil))
+            } else {
+                w.parts.append(Part(text: String(c), input: .letter(Character(c.lowercased()))))
+            }
+        }
+        w.documentText = text
+        w.suggestions = [text]
+        w.bases = [prediction.stored]
+        w.selected = 0
+        w.selectionLocked = true
+        word = w
+        // Offers the usual alternatives for swipes; the selection stays on the prediction,
+        // which is the letters as typed.
+        refreshSuggestions()
+        if var refreshed = word, refreshed.bases.indices.contains(refreshed.selected), refreshed.bases[refreshed.selected] == nil {
+            // Learn the word as stored, not with a capital it only has for this sentence.
+            refreshed.bases[refreshed.selected] = prediction.stored
+            word = refreshed
+        }
+        commitWord(trailingSpace: true)
+        afterEdit()
     }
 
     /// The space bar went into cursor mode: the word in progress is left as typed.
@@ -1104,6 +1188,122 @@ public final class TypingEngine {
         }
     }
 
+    // MARK: Predictions
+
+    private func nextWordModel(for language: KeyboardLanguage) -> BigramModel? {
+        if let existing = nextWordModels[language] { return existing }
+        guard !missingNextWordModels.contains(language) else { return nil }
+        guard let model = resources.nextWordModel(for: language) else {
+            missingNextWordModels.insert(language)
+            return nil
+        }
+        nextWordModels[language] = model
+        return model
+    }
+
+    /// Next-word predictions only make sense with the cursor after a space or at the start.
+    private func canPredictNextWord() -> Bool {
+        guard let context = document?.documentContextBeforeInput else { return true }
+        guard let last = context.last else { return true }
+        return last.isWhitespace
+    }
+
+    /// The word before `context`'s end, lowercased, skipping spaces and commas and the like; nil
+    /// at the start of a sentence. `.none` (the outer optional) when there is no usable word,
+    /// such as after a number or an address.
+    static func previousWord(in context: Substring) -> String?? {
+        var rest = context[...]
+        while let last = rest.last, last == " " || last == "\t" { rest = rest.dropLast() }
+        guard let last = rest.last else { return .some(nil) }
+        if last.isNewline || last == "." || last == "!" || last == "?" || last == "\u{2026}" { return .some(nil) }
+        while let c = rest.last, c == "," || c == ";" || c == ":" || c == "\"" || c == ")" || c == "\u{201D}" || c == " " {
+            rest = rest.dropLast()
+        }
+        let word = rest.reversed().prefix { $0.isLetter || wordJoiners.contains($0) }
+        guard !word.isEmpty else { return .none }
+        // A word glued to other characters (an address, "3pm") isn't a word to predict from.
+        if let before = rest.dropLast(word.count).last, !before.isWhitespace, !openingCharacters.contains(before) { return .none }
+        return .some(String(word.reversed()).lowercased())
+    }
+
+    /// The prediction row for now: completions of the word in progress, or the next word.
+    private func currentPredictions() -> [Prediction] {
+        guard !traits.isSensitive, !traits.isLiteral, let model = nextWordModel(for: language) else { return [] }
+        let context = Substring(document?.documentContextBeforeInput ?? "")
+        let key: PredictionKey
+        if let w = word {
+            guard !w.isRaw, w.attachedPrefix.isEmpty, contextEnds(with: w.documentText) else { return [] }
+            guard case .some(let previous) = Self.previousWord(in: context.dropLast(w.documentText.count)) else { return [] }
+            // The letters as typed, and the best two guesses of the same length, since taps are
+            // rough. A shorter guess (a letter left out) would complete to unrelated words.
+            guard let typed = KeyForm.make(w.literal, language: language) else { return [] }
+            var prefixes = [typed]
+            for text in w.suggestions.dropFirst().prefix(2) {
+                if let form = KeyForm.make(text, language: language), form.count == typed.count, !prefixes.contains(form) { prefixes.append(form) }
+            }
+            key = PredictionKey(language: language, previous: previous, prefixes: prefixes, userRevision: userRevision)
+        } else {
+            guard canPredictNextWord() else { return [] }
+            guard case .some(let previous) = Self.previousWord(in: context) else { return [] }
+            key = PredictionKey(language: language, previous: previous, prefixes: [], userRevision: userRevision)
+        }
+        let stored: [String]
+        if let cached = predictionCache, cached.key == key {
+            stored = cached.words
+        } else {
+            stored = predictedWords(for: key, model: model)
+            predictionCache = (key, stored)
+        }
+        return stored.map { Prediction(stored: $0, shown: casedPrediction($0)) }
+    }
+
+    private var userRevision: Int { resources.userDictionary(for: language)?.revision ?? 0 }
+
+    /// The best words for `key`, as stored, best first.
+    private func predictedWords(for key: PredictionKey, model: BigramModel) -> [String] {
+        let user = resources.userDictionary(for: language)
+        let offensive = WordDictionary.Flags.offensive
+        func allowed(_ word: String) -> Bool { !(user?.isBlocked(word) ?? false) }
+        if key.prefixes.isEmpty {
+            var result: [String] = []
+            for prediction in model.predictions(after: key.previous, limit: Self.maxPredictions * 3) where allowed(prediction.word) {
+                if !result.contains(prediction.word) { result.append(prediction.word) }
+                if result.count == Self.maxPredictions { break }
+            }
+            return result
+        }
+        // Completions: likely next words that fit, then the most common words that fit.
+        var scored: [String: Double] = [:]
+        func fits(_ form: String) -> Bool { key.prefixes.contains { form.hasPrefix($0) } }
+        for prediction in model.predictions(after: key.previous, limit: 64) {
+            guard let form = KeyForm.make(prediction.word, language: language), fits(form), allowed(prediction.word) else { continue }
+            scored[prediction.word] = max(scored[prediction.word] ?? 0, 1 + prediction.score)
+        }
+        if let dictionary = decoder(for: language)?.dictionary {
+            for prefix in key.prefixes {
+                for entry in dictionary.completions(ofKeyPrefix: prefix, limit: 6, excluding: offensive) where allowed(entry.display) {
+                    let context = model.score(of: entry.display, after: key.previous) ?? 0
+                    let score = Double(entry.frequency) / 255 + context
+                    scored[entry.display] = max(scored[entry.display] ?? 0, score)
+                }
+            }
+        }
+        return scored.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .prefix(Self.maxPredictions).map(\.key)
+    }
+
+    /// A predicted word in the case the text calls for: the word in progress's capitals, or a
+    /// capital at the start of a sentence.
+    private func casedPrediction(_ stored: String) -> String {
+        if let w = word {
+            let letterParts = w.parts.filter { $0.input != nil }
+            let allCaps = letterParts.count >= 2 && letterParts.allSatisfy { $0.text != $0.text.lowercased() }
+            let firstCap = letterParts.first.map { $0.text != $0.text.lowercased() } ?? false
+            return Self.applyCase(stored, allCaps: allCaps, firstCapital: firstCap)
+        }
+        return Self.applyCase(stored, allCaps: shift == .capsLock, firstCapital: shift != .off)
+    }
+
     private func publish() {
         let notice = pendingNotice
         pendingNotice = nil
@@ -1130,6 +1330,7 @@ public final class TypingEngine {
             s.selectedIndex = Self.punctuationCycle.firstIndex(of: livePunctuation.mark)
             s.suggestionKind = .punctuation
         }
+        s.predictions = currentPredictions().map(\.shown)
         state = s
         onStateChange?(s)
     }

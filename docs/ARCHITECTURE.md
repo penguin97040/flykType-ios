@@ -9,8 +9,8 @@ flykType is a gesture-driven iOS keyboard: you tap roughly where letters are and
 | `Packages/KeyboardCore` | Swift package with all logic that doesn't need UIKit: layouts, key geometry, gesture classification, dictionaries, the spatial decoder, the typing engine, emoji data and settings. Tested with `swift test` on the Mac. |
 | `Keyboard/` | The keyboard extension (UIKit). Draws keys, turns touches into gestures and passes them to the typing engine. |
 | `App/` | The container app (SwiftUI): setup guide, settings, colours and font, learned words. |
-| `Assets/` | Bundled into both the app and the extension: `Dictionaries/`, `Emoji/`, `Fonts/`, `Licences/`. (A top-level folder named `Resources` breaks iOS bundles, so it is `Assets`.) |
-| `Tools/` | Python scripts that build the dictionary and emoji files from open data. Run by hand, not at build time; their output is committed. |
+| `Assets/` | Bundled into both the app and the extension: `Dictionaries/`, `Bigrams/`, `Emoji/`, `Fonts/`, `Licences/`. (A top-level folder named `Resources` breaks iOS bundles, so it is `Assets`.) |
+| `Tools/` | Python scripts that build the dictionary, word-pair and emoji files from open data. Run by hand, not at build time; their output is committed. |
 | `project.yml` | XcodeGen spec. `FlykType.xcodeproj` is generated and not committed. |
 
 ## Gestures
@@ -22,12 +22,18 @@ Swipes are made anywhere over the letter keys. A touch that moves less than abou
 | Tap a letter area | Adds a tap point to the current word. The word shown is the decoder's best guess. |
 | Swipe right | Accepts the current suggestion and adds a space. With no word in progress, adds a space. |
 | Swipe left | Deletes the word in progress; with none, deletes the previous word (and the space before it). Each further swipe deletes one more word. |
+| Swipe left and hold | Keeps deleting words while the finger stays down: the first after 0.3 s in a swipe-left position, then one every 0.32 s, speeding up to every 0.16 s after the fourth. Lifting the finger stops it and deletes nothing more. |
 | Swipe down | Next suggestion (replaces the word in the text). After punctuation, cycles through common punctuation. |
 | Swipe up | Previous suggestion. When the selection is already on the exact letters typed (the leftmost item), swipe up **adds that word to the user dictionary**, or **removes it** if the user added it before. |
 | Quick swipe on the space bar | Switches language (left or right through `enabledLanguages`). |
 | Touch and hold the space bar, then drag | Moves the cursor one character per ~9 pt of drag. |
 | Long-press a key | Shows its alternates (for example ā ē ī ō ū, ё, ъ). The key's own letter comes first and is pre-selected, so letting go without sliding types the plain letter. |
 | Double-tap space | Types ". " when enabled. |
+| Tap a word in the strip's top row | Types that prediction and a space (replacing the word in progress, if any). The bottom row can't be tapped. |
+
+A recognised swipe briefly washes the keys in the accent colour (no trail is drawn). Each finger's key popup lingers and fades for about a quarter of a second after a tap, so fast typing leaves a short trail of fading letters; a swipe makes it go at once. Pressed keys fade back too. With Reduce Motion, popups and keys go at once and the wash is shorter.
+
+Haptics (`KeyboardSettings.haptics`): Off, Light or Normal. Off means no haptics at all; Light uses softer taps and a light bump for gestures. They need Full Access. Settings from older builds map `hapticFeedback` true/false to Normal/Off, and `hapticFeedback` is still written for them.
 
 ### URLs, emails and full stops
 
@@ -41,7 +47,12 @@ Typing a full stop must not break web addresses or email addresses.
 
 ### Suggestion strip
 
-The suggestions sit in a row with the letters as typed first. When the row fits, it is centred on the strip (or as near as it can be without reaching the page dots at the right edge) and doesn't scroll. When it doesn't fit, it scrolls in code so the selected word is at the strip's centre, clamped so it never scrolls past either end. Swiping down or up moves the accent capsule and scrolls the row with the same spring, so the words roll through a fixed point; with Reduce Motion both move instantly. Quick inserts are centred only when they all fit.
+The strip (72 pt portrait, 58 pt landscape) has two rows:
+
+- **Top row, predictions:** up to three words, best in the middle and a little bolder, in equal slots centred on the strip. With no word in progress they are the likely next words after the previous word (or at the start of a sentence), from the bundled word-pair data; nothing typed is recorded for this. While a word is being typed they are completions of it: likely next words that start with the letters typed (or with the start of the best two corrections, since taps are rough), then the most common dictionary words that do. Blocked and offensive words are left out, and nothing is predicted in sensitive, address or autocorrect-off fields. Tapping one types it and a space.
+- **Bottom row, corrections (60% of the size):** what swiping down and up step through, with the letters as typed first. It can't be tapped, so it also works as a buffer between the keys and the tappable row. When the row fits, it is centred on the strip (or as near as it can be without reaching the page dots at the right edge) and doesn't scroll. When it doesn't fit, it scrolls in code so the selected word is at the strip's centre, clamped so it never scrolls past either end. Swiping down or up moves the accent capsule and scrolls the row with the same spring, so the words roll through a fixed point; with Reduce Motion both move instantly.
+
+A sideways drag on the strip moves the pages with the finger; letting go past 24 pt or with a flick finishes the switch to quick inserts (or back) with a 0.2 s spring that carries on at the finger's speed, otherwise the pages spring back. Quick inserts are centred only when they all fit.
 
 ### Key size and style
 
@@ -101,6 +112,54 @@ String pool: UTF-8 bytes.
 ```
 
 Several entries may share a key form (`dont` → "dont", "don't"; `maori` → "Māori"). Frequency for a given word is the number of times in a large corpus mapped to `round(255 × log(count) / log(maxCount))`, minimum 1.
+
+### Word-pair file (`.fkb`, little-endian, version 1)
+
+One file per language, `Assets/Bigrams/<language>.fkb` (`en-NZ.fkb`, `ru-RU.fkb`), built by `Tools/build_bigrams.py` from Tatoeba sentences and read by `BigramModel` (`BigramWriter` writes the same bytes, for tests). For each previous word it lists the words most likely to come next, best first, so the keyboard can predict the next word and rank corrections by what came before. Like the dictionary it is memory-mapped and opened with no parsing; lookups are a binary search. `BigramModel` checks every offset, range and word number when it opens a file and rejects a damaged one with `DictionaryError`.
+
+The previous word is stored by its key form (see above), so case, accents and apostrophes don't matter ("I", "i"; "don't", "dont"; "ещё", "еще"). The empty key form stands for the start of a sentence, so the first word of a sentence can be predicted too. Next words are stored in the dictionary's display form ("I", "don't", "Māori"); every one is in that language's `.fkd` file and none is flagged offensive.
+
+```
+Header, 64 bytes
+  0   4  magic "FKB1"
+  4   4  u32 version = 1
+  8   4  u32 contextCount           (previous words, including the start of a sentence)
+ 12   4  u32 wordCount              (different next words)
+ 16   4  u32 pairCount
+ 20   4  u32 contextsOffset
+ 24   4  u32 wordsOffset
+ 28   4  u32 pairsOffset
+ 32   4  u32 stringPoolOffset
+ 36   4  u32 stringPoolSize
+ 40  16  locale, UTF-8, zero-padded ("en-NZ")
+ 56   8  reserved, zero
+
+Contexts: contextCount × 12 bytes, in strictly increasing order of key-form bytes
+  (so the start of a sentence, with the empty key, comes first), for binary search
+  u32 keyOffset       into the string pool (UTF-8 key form of the previous word; "" = start)
+  u8  keyLength       bytes
+  u8  pairCount       1–255 next words for this previous word
+  u16 reserved, zero
+  u32 firstPair       index of its first pair; its pairs are consecutive
+
+Words: wordCount × 12 bytes, ordered by display-form bytes
+  u32 displayOffset   into the string pool ("don't", "Māori")
+  u32 keyOffset       into the string pool ("dont", "maori")
+  u8  displayLength   bytes
+  u8  keyLength       bytes
+  u16 reserved, zero
+
+Pairs: pairCount × u32, grouped by context; within one, score descending, then display bytes
+  bits 0–23   word number (into Words)
+  bits 24–31  score 1–255
+
+String pool: UTF-8 bytes. Each context key, then each word's display and key form, each
+  string written once and shared by every later use.
+```
+
+**Score:** how often the next word followed the previous word, as a probability on a log scale: `score = round(255 + 51 × log10(p))`, clamped to 1–255, so `p = 10^((score − 255) / 51)`. 255 is certain, 204 is 1 in 10, 1 is about 1 in 100,000, and a stored value is within about 2.3% of the real one. `p` is the number of times the pair was seen divided by the number of times the previous word was followed by any dictionary word (including the left-out ones below), so the scores of one previous word add up to less than 1.
+
+**How the files are built:** sentences are split into words at spaces and punctuation; a word followed by `.`, `!`, `?` or `…` ends a sentence ("Mr." and similar don't), and other punctuation, numbers and words not in the dictionary break the chain, so no pair spans them. Each word is matched to its dictionary entry: the same spelling if there is one, otherwise ignoring case, otherwise ignoring accents and ё ("maori" → "Māori", "еще" → "ещё"); at the start of a sentence the more frequent of a capitalised and a lowercase twin is used ("Will" → "will"). Pairs seen fewer than 3 times are dropped, and each previous word keeps its 8 most frequent next words. Tatoeba's stock names and places ("Tom", "Mary", "Boston", "Том") are so common in its sentences that they are never predicted (`Tools/data/bigram-skip-<lang>.txt`), though they still count as a previous word. Rebuilding from the same sources gives the same bytes.
 
 ### User dictionary
 

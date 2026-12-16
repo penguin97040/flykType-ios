@@ -68,7 +68,7 @@ final class KeyboardPreviewView: UIView {
         super.init(frame: frame)
         isUserInteractionEnabled = false
         keyArea.isStatic = true
-        keyArea.animatesInk = false
+        keyArea.animatesEffects = false
         strip.animates = false
         clipsToBounds = true
         layer.cornerRadius = 12
@@ -103,6 +103,7 @@ final class KeyboardPreviewView: UIView {
         var state = TypingState()
         state.language = language
         state.suggestions = language == .ruRU ? ["првет", "привет", "приват"] : ["helo", "hello", "help", "held"]
+        state.predictions = language == .ruRU ? ["привет", "приветствую", "приветик"] : ["hello", "help", "helping"]
         state.selectedIndex = 1
         state.suggestionKind = .word
         let layout = LayoutProvider.layout(for: language, page: .letters, options: LayoutOptions(showNumberRow: settings.showNumberRow))

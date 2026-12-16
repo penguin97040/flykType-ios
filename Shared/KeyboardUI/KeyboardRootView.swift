@@ -71,7 +71,7 @@ final class KeyboardRootView: UIView {
     }()
     private var hasEmojiPanel = false
     let overlay = PassthroughView()
-    var stripHeight: CGFloat = 44 {
+    var stripHeight: CGFloat = KeyboardMetrics.stripHeight(landscape: false) {
         didSet { if stripHeight != oldValue { setNeedsLayout() } }
     }
 

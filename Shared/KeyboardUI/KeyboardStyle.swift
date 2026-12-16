@@ -128,7 +128,8 @@ struct KeyboardStyle {
 
 /// Sizes shared by the keyboard's parts.
 enum KeyboardMetrics {
-    static func stripHeight(landscape: Bool) -> CGFloat { landscape ? 36 : 44 }
+    /// The suggestion strip: a prediction row over a smaller corrections row.
+    static func stripHeight(landscape: Bool) -> CGFloat { landscape ? 58 : 72 }
     /// Row height (key plus the gap below it) at a key scale of 1.
     static func baseRowPitch(landscape: Bool) -> CGFloat { landscape ? 40 : 54 }
     static let keyCornerRadius: CGFloat = 7

@@ -40,12 +40,14 @@ struct TypingView: View {
 
                 Section {
                     Toggle("Key pop-ups", isOn: $model.settings.keyPopups)
-                    Toggle("Haptic feedback", isOn: $model.settings.hapticFeedback)
+                    Picker("Haptics", selection: $model.settings.haptics) {
+                        ForEach(HapticStrength.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                    }
                     Toggle("Key click sound", isOn: $model.settings.keyClickSound)
                 } header: {
                     SectionTitle("Feedback")
                 } footer: {
-                    Text("Haptic feedback needs Full Access. Turn it on in Settings, General, Keyboard, Keyboards, flykType.")
+                    Text("Off turns every vibration off. Haptics need Full Access: Settings, General, Keyboard, Keyboards, flykType.")
                 }
 
                 Section {

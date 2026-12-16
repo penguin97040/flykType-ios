@@ -45,7 +45,11 @@ public enum TypingFeedback: Hashable, Sendable {
 
 /// Everything the keyboard view needs to draw.
 public struct TypingState: Hashable, Sendable {
+    /// The corrections row: what swiping down and up steps through.
     public var suggestions: [String] = []
+    /// The prediction row, best first: likely next words, or completions of the word being
+    /// typed. Tapping one types it.
+    public var predictions: [String] = []
     /// Which suggestion is in the text (or will be when the word is accepted).
     public var selectedIndex: Int? = nil
     public var suggestionKind: SuggestionKind = .none
@@ -71,6 +75,12 @@ public protocol LanguageResourceProvider: AnyObject {
     func userDictionary(for language: KeyboardLanguage) -> UserDictionary?
     /// Every user dictionary handed out so far, so they can all be re-read.
     var loadedUserDictionaries: [UserDictionary] { get }
+    /// Likely word pairs, for predicting the next word. Nil if there are none.
+    func nextWordModel(for language: KeyboardLanguage) -> BigramModel?
+}
+
+extension LanguageResourceProvider {
+    public func nextWordModel(for language: KeyboardLanguage) -> BigramModel? { nil }
 }
 
 /// Loads bundled dictionaries from `<bundle>/<subdirectory>/<language>.fkd` and keeps user
@@ -105,4 +115,13 @@ public final class BundleLanguageResources: LanguageResourceProvider {
     }
 
     public var loadedUserDictionaries: [UserDictionary] { Array(userDictionaries.values) }
+
+    /// Loads `<bundle>/Assets/Bigrams/<language>.fkb`, beside the dictionaries.
+    public func nextWordModel(for language: KeyboardLanguage) -> BigramModel? {
+        let folder = subdirectory.map { ($0 as NSString).deletingLastPathComponent }.map { $0.isEmpty ? "Bigrams" : "\($0)/Bigrams" } ?? "Bigrams"
+        guard let url = bundle.url(forResource: language.dictionaryResourceName, withExtension: "fkb", subdirectory: folder)
+            ?? bundle.url(forResource: language.dictionaryResourceName, withExtension: "fkb")
+        else { return nil }
+        return try? BigramModel(contentsOf: url)
+    }
 }

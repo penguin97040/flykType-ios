@@ -20,10 +20,21 @@ final class KeyCapView: UIView {
         didSet { if contentRect != oldValue { setNeedsLayout() } }
     }
 
+    /// Fades the pressed colour out on release instead of snapping back (off with Reduce Motion).
+    var fadesRelease = true
+
     var isPressed = false {
         didSet {
             guard isPressed != oldValue else { return }
-            backgroundColor = isPressed ? pressedColour : baseColour
+            layer.removeAnimation(forKey: "backgroundColor")
+            if isPressed || !fadesRelease {
+                backgroundColor = isPressed ? pressedColour : baseColour
+            } else {
+                // Let go softly rather than snapping back.
+                UIView.animate(withDuration: 0.14, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                    self.backgroundColor = self.baseColour
+                }
+            }
         }
     }
 
@@ -124,7 +135,10 @@ final class KeyCapView: UIView {
             baseColour = style.key
             pressedColour = style.keyPressed
         }
-        backgroundColor = isPressed ? pressedColour : baseColour
+        // Leave a release fade running; it ends on the base colour anyway.
+        if isPressed || layer.animation(forKey: "backgroundColor") == nil {
+            backgroundColor = isPressed ? pressedColour : baseColour
+        }
 
         // Joined keys are square and edgeless; the hairlines between them do the work.
         let radius = style.keyStyle == .joined ? 0 : KeyboardMetrics.keyCornerRadius

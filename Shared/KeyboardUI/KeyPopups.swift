@@ -28,7 +28,9 @@ final class KeyPopupView: UIView {
     }
 
     /// Shows `text` above `keyRect` (both in the overlay's coordinates), kept inside `bounds`.
-    func show(_ text: String, above keyRect: CGRect, within container: CGRect, style: KeyboardStyle) {
+    /// Animated, it pops up from slightly smaller in a few frames.
+    func show(_ text: String, above keyRect: CGRect, within container: CGRect, style: KeyboardStyle, animated: Bool) {
+        stopFading()
         backgroundColor = style.key
         layer.borderColor = style.accent.withAlphaComponent(0.55).cgColor
         layer.shadowColor = UIColor.black.cgColor
@@ -44,6 +46,45 @@ final class KeyPopupView: UIView {
         rect.origin.y = max(rect.minY, container.minY + 1)
         frame = rect
         isHidden = false
+        alpha = 1
+        guard animated else { return }
+        transform = CGAffineTransform(scaleX: 0.88, y: 0.88).translatedBy(x: 0, y: 6)
+        UIView.animate(withDuration: 0.07, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]) {
+            self.transform = .identity
+        }
+    }
+
+    private var fadeGeneration = 0
+
+    /// Fades out and drifts up a little, then hides and calls `completion`. With no duration it
+    /// hides straight away.
+    func fadeOut(duration: TimeInterval, completion: @escaping () -> Void) {
+        fadeGeneration += 1
+        let generation = fadeGeneration
+        guard duration > 0 else {
+            stopFading()
+            completion()
+            return
+        }
+        UIView.animate(withDuration: duration, delay: 0, options: [.curveEaseIn, .allowUserInteraction, .beginFromCurrentState]) {
+            self.alpha = 0
+            self.transform = CGAffineTransform(translationX: 0, y: -4)
+        } completion: { _ in
+            // A popup taken back into use meanwhile has a new generation; leave it alone.
+            guard self.fadeGeneration == generation else { return }
+            self.isHidden = true
+            self.transform = .identity
+            completion()
+        }
+    }
+
+    /// Ends any fade at once, leaving the popup hidden and ready to show again.
+    func stopFading() {
+        fadeGeneration += 1
+        layer.removeAllAnimations()
+        transform = .identity
+        alpha = 1
+        isHidden = true
     }
 }
 

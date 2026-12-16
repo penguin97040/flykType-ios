@@ -97,7 +97,7 @@ final class KeyboardController {
 
         inputView.onWindowChange = { [weak self] in self?.refreshAppearance() }
         root.keyArea.delegate = self
-        root.strip.onSelectSuggestion = { [weak self] index in self?.engine.selectSuggestion(at: index) }
+        root.strip.onSelectPrediction = { [weak self] index in self?.engine.selectPrediction(at: index) }
         root.strip.onSelectEmoji = { [weak self] emoji in self?.insertEmoji(emoji) }
         root.strip.onQuickInsert = { [weak self] item in
             guard let self else { return }
@@ -190,7 +190,7 @@ final class KeyboardController {
         root.backgroundColor = style.board
         inputView.overrideUserInterfaceStyle = isDark ? .dark : .light
         let reduceMotion = UIAccessibility.isReduceMotionEnabled
-        root.keyArea.animatesInk = !reduceMotion
+        root.keyArea.animatesEffects = !reduceMotion
         root.strip.animates = !reduceMotion
         root.keyArea.showsKeyPopups = settings.keyPopups
         root.keyArea.allowsHaptics = hapticsAllowed
@@ -199,7 +199,14 @@ final class KeyboardController {
         root.strip.setQuickInserts(quickInserts)
     }
 
-    private var hapticsAllowed: Bool { settings.hapticFeedback && (host?.hasFullAccess ?? false) }
+    /// Haptics are used only with Full Access, and never when the setting is Off.
+    private var hapticsAllowed: Bool { settings.haptics != .off && (host?.hasFullAccess ?? false) }
+
+    /// A small tap (keys, deleting); softer with the Light setting.
+    private func tapHaptic() {
+        guard hapticsAllowed else { return }
+        lightImpact.impactOccurred(intensity: settings.haptics == .light ? 0.45 : 1)
+    }
 
     // MARK: Rendering
 
@@ -266,8 +273,13 @@ final class KeyboardController {
         if isRepeatingWordDelete && feedback == .gesture { feedback = .delete }
         if hapticsAllowed {
             switch feedback {
-            case .keyTap, .delete: lightImpact.impactOccurred()
-            case .gesture, .wordAdded, .wordRemoved, .languageChanged: mediumImpact.impactOccurred()
+            case .keyTap, .delete: tapHaptic()
+            case .gesture, .wordAdded, .wordRemoved, .languageChanged:
+                if settings.haptics == .light {
+                    lightImpact.impactOccurred()
+                } else {
+                    mediumImpact.impactOccurred()
+                }
             }
         }
         if settings.keyClickSound, feedback == .keyTap || feedback == .delete {
@@ -362,7 +374,7 @@ final class KeyboardController {
         case .returnKey, .emoji, .page: endSearch(); return
         case .shift, .backspace, .nextKeyboard: return
         }
-        if hapticsAllowed { lightImpact.impactOccurred() }
+        tapHaptic()
         searchQuery = query
         updateSearch()
     }

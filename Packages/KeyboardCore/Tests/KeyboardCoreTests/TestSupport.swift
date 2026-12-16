@@ -120,6 +120,11 @@ final class FixtureResources: LanguageResourceProvider {
     }
 
     var loadedUserDictionaries: [UserDictionary] { Array(users.values) }
+
+    /// Word pairs for predictions; none unless a test sets them.
+    var nextWordModels: [KeyboardLanguage: BigramModel] = [:]
+
+    func nextWordModel(for language: KeyboardLanguage) -> BigramModel? { nextWordModels[language] }
 }
 
 /// A clock that moves on by `step` seconds every time it's read, so taps are never accidentally
