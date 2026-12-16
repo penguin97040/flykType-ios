@@ -22,7 +22,7 @@ Swipes are made anywhere over the letter keys. A touch that moves less than abou
 | Tap a letter area | Adds a tap point to the current word. The word shown is the decoder's best guess. |
 | Swipe right | Accepts the current suggestion and adds a space. With no word in progress, adds a space. |
 | Swipe left | Deletes the word in progress; with none, deletes the previous word (and the space before it). Each further swipe deletes one more word. |
-| Swipe left and hold | Keeps deleting words while the finger stays down: the first after 0.3 s in a swipe-left position, then one every 0.32 s, speeding up to every 0.16 s after the fourth. Lifting the finger stops it and deletes nothing more. |
+| Swipe left and hold | Keeps deleting words while the finger stays down: the first after 0.2 s in a swipe-left position, then one every 0.18 s, speeding up to every 0.08 s after the third. Lifting the finger stops it and deletes nothing more. |
 | Swipe down | Next suggestion (replaces the word in the text). After punctuation, cycles through common punctuation. |
 | Swipe up | Previous suggestion. When the selection is already on the exact letters typed (the leftmost item), swipe up **adds that word to the user dictionary**, or **removes it** if the user added it before. |
 | Quick swipe on the space bar | Switches language (left or right through `enabledLanguages`). |

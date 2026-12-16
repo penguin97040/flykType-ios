@@ -86,10 +86,10 @@ final class KeyAreaView: UIView {
     static let backspaceWordDelay: TimeInterval = 1.5
     static let backspaceWordInterval: TimeInterval = 0.2
     /// A swipe left held this long starts deleting words one after another.
-    static let swipeDeleteHoldDelay: TimeInterval = 0.3
+    static let swipeDeleteHoldDelay: TimeInterval = 0.2
     /// Time between words deleted by a held swipe left, at first and once it has sped up.
-    static let swipeDeleteSlowInterval: TimeInterval = 0.32
-    static let swipeDeleteFastInterval: TimeInterval = 0.16
+    static let swipeDeleteSlowInterval: TimeInterval = 0.18
+    static let swipeDeleteFastInterval: TimeInterval = 0.08
     /// A finger that moves less than this counts as held still, for a held swipe left.
     static let holdStillDistance: CGFloat = 8
     /// Most popups shown at once (pressed and fading).
@@ -537,7 +537,7 @@ final class KeyAreaView: UIView {
         record.heldDeletes += 1
         flash()
         delegate?.keyArea(self, swiped: .left)
-        let interval = record.heldDeletes >= 4 ? Self.swipeDeleteFastInterval : Self.swipeDeleteSlowInterval
+        let interval = record.heldDeletes >= 3 ? Self.swipeDeleteFastInterval : Self.swipeDeleteSlowInterval
         record.nextHeldDelete = now + interval
     }
 
