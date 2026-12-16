@@ -1168,6 +1168,27 @@ public final class TypingEngine {
         dragTrail = CursorMove.Trail()
     }
 
+    /// Notes the field `document` now shows and says whether it is another one than before. A
+    /// host may leave out its identifier some of the time (on a device, while the keyboard
+    /// first loads), so a missing identifier says nothing about the field, and one that turns
+    /// up for a field known so far only by its traits names the same field while those traits
+    /// still match.
+    private func isAnotherField(_ document: any TextDocument) -> Bool {
+        let now = FieldKey(document)
+        switch (contextField, now) {
+        case (.identifier, .traits):
+            return false
+        case (.traits, .identifier):
+            let traits = document.traits
+            let sameTraits = contextField == .traits(traits.keyboardType, traits.contentType, isSecureEntry: traits.isSecureEntry)
+            contextField = now
+            return !sameTraits
+        default:
+            defer { contextField = now }
+            return now != contextField
+        }
+    }
+
     private func shownContext(of document: any TextDocument) -> CursorMove.Context {
         CursorMove.Context(before: document.documentContextBeforeInput, after: document.documentContextAfterInput)
     }
@@ -1177,12 +1198,11 @@ public final class TypingEngine {
     /// user has moved the cursor to just after a word, shows that word's corrections.
     public func documentDidChange() {
         guard let document else { return }
-        if FieldKey(document) != contextField {
+        if isAnotherField(document) {
             // Another field, which a host may move to without the keyboard being set up again
             // (`setDocument`): nothing about the word, the cursor or how much context the host
             // shares carries over, and words committed there can't vouch for where a word
             // starts here.
-            contextField = FieldKey(document)
             resetWordState()
             forgetCursorMove()
             longestContext = (0, 0)

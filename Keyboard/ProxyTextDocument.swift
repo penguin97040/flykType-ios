@@ -14,7 +14,15 @@ final class ProxyTextDocument: TextDocument {
     var documentContextAfterInput: String? { proxy().documentContextAfterInput }
     var selectedText: String? { proxy().selectedText }
     var hasText: Bool { proxy().hasText }
-    var documentIdentifier: UUID? { proxy().documentIdentifier }
+    /// UIKit declares this as never missing, but on a device the host leaves it out while the
+    /// keyboard first loads, and turning that missing value into a Swift `UUID` stops the
+    /// keyboard. So it is read as an Objective-C object, which may be missing.
+    var documentIdentifier: UUID? {
+        let p = proxy()
+        let selector = NSSelectorFromString("documentIdentifier")
+        guard p.responds(to: selector), let value = p.perform(selector)?.takeUnretainedValue() else { return nil }
+        return (value as? NSUUID).map { $0 as UUID }
+    }
 
     var traits: TextFieldTraits {
         let p = proxy()

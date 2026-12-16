@@ -256,6 +256,31 @@ import Testing
         #expect(plain.state.suggestionKind == .none)
     }
 
+    @Test func anIdentifierThatComesAndGoesKeepsTheWord() {
+        // A device host gives no identifier while the keyboard first loads, then gives one; a
+        // host may also leave it out now and then. Neither is another field.
+        let h = EngineHarness(text: "so ")
+        h.document.documentIdentifier = nil
+        h.engine.setDocument(h.document)
+        h.typeNotifying("te")
+        h.document.documentIdentifier = UUID()
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .word)
+        h.document.documentIdentifier = nil
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .word)
+        h.typeNotifying("h ")
+        #expect(h.text == "so the ")
+        // An identifier turning up with other traits is another field.
+        h.document.documentIdentifier = nil
+        h.engine.setDocument(h.document)
+        h.typeNotifying("te")
+        h.document.traits = TextFieldTraits(keyboardType: .twitter)
+        h.document.documentIdentifier = UUID()
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .none)
+    }
+
     @Test func swipeLeftDeletesWords() {
         let h = EngineHarness(text: "Hello there ")
         h.type("tge")
