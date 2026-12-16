@@ -30,9 +30,9 @@ struct RootView: View {
     @Environment(\.colorScheme) private var colourScheme
     @State private var tab: AppTab = Self.launchTab
 
-    /// `-flykTab look|typing|words|setup` picks the starting tab, for automated screenshots.
+    /// `-flykTab look|typing|words|setup` picks the starting tab, for automated screenshots (Debug only).
     private static var launchTab: AppTab {
-        UserDefaults.standard.string(forKey: "flykTab").flatMap(AppTab.init(rawValue:)) ?? .setup
+        LaunchArguments.string("flykTab").flatMap(AppTab.init(rawValue:)) ?? .setup
     }
 
     var body: some View {

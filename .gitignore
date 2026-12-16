@@ -92,3 +92,13 @@ build/
 .build/
 .swiftpm/
 Tools/.cache/
+
+# Release packaging output and signing files: never commit
+Payload/
+*.ipa
+*.xcarchive
+*.dSYM/
+*.dSYM.zip
+ExportOptions.plist
+*.mobileprovision
+*.p12

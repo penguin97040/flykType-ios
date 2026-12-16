@@ -30,7 +30,7 @@ final class KeyboardController {
     private(set) var settings: KeyboardSettings
     private let document: any TextDocument
     private weak var host: KeyboardHost?
-    private let recents: RecentEmojiStore?
+    private let recents: RecentEmojiStore
 
     private var root: KeyboardRootView { inputView.root }
     private var style: KeyboardStyle
@@ -78,10 +78,14 @@ final class KeyboardController {
         let store = SettingsStore(appGroupID: SettingsStore.bundleAppGroupID)
         settingsStore = store
         settings = store.load()
-        // Without Full Access the keyboard can't write to the App Group container, so learned
-        // words and recent emojis go in its own folder instead (and stay on this side).
-        let container = host.hasFullAccess ? (store.containerURL ?? Self.localContainer()) : Self.localContainer()
-        recents = container.map { RecentEmojiStore(folder: $0) }
+        // Without Full Access the keyboard can't write to the App Group container, and the
+        // container may be missing (for example in an unsigned build). Learned words and recent
+        // emojis are then kept in memory only, never written anywhere else.
+        let container = host.hasFullAccess ? store.containerURL : nil
+        if let container, let legacy = Self.legacyLocalFolder() {
+            LegacyLocalData.migrate(from: legacy, into: container)
+        }
+        recents = container.map { RecentEmojiStore(folder: $0) } ?? .inMemory()
         let resources = BundleLanguageResources(bundle: .main, subdirectory: "Assets/Dictionaries", containerURL: container)
         engine = TypingEngine(resources: resources, settings: settings)
         style = KeyboardStyle(settings: settings, isDark: false)
@@ -102,7 +106,11 @@ final class KeyboardController {
         Self.startListeningForSettingsChanges()
         isListeningForSettings = true
         settingsObserver = NotificationCenter.default.addObserver(forName: .flykSettingsChanged, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reloadSettings() }
+            MainActor.assumeIsolated {
+                self?.reloadSettings()
+                // The app also sends this after changing or erasing words and recent emojis.
+                self?.reloadSharedData()
+            }
         }
         refreshAppearance()
     }
@@ -117,8 +125,8 @@ final class KeyboardController {
     /// The keyboard is about to show (for a new field or after being hidden).
     func keyboardWillAppear() {
         reloadSettings()
-        engine.reloadUserDictionary()
-        recents?.reload()
+        engine.reloadUserDictionaries()
+        recents.reload()
         engine.setDocument(document)
         switch document.traits.keyboardType {
         case .numberPad, .decimalPad, .phonePad, .asciiCapableNumberPad, .numbersAndPunctuation:
@@ -145,6 +153,12 @@ final class KeyboardController {
     /// Size, orientation or the host's appearance changed.
     func environmentDidChange() {
         refreshAppearance()
+    }
+
+    /// Re-reads the words and recent emojis the app may have changed.
+    private func reloadSharedData() {
+        engine.reloadUserDictionaries()
+        recents.reload()
     }
 
     func reloadSettings() {
@@ -292,7 +306,7 @@ final class KeyboardController {
             let panel = root.emojiPanel
             panel.delegate = self
             panel.apply(style: style, language: engine.language)
-            panel.reload(recents: recents?.recents ?? [])
+            panel.reload(recents: recents.recents)
         }
         root.showsEmojiPanel = visible
         layoutKey = nil
@@ -301,7 +315,7 @@ final class KeyboardController {
 
     private func insertEmoji(_ emoji: String) {
         engine.insertEmoji(emoji)
-        recents?.record(emoji)
+        recents.record(emoji)
     }
 
     private func beginSearch() {
@@ -384,13 +398,11 @@ final class KeyboardController {
         settingsStore.save(latest)
     }
 
-    /// The keyboard's own folder for recents and learned words: used without Full Access, and
-    /// when the App Group isn't available (for example an unsigned simulator build).
-    private static func localContainer() -> URL? {
-        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
-        let folder = support.appendingPathComponent("flykType", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return folder
+    /// Where earlier builds kept recents and learned words without the shared container. Only
+    /// read, to move anything there into the shared container; never created.
+    private static func legacyLocalFolder() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("flykType", isDirectory: true)
     }
 }
 

@@ -8,6 +8,9 @@ struct WordsView: View {
     @State private var search = ""
     @State private var newWord = ""
     @State private var confirmDelete = false
+    @State private var confirmErase = false
+    @State private var recentsCleared = false
+    @State private var storageMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -18,11 +21,14 @@ struct WordsView: View {
         }
         .task {
             if words == nil {
-                words = WordsModel(folder: model.dictionaryFolder, language: model.settings.enabledLanguages.first ?? .enNZ)
+                words = WordsModel(folder: model.dictionaryFolder, store: model.store, language: model.settings.enabledLanguages.first ?? .enNZ)
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { words?.reload() }
+            if phase == .active {
+                words?.reload()
+                recentsCleared = false
+            }
         }
     }
 
@@ -44,6 +50,13 @@ struct WordsView: View {
                 .pickerStyle(.segmented)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            }
+
+            if !model.hasSharedContainer {
+                Section {
+                    Label("The app and the keyboard can't share data on this device, so words the keyboard learns aren't saved and this list may be empty.", systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if let problem = words.problem {
@@ -117,18 +130,51 @@ struct WordsView: View {
             if !words.learned.isEmpty {
                 Section {
                     Button("Delete all learned words", role: .destructive) { confirmDelete = true }
+                        // Each dialog sits on its own button: SwiftUI shows only one dialog per view.
+                        .confirmationDialog("Delete all learned words?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                            Button("Delete all learned words", role: .destructive) { words.deleteLearned() }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Words you added or blocked stay. This can't be undone.")
+                        }
                 } footer: {
                     Text("Words you added or blocked stay.")
                 }
             }
+
+            Section {
+                Button(recentsCleared ? "Recent emoji cleared" : "Clear recent emoji") {
+                    if words.clearRecentEmoji() {
+                        recentsCleared = true
+                    } else {
+                        storageMessage = "The recent emoji couldn't be cleared. Try again."
+                    }
+                }
+                .disabled(recentsCleared)
+                .foregroundStyle(recentsCleared ? Color.secondary : Color.primary)
+                Button("Erase all keyboard data", role: .destructive) { confirmErase = true }
+                    .confirmationDialog("Erase all keyboard data?", isPresented: $confirmErase, titleVisibility: .visible) {
+                        Button("Erase all keyboard data", role: .destructive) {
+                            if words.eraseAll() {
+                                recentsCleared = true
+                            } else {
+                                storageMessage = "Some keyboard data couldn't be erased. Try again."
+                            }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This removes added, learned and blocked words in every language, and recent emoji. It can't be undone.")
+                    }
+            } header: {
+                SectionTitle("Keyboard data")
+            } footer: {
+                Text("Erasing removes the words you added, learned and blocked in every language, and your recent emoji. Quick inserts and the look of the keyboard stay.")
+            }
         }
         .searchable(text: $search, prompt: "Search words")
         .refreshable { words.reload() }
-        .confirmationDialog("Delete all learned words?", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Delete all learned words", role: .destructive) { words.deleteLearned() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Words you added or blocked stay. This can't be undone.")
+        .alert(storageMessage ?? "", isPresented: Binding(get: { storageMessage != nil }, set: { if !$0 { storageMessage = nil } })) {
+            Button("OK", role: .cancel) {}
         }
     }
 

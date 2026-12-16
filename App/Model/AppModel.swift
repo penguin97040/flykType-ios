@@ -12,6 +12,9 @@ final class AppModel {
             guard settings != oldValue, !isReloading else { return }
             var toSave = settings
             // Launch-argument overrides are for screenshots only: save what was stored before.
+            if Self.showsSampleQuickInserts {
+                toSave.quickInserts = store.load().quickInserts
+            }
             if PlaygroundView.hasAppearanceOverrides {
                 let stored = store.load()
                 toSave.keyScale = stored.keyScale
@@ -33,7 +36,7 @@ final class AppModel {
         isReloading = true
         var merged = stored
         // Keep the screenshot sample items, which are never saved.
-        if UserDefaults.standard.bool(forKey: "flykSampleQuickInserts") { merged.quickInserts = settings.quickInserts }
+        if Self.showsSampleQuickInserts { merged.quickInserts = settings.quickInserts }
         PlaygroundView.applyAppearanceOverrides(to: &merged)
         settings = merged
         isReloading = false
@@ -44,7 +47,7 @@ final class AppModel {
         self.store = store
         var loaded = store.load()
         // `-flykSampleQuickInserts YES` fills in two example items for screenshots.
-        if UserDefaults.standard.bool(forKey: "flykSampleQuickInserts") {
+        if Self.showsSampleQuickInserts {
             loaded.quickInserts = [
                 QuickInsert(label: "Email", text: "someone@example.co.nz"),
                 QuickInsert(label: "Mobile", text: "021 000 0000"),
@@ -54,6 +57,12 @@ final class AppModel {
         PlaygroundView.applyAppearanceOverrides(to: &loaded)
         self.settings = loaded
     }
+
+    /// `-flykSampleQuickInserts YES` (Debug only): made-up quick inserts are shown, and never saved.
+    static var showsSampleQuickInserts: Bool { LaunchArguments.bool(PlaygroundView.sampleQuickInsertsKey) }
+
+    /// True when the App Group container is available, so the app and the keyboard share words.
+    var hasSharedContainer: Bool { store.containerURL != nil }
 
     /// The folder for user dictionaries. Falls back to the app's own folder when the App Group
     /// container is not available (for example in an unsigned simulator build).

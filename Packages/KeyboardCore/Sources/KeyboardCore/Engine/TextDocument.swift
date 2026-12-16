@@ -31,23 +31,71 @@ public enum FieldReturnKey: Hashable, Sendable {
     case `default`, go, google, join, next, route, search, send, yahoo, done, emergencyCall, `continue`
 }
 
+/// The kinds of `UITextContentType` the keyboard treats specially. Everything else is `other`.
+public enum FieldContentType: Hashable, Sendable {
+    case password
+    case newPassword
+    case username
+    case oneTimeCode
+    case creditCardNumber
+    case creditCardSecurityCode
+    case creditCardExpiration
+    case creditCardExpirationMonth
+    case creditCardExpirationYear
+    case creditCardName
+    case creditCardGivenName
+    case creditCardMiddleName
+    case creditCardFamilyName
+    case creditCardType
+    case emailAddress
+    case url
+    case other
+
+    /// Passwords, user names, one-time codes and payment card details.
+    public var isSensitive: Bool {
+        switch self {
+        case .password, .newPassword, .username, .oneTimeCode,
+             .creditCardNumber, .creditCardSecurityCode, .creditCardExpiration, .creditCardExpirationMonth,
+             .creditCardExpirationYear, .creditCardName, .creditCardGivenName, .creditCardMiddleName,
+             .creditCardFamilyName, .creditCardType:
+            true
+        case .emailAddress, .url, .other:
+            false
+        }
+    }
+}
+
 /// What the text field asks of the keyboard.
 public struct TextFieldTraits: Hashable, Sendable {
     public var keyboardType: FieldKeyboardType
     public var autocorrection: FieldAutocorrection
     public var autocapitalisation: FieldAutocapitalisation
     public var returnKey: FieldReturnKey
+    /// The field's content type, if it gives one.
+    public var contentType: FieldContentType?
+    /// The field hides what is typed (a password field).
+    public var isSecureEntry: Bool
 
     public init(
         keyboardType: FieldKeyboardType = .default,
         autocorrection: FieldAutocorrection = .default,
         autocapitalisation: FieldAutocapitalisation = .sentences,
-        returnKey: FieldReturnKey = .default
+        returnKey: FieldReturnKey = .default,
+        contentType: FieldContentType? = nil,
+        isSecureEntry: Bool = false
     ) {
         self.keyboardType = keyboardType
         self.autocorrection = autocorrection
         self.autocapitalisation = autocapitalisation
         self.returnKey = returnKey
+        self.contentType = contentType
+        self.isSecureEntry = isSecureEntry
+    }
+
+    /// A password, user name, one-time code or payment card field. Typed exactly as tapped,
+    /// with no suggestions from what the keyboard has learned, and nothing typed is remembered.
+    public var isSensitive: Bool {
+        isSecureEntry || (contentType?.isSensitive ?? false)
     }
 
     /// URL, email and web-search fields: no autocorrect, auto-space or auto-capitals.
@@ -58,15 +106,21 @@ public struct TextFieldTraits: Hashable, Sendable {
         }
     }
 
-    /// Text is typed exactly as tapped: an address field, or one with autocorrection off.
+    /// Text is typed exactly as tapped: an address field, a sensitive field, or one with
+    /// autocorrection off.
     public var isLiteral: Bool {
-        isAddressField || autocorrection == .no
+        isAddressField || isSensitive || autocorrection == .no
     }
 
-    /// Words typed here are never learned: literal fields (addresses, web searches, autocorrect
-    /// off, which often means codes or user names) and name and phone pads.
+    /// Words typed here are never learned: literal fields (addresses, web searches, passwords,
+    /// user names, codes, card details, autocorrect off), email and web address content types,
+    /// and name and phone pads.
     public var allowsLearning: Bool {
         if isLiteral { return false }
+        switch contentType {
+        case .emailAddress, .url: return false
+        default: break
+        }
         switch keyboardType {
         case .namePhonePad, .phonePad: return false
         default: return true

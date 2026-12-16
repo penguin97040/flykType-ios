@@ -83,6 +83,9 @@ public final class TypingEngine {
         var selected = 0
         /// The user picked a suggestion; don't change it on re-decoding.
         var selectionLocked = false
+        /// The form whose use was recorded when this word was committed, so the use can be taken
+        /// back if the word is changed or committed again.
+        var recordedUse: String?
 
         var isRaw: Bool { raw != nil }
         var letters: String { parts.map(\.text).joined() }
@@ -163,9 +166,13 @@ public final class TypingEngine {
         letterFrames = letters
     }
 
-    /// Re-reads the user dictionary (for example after the app changed it).
-    public func reloadUserDictionary() {
-        resources.userDictionary(for: language)?.reload()
+    /// Re-reads every user dictionary in use (for example after the app changed or erased them).
+    public func reloadUserDictionaries() {
+        var reloaded = Set<ObjectIdentifier>()
+        for dictionary in resources.loadedUserDictionaries + [resources.userDictionary(for: language)].compactMap({ $0 })
+        where reloaded.insert(ObjectIdentifier(dictionary)).inserted {
+            dictionary.reload()
+        }
         if word != nil { refreshSuggestions() }
         publish()
     }
@@ -776,6 +783,8 @@ public final class TypingEngine {
         updated.word.selected = index
         updated.word.documentText = text
         updated.committed = text
+        // Count the word now in the text, not the one it replaced.
+        updated.word.recordedUse = learn(updated.word)
         live = updated
         autoSpace = true
         afterEdit()
@@ -794,11 +803,18 @@ public final class TypingEngine {
     /// Swipe up on the letters as typed: add them to the user dictionary, or remove them if the
     /// user added them before.
     private func toggleUserWord(_ w: ActiveWord) {
-        guard let userDictionary = resources.userDictionary(for: language) else { return }
+        // Nothing typed in a password, user name, code or card field is ever stored.
+        guard !traits.isSensitive, let userDictionary = resources.userDictionary(for: language) else { return }
         let candidate = learnableForm(of: w)
         guard KeyForm.make(candidate, language: language) != nil else { return }
         let notice: TypingNotice
-        if userDictionary.isAdded(candidate) {
+        if userDictionary.isInMemory {
+            // Without Full Access nothing is written to disk, by design; say so plainly.
+            let adding = !userDictionary.isAdded(candidate)
+            _ = adding ? userDictionary.add(candidate) : userDictionary.remove(candidate)
+            notice = .wordKeptForNow(candidate, added: adding)
+            onFeedback?(adding ? .wordAdded : .wordRemoved)
+        } else if userDictionary.isAdded(candidate) {
             if userDictionary.remove(candidate) {
                 notice = .wordRemoved(candidate)
                 onFeedback?(.wordRemoved)
@@ -853,27 +869,41 @@ public final class TypingEngine {
             autoSpace = false
         }
         livePunctuation = nil
+        w.recordedUse = learn(w)
         live = (trailingSpace && !w.isRaw) ? LiveWord(word: w, committed: final) : nil
-        if !w.isRaw { learn(w) }
     }
 
-    private func learn(_ w: ActiveWord) {
-        // Never learn from address, web-search, autocorrect-off, name or phone fields.
-        guard settings.learnNewWords, traits.allowsLearning,
-              let userDictionary = resources.userDictionary(for: language) else { return }
-        let base: String
-        if w.bases.indices.contains(w.selected), let stored = w.bases[w.selected] {
-            base = stored
-        } else {
-            base = learnableForm(of: w)
+    /// Records a use of the committed word and returns the form recorded, or nil if nothing was.
+    /// A word committed before (picked up again by deleting its space, or changed by a swipe)
+    /// has its earlier use taken back first, so one word is never counted twice.
+    private func learn(_ w: ActiveWord) -> String? {
+        guard let userDictionary = resources.userDictionary(for: language) else { return nil }
+        let base = learnedForm(of: w)
+        if let previous = w.recordedUse {
+            if previous == base { return previous }
+            userDictionary.undoUse(previous)
         }
-        guard KeyForm.make(base, language: language) != nil else { return }
+        guard let base else { return nil }
         userDictionary.recordUse(base)
         usesSinceSave += 1
         if usesSinceSave >= Self.usesPerSave {
             userDictionary.save()
             usesSinceSave = 0
         }
+        return base
+    }
+
+    /// The form of a committed word to count, or nil if it mustn't be learned. Never learns from
+    /// address, web-search, password, user name, code, card, autocorrect-off, name or phone fields.
+    private func learnedForm(of w: ActiveWord) -> String? {
+        guard settings.learnNewWords, traits.allowsLearning, !w.isRaw else { return nil }
+        let base: String
+        if w.bases.indices.contains(w.selected), let stored = w.bases[w.selected] {
+            base = stored
+        } else {
+            base = learnableForm(of: w)
+        }
+        return KeyForm.make(base, language: language) != nil ? base : nil
     }
 
     /// Turns a committed word back into a word in progress (after its space is deleted).
@@ -904,6 +934,7 @@ public final class TypingEngine {
         fresh.suffix = suffix
         fresh.documentText = current.committed
         fresh.selectionLocked = true
+        fresh.recordedUse = current.word.recordedUse
         return fresh
     }
 
@@ -929,7 +960,8 @@ public final class TypingEngine {
         var bestIndex: Int?
 
         let inputs = w.parts.compactMap(\.input)
-        if let decoder = decoder(for: language), !inputs.isEmpty, !letterFrames.isEmpty || inputs.allSatisfy({ if case .letter = $0 { true } else { false } }) {
+        // Sensitive fields get no suggestions at all, so nothing learned is ever offered there.
+        if !traits.isSensitive, let decoder = decoder(for: language), !inputs.isEmpty, !letterFrames.isEmpty || inputs.allSatisfy({ if case .letter = $0 { true } else { false } }) {
             if let userDictionary = resources.userDictionary(for: language) {
                 decoder.applyUserDictionary(userDictionary.snapshot)
             }
@@ -1081,7 +1113,9 @@ public final class TypingEngine {
         s.shift = shift
         s.traits = traits
         s.notice = notice
-        if let word {
+        if traits.isSensitive {
+            // Show nothing typed in a password, user name, code or card field.
+        } else if let word {
             s.suggestions = word.isRaw ? [word.literal] : word.suggestions
             s.selectedIndex = s.suggestions.isEmpty ? nil : (word.isRaw ? 0 : word.selected)
             s.suggestionKind = .word

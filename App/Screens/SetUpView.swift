@@ -6,7 +6,7 @@ enum SetUpRoute: Hashable {
 }
 
 struct SetUpView: View {
-    @State private var path: [SetUpRoute] = UserDefaults.standard.bool(forKey: "flykPlayground") ? [.playground] : []
+    @State private var path: [SetUpRoute] = LaunchArguments.bool(PlaygroundView.launchKey) ? [.playground] : []
     @Environment(\.openURL) private var openURL
 
     private let steps = [

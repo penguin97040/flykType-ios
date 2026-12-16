@@ -164,6 +164,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         case .wordAdded(let word): showNotice(.added(word))
         case .wordRemoved(let word): showNotice(.removed(word))
         case .wordSaveFailed: showNotice(.saveFailed)
+        case .wordKeptForNow(let word, let added): showNotice(.keptForNow(word, added: added))
         default: break
         }
         if isSearching { styleSearch() }
@@ -395,6 +396,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         case removed(String)
         /// Adding or removing a word couldn't be saved (usually no Full Access).
         case saveFailed
+        /// Added or removed until the keyboard closes; saving needs Full Access.
+        case keptForNow(String, added: Bool)
     }
 
     private func showNotice(_ notice: Notice) {
@@ -416,6 +419,14 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
                 ? "Не удалось сохранить слово"
                 : "Couldn't save that word"
             symbolName = "exclamationmark.circle.fill"
+            displayTime = 2.4
+        case .keptForNow(let word, let added):
+            if russian {
+                noticeLabel.text = "\(added ? "Добавлено" : "Удалено") \(word) до закрытия · для сохранения нужен полный доступ"
+            } else {
+                noticeLabel.text = "\(added ? "Added" : "Removed") \(word) for now · Full Access keeps it"
+            }
+            symbolName = added ? "plus.circle" : "minus.circle"
             displayTime = 2.4
         }
         noticeLabel.font = style.font(.regular, 15)

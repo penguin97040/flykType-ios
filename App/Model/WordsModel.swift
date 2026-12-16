@@ -13,15 +13,19 @@ final class WordsModel {
     private(set) var problem: UserDictionary.FileProblem?
 
     @ObservationIgnored private let folder: URL
+    @ObservationIgnored private let store: SettingsStore
     @ObservationIgnored private var dictionaries: [KeyboardLanguage: UserDictionary] = [:]
 
-    init(folder: URL, language: KeyboardLanguage) {
+    init(folder: URL, store: SettingsStore, language: KeyboardLanguage) {
         self.folder = folder
+        self.store = store
         self.language = language
         reload()
     }
 
-    private var dictionary: UserDictionary {
+    private var dictionary: UserDictionary { dictionary(for: language) }
+
+    private func dictionary(for language: KeyboardLanguage) -> UserDictionary {
         if let existing = dictionaries[language] { return existing }
         let made = UserDictionary(folder: folder, language: language)
         dictionaries[language] = made
@@ -68,5 +72,29 @@ final class WordsModel {
     func deleteLearned() {
         dictionary.deleteLearnedWords()
         reload()
+        store.postChangeNotification()
+    }
+
+    /// Forgets the recently used emojis. Returns false if they couldn't be removed.
+    @discardableResult
+    func clearRecentEmoji() -> Bool {
+        let cleared = RecentEmojiStore(folder: folder).clear()
+        store.postChangeNotification()
+        return cleared
+    }
+
+    /// Erases added, learned and blocked words in every language, and the recent emojis. Quick
+    /// inserts and the keyboard's look are settings, so they stay. Returns false if anything
+    /// couldn't be removed.
+    @discardableResult
+    func eraseAll() -> Bool {
+        var erased = true
+        for language in KeyboardLanguage.allCases where !dictionary(for: language).erase() {
+            erased = false
+        }
+        if !RecentEmojiStore(folder: folder).clear() { erased = false }
+        reload()
+        store.postChangeNotification()
+        return erased
     }
 }

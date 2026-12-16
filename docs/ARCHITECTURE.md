@@ -104,7 +104,17 @@ Several entries may share a key form (`dont` → "dont", "don't"; `maori` → "M
 
 ### User dictionary
 
-Learned and user-added words, per language, as JSON in the App Group container: `UserDictionary/<language>.json` → `{"version":1,"words":{"<display form>":{"added":bool,"blocked":bool,"uses":int,"lastUsed":<unix seconds>}}}`. `added` words are suggested even if missing from the bundled dictionary; `blocked` words are never suggested. Both the app and the keyboard read and write it, with file coordination. A single bad entry is skipped; a file that can't be read at all, or has a newer `version`, is never overwritten. Words are not learned in URL, email, web-search, autocorrect-off or phone/name fields. Without Full Access the keyboard can't write to the App Group, so it keeps its own learned words and recent emojis in its own folder (not shared with the app) and says so if a save fails.
+Learned and user-added words, per language, as JSON in the App Group container: `UserDictionary/<language>.json` → `{"version":1,"words":{"<display form>":{"added":bool,"blocked":bool,"uses":int,"lastUsed":<unix seconds>}}}`. `added` words are suggested even if missing from the bundled dictionary; `blocked` words are never suggested. Both the app and the keyboard read and write it, with file coordination.
+
+- A single bad entry is skipped, and so is any word longer than 64 characters. `uses` is clamped to 0–1,000,000 and never overflows; a `lastUsed` that is negative or not a finite number reads as 0, and one too large for `Int` is clamped.
+- A file that exists but can't be read (no permission, larger than 4 MB, not valid JSON) or has a newer `version` is never overwritten: changes stay in memory and the app says so. Only a file that doesn't exist reads as empty.
+- When a swipe changes a word just committed, or the word is picked up again by deleting its space and committed again, the use recorded for the earlier choice is taken back, so a word is counted once.
+
+**What is never learned.** Words are not learned in URL, email, web-search, autocorrect-off or phone/name keyboards, nor in fields whose content type is email address or URL. Fields marked as secure entry, or with a password, new password, user name, one-time code or credit card content type, are *sensitive*: they are typed exactly as tapped (no autocorrect), show no suggestions, and nothing typed there is recorded by any route (committing, re-committing, swipes or swipe-up to add). The extension reads `textContentType` and `isSecureTextEntry` from the text document proxy; iOS normally switches to its own keyboard in secure fields anyway.
+
+**Without the shared container.** Without Full Access the keyboard can't write to the App Group container, and in an unsigned build the container may not exist. The keyboard then keeps learned words, use counts and recent emojis in memory only, writing nothing to disk, and a swipe-up add reports that the word couldn't be saved. Earlier builds kept these in the extension's own `Application Support/flykType` folder instead; when the shared container is available, anything left there is merged into the shared files and the old files are deleted. The app's Words tab shows a notice when it has no shared container.
+
+**Clearing.** The Words tab can delete learned words, clear recent emojis, or erase all keyboard data (added, learned and blocked words in every language, and recent emojis; quick inserts and appearance settings stay). The app then posts the settings-changed Darwin notification, and the keyboard re-reads every language's words and the recent emojis on that notification and whenever it appears.
 
 ### Emoji file (`Assets/Emoji/emoji.json`)
 
@@ -125,13 +135,13 @@ Learned and user-added words, per language, as JSON in the App Group container: 
 }
 ```
 
-`e` is the fully-qualified sequence, `v` the emoji version it arrived in, `n` the CLDR short name, `k` search keywords per language and `t` whether it takes skin tones (`"t": true` → the keyboard builds the five toned variants with U+1F3FB–U+1F3FF). The keyboard hides any emoji the system font cannot draw, so newer emojis appear by themselves as iOS adds them. Recently used emojis are kept in the App Group container.
+`e` is the fully-qualified sequence, `v` the emoji version it arrived in, `n` the CLDR short name, `k` search keywords per language and `t` whether it takes skin tones (`"t": true` → the keyboard builds the five toned variants with U+1F3FB–U+1F3FF). The keyboard hides any emoji the system font cannot draw, so newer emojis appear by themselves as iOS adds them. Recently used emojis are kept in the App Group container (`RecentEmoji.json`), or in memory only when the keyboard has no shared container.
 
 ## Typing engine contract (KeyboardCore)
 
 The extension talks to the engine through these types (exact names in the source):
 
-- `TextDocument` protocol: mirrors the parts of `UITextDocumentProxy` the engine needs (`documentContextBeforeInput`, `documentContextAfterInput`, `insertText`, `deleteBackward`, `adjustTextPosition`) plus field traits (keyboard type, autocorrect and autocapitalisation types, return key type). The extension adapts the real proxy; tests use an in-memory document.
+- `TextDocument` protocol: mirrors the parts of `UITextDocumentProxy` the engine needs (`documentContextBeforeInput`, `documentContextAfterInput`, `insertText`, `deleteBackward`, `adjustTextPosition`) plus field traits (keyboard type, autocorrect and autocapitalisation types, return key type, content type and secure entry). The extension adapts the real proxy; tests use an in-memory document.
 - `TypingEngine`: takes key frames (`LayoutGeometry`), taps, key actions and gestures, edits the `TextDocument`, and publishes a `TypingState` (suggestions, selected index, shift state, current page and language) for the view to draw.
 - `GestureClassifier`: turns raw touch samples into taps, swipes, long-presses and space-bar gestures. Pure and tested.
 - `SpatialDecoder`: scores dictionary words against tap positions using key-centre distance (Gaussian), word frequency, the user dictionary and a small allowance for an extra or missing tap.

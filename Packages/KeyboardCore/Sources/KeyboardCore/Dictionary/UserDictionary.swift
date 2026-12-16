@@ -8,9 +8,13 @@ import Foundation
 /// operations and merged into the latest file under a coordinated write, so neither side
 /// overwrites the other's changes.
 ///
-/// A file that can't be read (damaged, or written by a newer version) is never written over.
-/// The words are then kept in memory only and `fileProblem` says why. Single entries that
-/// don't decode are skipped rather than failing the whole file.
+/// A file that can't be read (damaged, too large, not readable, or written by a newer version)
+/// is never written over. The words are then kept in memory only and `fileProblem` says why.
+/// Single entries that don't decode, and words longer than `maximumWordLength`, are skipped
+/// rather than failing the whole file.
+///
+/// A dictionary made with `init(inMemoryFor:)` has no file at all: its words last only as long
+/// as the object (used by the keyboard when it has no shared container).
 public final class UserDictionary: @unchecked Sendable {
     /// What is known about one word.
     public struct WordInfo: Codable, Hashable, Sendable {
@@ -34,12 +38,21 @@ public final class UserDictionary: @unchecked Sendable {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             added = try c.decodeIfPresent(Bool.self, forKey: .added) ?? false
             blocked = try c.decodeIfPresent(Bool.self, forKey: .blocked) ?? false
-            uses = try c.decodeIfPresent(Int.self, forKey: .uses) ?? 0
+            uses = min(max(0, try c.decodeIfPresent(Int.self, forKey: .uses) ?? 0), UserDictionary.maximumUses)
             if let seconds = try? c.decodeIfPresent(Int.self, forKey: .lastUsed) {
-                lastUsed = seconds
+                lastUsed = max(0, seconds)
             } else {
-                lastUsed = Int(try c.decodeIfPresent(Double.self, forKey: .lastUsed) ?? 0)
+                lastUsed = Self.seconds(try c.decodeIfPresent(Double.self, forKey: .lastUsed) ?? 0)
             }
+        }
+
+        /// A timestamp written as a decimal number. Infinite, NaN and negative values become 0;
+        /// values too large for `Int` are clamped, so a damaged file can never crash the keyboard.
+        static func seconds(_ value: Double) -> Int {
+            guard value.isFinite, value >= 0 else { return 0 }
+            // 2^63 is the first Double beyond Int.max.
+            guard value < 0x1p63 else { return Int.max }
+            return Int(value)
         }
     }
 
@@ -102,6 +115,8 @@ public final class UserDictionary: @unchecked Sendable {
         case block(String, Int)
         case unblock(String)
         case use(String, Int, Int)
+        case unuse(String)
+        case merge(String, WordInfo)
         case delete(String)
         case clear
         case clearLearned
@@ -109,9 +124,17 @@ public final class UserDictionary: @unchecked Sendable {
 
     /// Words kept before the least recently used learned words are dropped.
     public static let maximumWords = 5000
+    /// Use counts stop increasing here, so they can never overflow.
+    public static let maximumUses = 1_000_000
+    /// Longer words are never stored, and are skipped when reading a file.
+    public static let maximumWordLength = 64
+    /// Files larger than this are treated as unreadable (and never overwritten) rather than
+    /// read into the keyboard's small memory allowance.
+    public static let maximumFileSize = 4 * 1024 * 1024
 
     public let language: KeyboardLanguage
-    public let fileURL: URL
+    /// The file the words are kept in; nil for a dictionary that lives in memory only.
+    public let fileURL: URL?
 
     private let lock = NSLock()
     private var words: [String: WordInfo] = [:]
@@ -128,12 +151,24 @@ public final class UserDictionary: @unchecked Sendable {
         reload()
     }
 
+    /// A dictionary with no file: words are kept in memory only and `save()` always reports
+    /// that nothing was written.
+    public init(inMemoryFor language: KeyboardLanguage, now: @escaping @Sendable () -> Date = { Date() }) {
+        self.language = language
+        self.fileURL = nil
+        self.now = now
+    }
+
+    /// True for a dictionary made with `init(inMemoryFor:)`.
+    public var isInMemory: Bool { fileURL == nil }
+
     // MARK: Reading
 
     /// Re-reads the file, keeping any changes not yet saved. If the file can't be used, the
     /// words already in memory are kept.
     public func reload() {
-        let loaded = Self.decode(CoordinatedFile.read(fileURL))
+        guard let fileURL else { return }
+        let loaded = Self.load(fileURL)
         lock.withLock {
             switch loaded {
             case .words(let fromDisk):
@@ -196,6 +231,7 @@ public final class UserDictionary: @unchecked Sendable {
     /// Adds a word so it is always suggested. Unblocks it if it was blocked.
     @discardableResult
     public func add(_ word: String) -> Bool {
+        guard Self.isStorable(word) else { return false }
         mutate(.add(word, timestamp))
         return save()
     }
@@ -211,6 +247,7 @@ public final class UserDictionary: @unchecked Sendable {
     /// Stops a word from ever being suggested.
     @discardableResult
     public func block(_ word: String) -> Bool {
+        guard Self.isStorable(word) else { return false }
         mutate(.block(word, timestamp))
         return save()
     }
@@ -237,6 +274,26 @@ public final class UserDictionary: @unchecked Sendable {
         return save()
     }
 
+    /// Erases the file and everything in memory, including changes not yet saved. Unlike
+    /// `deleteAll()`, this also removes a file that can't be read or came from a newer version.
+    /// Returns false if the file couldn't be removed.
+    @discardableResult
+    public func erase() -> Bool {
+        lock.withLock {
+            pending.removeAll()
+            words = [:]
+            problem = nil
+            revisionCounter += 1
+        }
+        guard let fileURL else { return true }
+        do {
+            try CoordinatedFile.remove(fileURL)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// Forgets the words learned from use: every word that is neither added nor blocked.
     /// Added and blocked words are kept exactly as they are, use counts included. Done as one
     /// change, so it merges with the other side's changes like any other.
@@ -248,8 +305,27 @@ public final class UserDictionary: @unchecked Sendable {
 
     /// Notes that a word was typed. Saved with the next `save()`.
     public func recordUse(_ word: String) {
+        guard Self.isStorable(word) else { return }
         let stored = storedForm(of: word) ?? word
         mutate(.use(stored, 1, timestamp))
+    }
+
+    /// Takes back one `recordUse(_:)`, for a word that was replaced straight after it was typed.
+    /// A learned word whose count reaches zero is forgotten; added and blocked words are kept.
+    /// Saved with the next `save()`.
+    public func undoUse(_ word: String) {
+        guard let stored = storedForm(of: word) else { return }
+        mutate(.unuse(stored))
+    }
+
+    /// Merges words from elsewhere (an older copy kept outside the shared container) and saves.
+    /// Use counts are added together; a word already added or blocked here keeps its marks.
+    @discardableResult
+    public func merge(_ other: [String: WordInfo]) -> Bool {
+        for (word, info) in other where Self.isStorable(word) {
+            mutate(.merge(word, info))
+        }
+        return save()
     }
 
     /// True if there are changes not yet written to disk.
@@ -261,11 +337,12 @@ public final class UserDictionary: @unchecked Sendable {
     /// Unsaved changes stay in memory and are tried again on the next save.
     @discardableResult
     public func save() -> Bool {
+        guard let fileURL else { return false }
         let ops: [Operation] = lock.withLock { pending }
         guard !ops.isEmpty else { return true }
         var merged: [String: WordInfo] = [:]
         do {
-            try CoordinatedFile.update(fileURL) { current in
+            try CoordinatedFile.update(fileURL, maximumSize: Self.maximumFileSize) { current in
                 switch Self.decode(current) {
                 case .words(let fromDisk): merged = fromDisk
                 case .problem(let found): throw FileProblemError(problem: found)
@@ -278,6 +355,10 @@ public final class UserDictionary: @unchecked Sendable {
             }
         } catch let error as FileProblemError {
             lock.withLock { problem = error.problem }
+            return false
+        } catch is CoordinatedFile.ReadError {
+            // The file is there but can't be read: leave it alone.
+            lock.withLock { problem = .unreadable }
             return false
         } catch {
             return false
@@ -301,7 +382,7 @@ public final class UserDictionary: @unchecked Sendable {
 
     private func mutate(_ op: Operation) {
         lock.withLock {
-            pending.append(op)
+            if fileURL != nil { pending.append(op) }
             if pending.count > Self.maximumPending, let oldestUse = pending.firstIndex(where: {
                 if case .use = $0 { true } else { false }
             }) {
@@ -336,9 +417,22 @@ public final class UserDictionary: @unchecked Sendable {
             if info.added || info.uses > 0 { words[word] = info } else { words[word] = nil }
         case .use(let word, let count, let time):
             var info = words[word] ?? WordInfo()
-            info.uses += count
+            info.uses = addingUses(info.uses, count)
             info.lastUsed = max(info.lastUsed, time)
             words[word] = info
+        case .unuse(let word):
+            guard var info = words[word] else { return }
+            info.uses = max(0, info.uses - 1)
+            if info.added || info.blocked || info.uses > 0 { words[word] = info } else { words[word] = nil }
+        case .merge(let word, let other):
+            var info = words[word] ?? WordInfo()
+            if !info.added && !info.blocked {
+                info.added = other.added && !other.blocked
+                info.blocked = other.blocked
+            }
+            info.uses = addingUses(info.uses, other.uses)
+            info.lastUsed = max(info.lastUsed, other.lastUsed)
+            if info.added || info.blocked || info.uses > 0 { words[word] = info }
         case .delete(let word):
             words[word] = nil
         case .clear:
@@ -346,6 +440,18 @@ public final class UserDictionary: @unchecked Sendable {
         case .clearLearned:
             words = words.filter { $0.value.added || $0.value.blocked }
         }
+    }
+
+    /// `a + b`, never below zero or above `maximumUses`, and never overflowing.
+    private static func addingUses(_ a: Int, _ b: Int) -> Int {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        if overflow { return b < 0 ? 0 : maximumUses }
+        return min(max(0, sum), maximumUses)
+    }
+
+    /// Words that may be stored: not empty and no longer than `maximumWordLength`.
+    private static func isStorable(_ word: String) -> Bool {
+        !word.isEmpty && word.count <= maximumWordLength
     }
 
     /// Drops the least recently used learned words once there are too many.
@@ -356,14 +462,29 @@ public final class UserDictionary: @unchecked Sendable {
         for (word, _) in removable.prefix(words.count - maximumWords) { words[word] = nil }
     }
 
+    /// Reads the file. No file (or an empty one) is an empty dictionary; a file that exists but
+    /// can't be read, or is too large, is a problem.
+    private static func load(_ url: URL) -> Loaded {
+        do {
+            return decode(try CoordinatedFile.read(url, maximumSize: maximumFileSize))
+        } catch {
+            return .problem(.unreadable)
+        }
+    }
+
     /// Reads the file's contents. No file (or an empty one) is an empty dictionary.
     private static func decode(_ data: Data?) -> Loaded {
         guard let data, !data.isEmpty else { return .words([:]) }
+        guard data.count <= maximumFileSize else { return .problem(.unreadable) }
         guard let contents = try? JSONDecoder().decode(LenientFileContents.self, from: data) else {
             return .problem(.unreadable)
         }
         guard contents.version <= fileVersion else { return .problem(.newerVersion(contents.version)) }
         guard contents.version >= 1 else { return .problem(.unreadable) }
-        return .words(contents.words.compactMapValues(\.info))
+        var words: [String: WordInfo] = [:]
+        for (word, entry) in contents.words where isStorable(word) {
+            if let info = entry.info { words[word] = info }
+        }
+        return .words(words)
     }
 }

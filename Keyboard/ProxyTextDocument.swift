@@ -20,7 +20,9 @@ final class ProxyTextDocument: TextDocument {
             keyboardType: Self.keyboardType(p.keyboardType ?? .default),
             autocorrection: Self.autocorrection(p.autocorrectionType ?? .default),
             autocapitalisation: Self.autocapitalisation(p.autocapitalizationType ?? .sentences),
-            returnKey: Self.returnKey(p.returnKeyType ?? .default)
+            returnKey: Self.returnKey(p.returnKeyType ?? .default),
+            contentType: Self.contentType(p.textContentType ?? nil),
+            isSecureEntry: p.isSecureTextEntry ?? false
         )
     }
 
@@ -44,6 +46,29 @@ final class ProxyTextDocument: TextDocument {
         case .webSearch: .webSearch
         case .asciiCapableNumberPad: .asciiCapableNumberPad
         default: .default
+        }
+    }
+
+    static func contentType(_ type: UITextContentType?) -> FieldContentType? {
+        guard let type else { return nil }
+        switch type {
+        case .password: return .password
+        case .newPassword: return .newPassword
+        case .username: return .username
+        case .oneTimeCode: return .oneTimeCode
+        case .creditCardNumber: return .creditCardNumber
+        case .creditCardSecurityCode: return .creditCardSecurityCode
+        case .creditCardExpiration: return .creditCardExpiration
+        case .creditCardExpirationMonth: return .creditCardExpirationMonth
+        case .creditCardExpirationYear: return .creditCardExpirationYear
+        case .creditCardName: return .creditCardName
+        case .creditCardGivenName: return .creditCardGivenName
+        case .creditCardMiddleName: return .creditCardMiddleName
+        case .creditCardFamilyName: return .creditCardFamilyName
+        case .creditCardType: return .creditCardType
+        case .emailAddress: return .emailAddress
+        case .URL: return .url
+        default: return .other
         }
     }
 

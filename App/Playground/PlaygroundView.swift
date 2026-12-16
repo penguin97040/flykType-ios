@@ -5,7 +5,8 @@ import UIKit
 /// A text area inside the app that uses the flykType keyboard directly, so it can be tried
 /// without turning the keyboard on in Settings.
 ///
-/// Launch arguments, for testing and screenshots (read from `UserDefaults`):
+/// Launch arguments, for testing and screenshots (read through `LaunchArguments`, so Debug
+/// builds only):
 /// - `-flykPlayground YES`: the app opens straight to this screen (routed by the app).
 /// - `-flykPlaygroundText "<text>"`: starts with this text.
 /// - `-flykEmojiPanel YES`: opens the emoji panel.
@@ -29,15 +30,14 @@ struct PlaygroundView: View {
 
     /// True when a launch argument overrides the key size, style or language.
     static var hasAppearanceOverrides: Bool {
-        [keyScaleKey, keyStyleKey, languageKey].contains { UserDefaults.standard.object(forKey: $0) != nil }
+        [keyScaleKey, keyStyleKey, languageKey].contains(where: LaunchArguments.isSet)
     }
 
     /// Applies `-flykKeyScale`, `-flykKeyStyle` and `-flykLanguage`, if given. Never saved.
     static func applyAppearanceOverrides(to settings: inout KeyboardSettings) {
-        let defaults = UserDefaults.standard
-        if defaults.object(forKey: keyScaleKey) != nil { settings.keyScale = defaults.double(forKey: keyScaleKey) }
-        if let raw = defaults.string(forKey: keyStyleKey), let style = KeyStyle(rawValue: raw) { settings.keyStyle = style }
-        if let raw = defaults.string(forKey: languageKey), let language = KeyboardLanguage(rawValue: raw) {
+        if let scale = LaunchArguments.double(keyScaleKey) { settings.keyScale = scale }
+        if let raw = LaunchArguments.string(keyStyleKey), let style = KeyStyle(rawValue: raw) { settings.keyStyle = style }
+        if let raw = LaunchArguments.string(languageKey), let language = KeyboardLanguage(rawValue: raw) {
             settings.currentLanguage = language
             if !settings.enabledLanguages.contains(language) { settings.enabledLanguages.append(language) }
         }
@@ -51,7 +51,7 @@ struct PlaygroundView: View {
     ]
 
     /// True when the app was launched with `-flykPlayground YES`.
-    static var isRequestedAtLaunch: Bool { UserDefaults.standard.bool(forKey: launchKey) }
+    static var isRequestedAtLaunch: Bool { LaunchArguments.bool(launchKey) }
 
     init() {}
 
@@ -62,11 +62,11 @@ struct PlaygroundView: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 20)
             PlaygroundTextView(
-                initialText: UserDefaults.standard.string(forKey: Self.textKey) ?? "",
-                opensEmojiPanel: UserDefaults.standard.bool(forKey: Self.emojiPanelKey),
-                quickInserts: UserDefaults.standard.bool(forKey: Self.sampleQuickInsertsKey) ? Self.sampleQuickInserts : nil,
-                opensQuickInserts: UserDefaults.standard.bool(forKey: Self.quickInsertStripKey),
-                sampleTaps: UserDefaults.standard.string(forKey: Self.tapsKey) ?? ""
+                initialText: LaunchArguments.string(Self.textKey) ?? "",
+                opensEmojiPanel: LaunchArguments.bool(Self.emojiPanelKey),
+                quickInserts: LaunchArguments.bool(Self.sampleQuickInsertsKey) ? Self.sampleQuickInserts : nil,
+                opensQuickInserts: LaunchArguments.bool(Self.quickInsertStripKey),
+                sampleTaps: LaunchArguments.string(Self.tapsKey) ?? ""
             )
             .padding(.horizontal, 14)
         }

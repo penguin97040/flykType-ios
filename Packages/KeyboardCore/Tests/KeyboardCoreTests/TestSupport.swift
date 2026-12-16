@@ -95,8 +95,11 @@ final class FixtureResources: LanguageResourceProvider {
     var dictionaries: [KeyboardLanguage: WordDictionary]
     private var users: [KeyboardLanguage: UserDictionary] = [:]
     private(set) var dictionaryRequests: [KeyboardLanguage] = []
+    /// Like the keyboard without Full Access: user dictionaries live only in memory.
+    let inMemory: Bool
 
-    init(extra: [KeyboardLanguage: [DictionaryWriter.Word]] = [:], folder: URL? = nil) {
+    init(extra: [KeyboardLanguage: [DictionaryWriter.Word]] = [:], folder: URL? = nil, inMemory: Bool = false) {
+        self.inMemory = inMemory
         self.folder = folder ?? Fixtures.temporaryFolder()
         dictionaries = [
             .enNZ: Fixtures.dictionary(.enNZ, extra: extra[.enNZ] ?? []),
@@ -111,10 +114,12 @@ final class FixtureResources: LanguageResourceProvider {
 
     func userDictionary(for language: KeyboardLanguage) -> UserDictionary? {
         if let existing = users[language] { return existing }
-        let user = UserDictionary(folder: folder, language: language)
+        let user = inMemory ? UserDictionary(inMemoryFor: language) : UserDictionary(folder: folder, language: language)
         users[language] = user
         return user
     }
+
+    var loadedUserDictionaries: [UserDictionary] { Array(users.values) }
 }
 
 /// A clock that moves on by `step` seconds every time it's read, so taps are never accidentally

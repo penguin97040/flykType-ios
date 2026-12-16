@@ -190,6 +190,12 @@ public final class SettingsStore: @unchecked Sendable {
     public func save(_ settings: KeyboardSettings) {
         guard let data = try? JSONEncoder().encode(settings) else { return }
         defaults.set(data, forKey: Self.settingsKey)
+        postChangeNotification()
+    }
+
+    /// Tells the keyboard (and the app) that settings, words or recent emojis changed, so they
+    /// read them again.
+    public func postChangeNotification() {
         #if os(iOS)
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFNotificationName(Self.changeNotification as CFString), nil, nil, true)
         #endif

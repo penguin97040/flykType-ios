@@ -227,6 +227,130 @@ import Testing
         #expect(normal.resources.userDictionary(for: .enNZ)?.info(for: "help")?.uses == 2)
     }
 
+    static let sensitiveFields: [TextFieldTraits] = [
+        TextFieldTraits(isSecureEntry: true),
+        TextFieldTraits(contentType: .password),
+        TextFieldTraits(contentType: .newPassword),
+        TextFieldTraits(contentType: .username),
+        TextFieldTraits(contentType: .oneTimeCode),
+        TextFieldTraits(contentType: .creditCardNumber),
+        TextFieldTraits(contentType: .creditCardSecurityCode),
+        TextFieldTraits(contentType: .creditCardExpiration),
+        TextFieldTraits(contentType: .creditCardName),
+        TextFieldTraits(contentType: .creditCardFamilyName),
+        TextFieldTraits(contentType: .creditCardType),
+    ]
+
+    @Test func sensitiveFieldTraits() {
+        for traits in Self.sensitiveFields {
+            #expect(traits.isSensitive, "\(traits)")
+            #expect(traits.isLiteral, "\(traits)")
+            #expect(!traits.allowsLearning, "\(traits)")
+        }
+        for type in [FieldContentType.emailAddress, .url] {
+            let traits = TextFieldTraits(contentType: type)
+            #expect(!traits.isSensitive)
+            #expect(!traits.allowsLearning)
+        }
+        #expect(TextFieldTraits(contentType: .other).allowsLearning)
+        #expect(TextFieldTraits().allowsLearning)
+    }
+
+    @Test func sensitiveFieldsAreTypedExactlyAndRecordNothing() {
+        for traits in Self.sensitiveFields {
+            let folder = Fixtures.temporaryFolder()
+            // A word learned earlier, which an ordinary field would suggest.
+            let earlier = UserDictionary(folder: folder, language: .enNZ)
+            for _ in 0..<5 { earlier.recordUse("tgex") }
+            #expect(earlier.save())
+            let before = earlier.snapshot.words
+
+            let h = EngineHarness(text: "", traits: traits, resources: FixtureResources(folder: folder))
+            h.type("tge")
+            #expect(h.state.suggestions.isEmpty, "suggestions shown in \(traits)")
+            h.engine.swipe(.down)
+            h.engine.swipe(.up)
+            h.engine.swipe(.up)
+            h.engine.swipe(.right)
+            #expect(h.text == "tge ", "changed in \(traits)")
+            // Picking the word up again and accepting it again.
+            h.engine.backspace()
+            h.engine.space()
+            h.type("ponga tgex ")
+            h.engine.swipe(.down)
+            h.engine.swipe(.up)
+            #expect(h.text == "tge ponga tgex ", "changed in \(traits)")
+            #expect(h.notices.isEmpty, "notice in \(traits)")
+            h.engine.flush()
+            #expect(h.resources.userDictionary(for: .enNZ)?.snapshot.words == before, "recorded in \(traits)")
+            #expect(UserDictionary(folder: folder, language: .enNZ).snapshot.words == before, "saved in \(traits)")
+        }
+    }
+
+    @Test func emailAndWebAddressContentTypesAreNotLearned() {
+        for type in [FieldContentType.emailAddress, .url] {
+            let h = EngineHarness(text: "", traits: TextFieldTraits(contentType: type))
+            h.type("help ponga help ")
+            h.engine.flush()
+            #expect(h.resources.userDictionary(for: .enNZ)?.items().isEmpty == true)
+        }
+    }
+
+    @Test func swipingACommittedWordMovesItsUse() throws {
+        let h = EngineHarness(text: "so ")
+        h.type("tge ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        #expect(user.info(for: "the")?.uses == 1)
+        let third = h.state.suggestions[2]
+        h.engine.swipe(.down)
+        #expect(h.text == "so \(third) ")
+        #expect(user.info(for: "the") == nil)
+        #expect(user.info(for: third)?.uses == 1)
+        h.engine.swipe(.up)
+        #expect(user.info(for: "the")?.uses == 1)
+        #expect(user.info(for: third) == nil)
+        // Tapping another suggestion for the live word moves it too.
+        h.engine.selectSuggestion(at: 2)
+        #expect(user.info(for: "the") == nil)
+        #expect(user.info(for: third)?.uses == 1)
+        h.engine.flush()
+        let saved = UserDictionary(folder: h.resources.folder, language: .enNZ)
+        #expect(saved.info(for: "the") == nil)
+        #expect(saved.info(for: third)?.uses == 1)
+    }
+
+    @Test func aWordPickedUpAgainIsCountedOnce() throws {
+        let h = EngineHarness(text: "so ")
+        h.type("tge ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.engine.backspace()
+        h.engine.space()
+        #expect(h.text == "so the ")
+        #expect(user.info(for: "the")?.uses == 1)
+
+        // Changed into another word: the first one is taken back.
+        h.engine.backspace()
+        h.type("y ")
+        #expect(h.text == "so they ")
+        #expect(user.info(for: "the") == nil)
+        #expect(user.info(for: "they")?.uses == 1)
+    }
+
+    @Test func reloadReadsEveryLanguagesWords() throws {
+        let h = EngineHarness(text: "")
+        let russian = try #require(h.resources.userDictionary(for: .ruRU))
+        #expect(!russian.isAdded("приветик"))
+        // The app adds a word to the other language and erases this one's.
+        UserDictionary(folder: h.resources.folder, language: .ruRU).add("приветик")
+        h.type("help ")
+        h.engine.flush()
+        #expect(UserDictionary(folder: h.resources.folder, language: .enNZ).info(for: "help")?.uses == 1)
+        UserDictionary(folder: h.resources.folder, language: .enNZ).deleteAll()
+        h.engine.reloadUserDictionaries()
+        #expect(russian.isAdded("приветик"))
+        #expect(h.resources.userDictionary(for: .enNZ)?.items().isEmpty == true)
+    }
+
     @Test func swipeUpReportsAWordThatCouldNotBeSaved() {
         let resources = FixtureResources(folder: Fixtures.unwritableFolder())
         let h = EngineHarness(text: "kia ora ", resources: resources)
@@ -243,6 +367,20 @@ import Testing
         h.engine.swipe(.up)
         #expect(h.notices.last == .wordSaveFailed("ponga"))
         #expect(!h.notices.contains(.wordRemoved("ponga")))
+    }
+
+    @Test func swipeUpWithoutFullAccessSaysTheWordIsKeptForNow() {
+        let h = EngineHarness(text: "kia ora ", resources: FixtureResources(inMemory: true))
+        h.type("ponga")
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .wordKeptForNow("ponga", added: true))
+        #expect(!h.notices.contains(.wordSaveFailed("ponga")))
+        #expect(h.resources.userDictionary(for: .enNZ)?.isAdded("ponga") == true)
+
+        h.engine.swipe(.up)
+        #expect(h.notices.last == .wordKeptForNow("ponga", added: false))
+        #expect(h.resources.userDictionary(for: .enNZ)?.isAdded("ponga") == false)
     }
 
     @Test func apostrophesJoinWords() {

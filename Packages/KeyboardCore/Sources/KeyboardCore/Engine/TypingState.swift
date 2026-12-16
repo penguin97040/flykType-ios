@@ -27,6 +27,9 @@ public enum TypingNotice: Hashable, Sendable {
     /// Adding or removing the word couldn't be saved (for example, the keyboard has no Full
     /// Access and can't write its files). The change only lasts until the keyboard closes.
     case wordSaveFailed(String)
+    /// The keyboard has nowhere to save words (no Full Access), so the add or remove only lasts
+    /// until the keyboard closes. `added` is true for an add.
+    case wordKeptForNow(String, added: Bool)
     case languageChanged(KeyboardLanguage)
 }
 
@@ -66,10 +69,13 @@ public struct TypingState: Hashable, Sendable {
 public protocol LanguageResourceProvider: AnyObject {
     func dictionary(for language: KeyboardLanguage) -> WordDictionary?
     func userDictionary(for language: KeyboardLanguage) -> UserDictionary?
+    /// Every user dictionary handed out so far, so they can all be re-read.
+    var loadedUserDictionaries: [UserDictionary] { get }
 }
 
 /// Loads bundled dictionaries from `<bundle>/<subdirectory>/<language>.fkd` and keeps user
-/// dictionaries in `containerURL` (the App Group container).
+/// dictionaries in `containerURL` (the App Group container). With no container, user
+/// dictionaries are kept in memory only and nothing learned is written anywhere.
 @MainActor
 public final class BundleLanguageResources: LanguageResourceProvider {
     public let bundle: Bundle
@@ -92,9 +98,11 @@ public final class BundleLanguageResources: LanguageResourceProvider {
 
     public func userDictionary(for language: KeyboardLanguage) -> UserDictionary? {
         if let existing = userDictionaries[language] { return existing }
-        guard let containerURL else { return nil }
-        let dictionary = UserDictionary(folder: containerURL, language: language)
+        let dictionary = containerURL.map { UserDictionary(folder: $0, language: language) }
+            ?? UserDictionary(inMemoryFor: language)
         userDictionaries[language] = dictionary
         return dictionary
     }
+
+    public var loadedUserDictionaries: [UserDictionary] { Array(userDictionaries.values) }
 }
