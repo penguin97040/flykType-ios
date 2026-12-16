@@ -985,6 +985,70 @@ import Testing
         off.type("hello.")
         #expect(off.text == "so hello.")
     }
+
+    /// A host like Notes shares only the sentence the cursor is in, so straight after "the. "
+    /// the context is empty, and it reports every change.
+    private func hostLike(_ text: String) -> EngineHarness {
+        let h = EngineHarness(text: text)
+        h.engine.setDocument(SentenceContextDocument(h.document))
+        return h
+    }
+
+    @Test func secondBackspaceUndoesTheCorrectionWhenTheHostSharesOnlyTheSentence() throws {
+        let h = hostLike("Hi there. So ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.typeNotifying("tge.")
+        #expect(h.text == "Hi there. So the. ")
+        h.backspaceNotifying()
+        #expect(h.text == "Hi there. So the.")
+        h.backspaceNotifying()
+        #expect(h.text == "Hi there. So tge")
+        #expect(user.info(for: "the") == nil)
+        h.engine.space()
+        #expect(h.text == "Hi there. So tge ")
+    }
+
+    @Test func secondBackspaceUndoesASplitWhenTheHostSharesOnlyTheSentence() {
+        let h = hostLike("so ")
+        h.typeNotifying("thisis.")
+        #expect(h.text == "so this is. ")
+        h.backspaceNotifying()
+        #expect(h.text == "so this is.")
+        h.backspaceNotifying()
+        #expect(h.text == "so thisis")
+    }
+
+    @Test func backspaceAfterACorrectedWordUndoesItWhenTheHostSharesOnlyTheSentence() {
+        let h = hostLike("Hi there. So ")
+        h.typeNotifying("tge ")
+        h.backspaceNotifying()
+        #expect(h.text == "Hi there. So tge")
+        h.typeNotifying(" thisis ")
+        h.backspaceNotifying()
+        #expect(h.text == "Hi there. So tge thisis")
+    }
+
+    @Test func sendingClearsTheFullStopEvenWhenTheHostSharesOnlyTheSentence() {
+        let h = hostLike("so ")
+        h.typeNotifying("hello.")
+        #expect(h.text == "so hello. ")
+        // A message app empties the field after sending; the empty context alone can't show it.
+        h.document.replaceAll(with: "")
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(h.text == "")
+        h.backspaceNotifying()
+        #expect(h.text == "")
+    }
+
+    @Test func swipeDownCyclesTheFullStopWhenTheHostSharesOnlyTheSentence() {
+        let h = hostLike("so ")
+        h.typeNotifying("hello.")
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(h.text == "so hello, ")
+    }
 }
 
 @MainActor

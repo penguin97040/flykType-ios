@@ -95,6 +95,31 @@ enum Fixtures {
     var documentContextBeforeInput: String? { inner.documentContextBeforeInput }
     var documentContextAfterInput: String? { inner.after.isEmpty ? nil : inner.after }
     var selectedText: String? { nil }
+    var hasText: Bool { inner.hasText }
+    var traits: TextFieldTraits { inner.traits }
+    func insertText(_ text: String) { inner.insertText(text) }
+    func deleteBackward() { inner.deleteBackward() }
+    func adjustTextPosition(byCharacterOffset offset: Int) { inner.adjustTextPosition(byCharacterOffset: offset) }
+}
+
+/// Like the text document proxy in some hosts (Apple Notes, it seems): the context before the
+/// cursor goes back only to the start of the sentence the cursor is in (so straight after
+/// "word. " it is empty), and there is no after-context (nil) at the end of the text.
+@MainActor final class SentenceContextDocument: TextDocument {
+    let inner: InMemoryTextDocument
+    init(_ inner: InMemoryTextDocument) { self.inner = inner }
+    var documentContextBeforeInput: String? {
+        let before = Array(inner.before)
+        var start = 0
+        for i in before.indices.dropLast() where ".!?".contains(before[i]) && before[i + 1].isWhitespace {
+            start = i + 2
+        }
+        for i in before.indices where before[i].isNewline { start = max(start, i + 1) }
+        return String(before[start...])
+    }
+    var documentContextAfterInput: String? { inner.after.isEmpty ? nil : inner.after }
+    var selectedText: String? { nil }
+    var hasText: Bool { inner.hasText }
     var traits: TextFieldTraits { inner.traits }
     func insertText(_ text: String) { inner.insertText(text) }
     func deleteBackward() { inner.deleteBackward() }
@@ -219,6 +244,21 @@ final class EngineHarness {
                 engine.insertCharacter(String(c))
             }
         }
+    }
+
+    /// Like `type`, but tells the engine the text changed after every key, as the host app does
+    /// (its `textDidChange` and `selectionDidChange`).
+    func typeNotifying(_ text: String, matchCase: Bool = true) {
+        for c in text {
+            type(String(c), matchCase: matchCase)
+            engine.documentDidChange()
+        }
+    }
+
+    /// Backspace, then the host's notification that the text changed.
+    func backspaceNotifying() {
+        engine.backspace()
+        engine.documentDidChange()
     }
 
     /// Types an address as a user would with a space after a full stop: wherever a full stop

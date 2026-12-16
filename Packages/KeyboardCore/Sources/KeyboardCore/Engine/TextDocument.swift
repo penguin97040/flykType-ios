@@ -139,6 +139,8 @@ public protocol TextDocument: AnyObject {
     var documentContextAfterInput: String? { get }
     var selectedText: String? { get }
     var traits: TextFieldTraits { get }
+    /// Whether the field has any text at all, even where the host shares no context.
+    var hasText: Bool { get }
     func insertText(_ text: String)
     /// Deletes one character (a whole emoji or combined character) before the cursor.
     func deleteBackward()
@@ -158,6 +160,7 @@ public final class InMemoryTextDocument: TextDocument {
     /// Simulates a host that shares no context at all.
     public var hidesContext = false
     public var selectedText: String? { nil }
+    public var hasText: Bool { !before.isEmpty || !after.isEmpty }
 
     public init(_ text: String = "", traits: TextFieldTraits = TextFieldTraits()) {
         self.before = text

@@ -1483,11 +1483,22 @@ public final class TypingEngine {
     }
 
     /// Checks the end of the text before the cursor. A context cut short by the host is checked
-    /// as far as it goes; a missing context counts as a match.
+    /// as far as it goes; a missing context counts as a match. Some hosts (Notes, it seems)
+    /// share only the sentence the cursor is in, so straight after "word. " the context is empty:
+    /// that matches text ending a sentence, but nothing else, and not once the field is empty
+    /// (a message app clears it after sending).
     private func contextEnds(with text: String) -> Bool {
-        guard let context = document?.documentContextBeforeInput else { return true }
-        if context.count < text.count { return !context.isEmpty && text.hasSuffix(context) }
+        guard let document, let context = document.documentContextBeforeInput else { return true }
+        if context.isEmpty, !text.isEmpty { return document.hasText && Self.endsSentence(text) }
+        if context.count < text.count { return text.hasSuffix(context) }
         return context.hasSuffix(text)
+    }
+
+    /// Text ending in ".", "!", "?" or "…" and then spaces, where a host may start a new sentence.
+    private static func endsSentence(_ text: String) -> Bool {
+        let trimmed = text.reversed().drop { $0 == " " }
+        guard trimmed.count < text.count, let mark = trimmed.first else { return false }
+        return ".!?\u{2026}".contains(mark)
     }
 
     /// Replaces `old` (just before the cursor) with `new`, deleting only what differs.

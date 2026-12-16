@@ -13,6 +13,7 @@ final class ProxyTextDocument: TextDocument {
     var documentContextBeforeInput: String? { proxy().documentContextBeforeInput }
     var documentContextAfterInput: String? { proxy().documentContextAfterInput }
     var selectedText: String? { proxy().selectedText }
+    var hasText: Bool { proxy().hasText }
 
     var traits: TextFieldTraits {
         let p = proxy()

@@ -15,6 +15,7 @@ final class TextViewDocument: TextDocument {
     }
 
     private var text: NSString { (textView?.text ?? "") as NSString }
+    var hasText: Bool { text.length > 0 }
     private var selection: NSRange { textView?.selectedRange ?? NSRange(location: 0, length: 0) }
 
     var documentContextBeforeInput: String? {
