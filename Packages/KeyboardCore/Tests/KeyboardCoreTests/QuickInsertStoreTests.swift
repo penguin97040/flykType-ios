@@ -295,6 +295,100 @@ final class FakeKeychainItem: KeychainItemAccess, @unchecked Sendable {
         #expect(try QuickInsertStore(keychain: fake).load() == [Self.email, Self.mobile, Self.work])
     }
 
+    // MARK: Deleting and editing while the Keychain can't be written
+
+    /// A store whose Keychain held [email, mobile] and was read, then stopped taking writes.
+    static func storeInFallback(_ defaults: UserDefaults, _ fake: FakeKeychainItem) throws -> (SettingsStore, KeyboardSettings) {
+        try QuickInsertStore(keychain: fake).save([Self.email, Self.mobile])
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults)
+        let settings = store.load()
+        #expect(settings.quickInserts == [Self.email, Self.mobile])
+        fake.writeFailure = KeychainError(status: KeychainError.missingEntitlementStatus)
+        return (store, settings)
+    }
+
+    @Test func aQuickInsertDeletedInFallbackStaysDeleted() throws {
+        let defaults = Self.freshDefaults()
+        let fake = FakeKeychainItem()
+        var (store, settings) = try Self.storeInFallback(defaults, fake)
+        settings.quickInserts.removeAll { $0.id == Self.mobile.id }
+        settings.quickInserts.append(Self.work)
+        store.save(settings)
+        #expect(store.quickInsertsInSettingsFile)
+        #expect(Self.blobText(defaults).contains(Self.mobile.id.uuidString))
+        // Another change in fallback keeps the record.
+        settings.keyStyle = .joined
+        store.save(settings)
+        #expect(Self.blobText(defaults).contains(Self.mobile.id.uuidString))
+        #expect(try QuickInsertStore(keychain: fake).load() == [Self.email, Self.mobile])
+
+        fake.writeFailure = nil
+        store.retryKeychain()
+        #expect(store.load().quickInserts == [Self.email, Self.work])
+        #expect(try QuickInsertStore(keychain: fake).load() == [Self.email, Self.work])
+        #expect(!store.quickInsertsInSettingsFile)
+
+        // The record goes with the quick inserts once they're in the Keychain.
+        let text = Self.blobText(defaults)
+        #expect(!text.contains("deletedQuickInsertIDs"))
+        #expect(!text.contains("quickInserts"))
+        #expect(!text.contains(Self.mobile.id.uuidString))
+        #expect(text.contains("joined"))
+        // And another copy reading afterwards sees the same.
+        let other = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults)
+        #expect(other.load().quickInserts == [Self.email, Self.work])
+    }
+
+    @Test func deletingEveryQuickInsertInFallbackStaysDeleted() throws {
+        let defaults = Self.freshDefaults()
+        let fake = FakeKeychainItem()
+        var (store, settings) = try Self.storeInFallback(defaults, fake)
+        settings.quickInserts = []
+        store.save(settings)
+        fake.writeFailure = nil
+        store.retryKeychain()
+        #expect(store.load().quickInserts.isEmpty)
+        #expect(fake.data == nil)
+        #expect(!Self.blobText(defaults).contains("deletedQuickInsertIDs"))
+    }
+
+    @Test func anEditInFallbackWinsOverTheKeychainCopy() throws {
+        let defaults = Self.freshDefaults()
+        let fake = FakeKeychainItem()
+        var (store, settings) = try Self.storeInFallback(defaults, fake)
+        settings.quickInserts[1].text = "027 111 1111"
+        store.save(settings)
+        fake.writeFailure = nil
+        store.retryKeychain()
+        let expected = [Self.email, QuickInsert(id: Self.mobile.id, label: "Mobile", text: "027 111 1111")]
+        #expect(store.load().quickInserts == expected)
+        #expect(try QuickInsertStore(keychain: fake).load() == expected)
+    }
+
+    @Test func aDeletedThenReAddedQuickInsertIsKept() {
+        let merged = SettingsStore.mergeQuickInserts(keychain: [Self.email, Self.mobile], settings: [Self.mobile], deleted: [Self.mobile.id, Self.email.id])
+        #expect(merged == [Self.mobile])
+    }
+
+    @Test func settingsWithoutADeletionRecordStillLoad() throws {
+        // Saved by 0.1.1 and by builds before the record existed.
+        let defaults = Self.freshDefaults()
+        defaults.set(try Self.oldBlob([Self.work]), forKey: SettingsStore.settingsKey)
+        let fake = FakeKeychainItem()
+        try QuickInsertStore(keychain: fake).save([Self.email])
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults)
+        let settings = store.load()
+        #expect(settings.quickInserts == [Self.email, Self.work])
+        #expect(settings.keyStyle == .joined)
+        // A damaged record is ignored, and the settings still decode with it present.
+        let damaged = Data(#"{"keyStyle":"joined","deletedQuickInsertIDs":[7,"not-a-uuid"]}"#.utf8)
+        #expect(try JSONDecoder().decode(KeyboardSettings.self, from: damaged).keyStyle == .joined)
+        let other = Self.freshDefaults()
+        other.set(damaged, forKey: SettingsStore.settingsKey)
+        let reader = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: other)
+        #expect(reader.load().quickInserts == [Self.email, Self.work])
+    }
+
     // MARK: Retrying and the settings file
 
     @Test func aFailedWriteIsNotRetriedUntilTheAppComesBack() throws {

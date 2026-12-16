@@ -303,10 +303,14 @@ public final class SettingsStore: @unchecked Sendable {
 
     /// Quick inserts from the Keychain and from the settings together: the Keychain's order,
     /// then any only in the settings. Where both have the same `id`, the settings' copy wins (it
-    /// was saved while the Keychain couldn't be used, so it is the newer).
-    public static func mergeQuickInserts(keychain: [QuickInsert], settings: [QuickInsert]) -> [QuickInsert] {
+    /// was saved while the Keychain couldn't be used, so it is the newer, edits included).
+    /// Keychain items whose `id` is in `deleted` (deleted while the Keychain couldn't be used)
+    /// are left out, unless the settings have them again.
+    public static func mergeQuickInserts(keychain: [QuickInsert], settings: [QuickInsert], deleted: Set<UUID> = []) -> [QuickInsert] {
         let fromSettings = Dictionary(settings.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        var merged = keychain.map { fromSettings[$0.id] ?? $0 }
+        var merged = keychain.compactMap { item in
+            fromSettings[item.id] ?? (deleted.contains(item.id) ? nil : item)
+        }
         let inKeychain = Set(keychain.map(\.id))
         merged += settings.filter { !inKeychain.contains($0.id) }
         return merged
@@ -342,17 +346,18 @@ public final class SettingsStore: @unchecked Sendable {
             settings = decoded
         }
         let fromBlob = settings.quickInserts
+        let deleted = deletedQuickInsertIDs()
         var inBlob = true
         if let quickInsertStore, !lock.withLock({ keychainFailed }) {
             do {
                 let stored = try quickInsertStore.load() ?? []
-                if fromBlob.isEmpty {
+                if fromBlob.isEmpty && deleted.isEmpty {
                     settings.quickInserts = stored
                     inBlob = false
                 } else {
-                    // Left by an earlier version, or kept here while the Keychain couldn't be
-                    // used: merge rather than replace what the Keychain has.
-                    let merged = Self.mergeQuickInserts(keychain: stored, settings: fromBlob)
+                    // Left by an earlier version, or kept (and deleted from) here while the
+                    // Keychain couldn't be used: merge rather than replace what it has.
+                    let merged = Self.mergeQuickInserts(keychain: stored, settings: fromBlob, deleted: deleted)
                     settings.quickInserts = merged
                     if merged != stored { try quickInsertStore.save(merged) }
                     removeQuickInsertsFromBlob()
@@ -391,7 +396,14 @@ public final class SettingsStore: @unchecked Sendable {
         } else {
             inBlob = true
         }
-        writeBlob(settings, quickInserts: inBlob ? settings.quickInserts : nil)
+        var deleted: Set<UUID> = []
+        if inBlob, quickInsertStore != nil {
+            // Remember quick inserts deleted here, so the merge doesn't bring back the
+            // Keychain's copy of them.
+            let kept = Set(settings.quickInserts.map(\.id))
+            deleted = deletedQuickInsertIDs().union((last ?? []).map(\.id)).subtracting(kept)
+        }
+        writeBlob(settings, quickInserts: inBlob ? settings.quickInserts : nil, deleted: deleted)
         lock.withLock {
             lastQuickInserts = settings.quickInserts
             quickInsertsInBlob = inBlob
@@ -399,35 +411,59 @@ public final class SettingsStore: @unchecked Sendable {
         postChangeNotification()
     }
 
-    /// Removes the quick inserts from the latest settings in the App Group, leaving every other
-    /// setting as it is now (another process may have changed one since this one read them).
+    /// Settings key for the ids of quick inserts deleted while they were kept in the settings.
+    /// Older versions ignore it.
+    static let deletedQuickInsertIDsKey = "deletedQuickInsertIDs"
+
+    /// The ids recorded as deleted in the latest settings. Anything unreadable is ignored.
+    private func deletedQuickInsertIDs() -> Set<UUID> {
+        guard let data = defaults.data(forKey: Self.settingsKey),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let ids = object[Self.deletedQuickInsertIDsKey] as? [Any]
+        else { return [] }
+        return Set(ids.compactMap { ($0 as? String).flatMap(UUID.init(uuidString:)) })
+    }
+
+    /// Removes the quick inserts and the deletion record from the latest settings in the App
+    /// Group, leaving every other setting as it is now (another process may have changed one
+    /// since this one read them).
     private func removeQuickInsertsFromBlob() {
         guard let data = defaults.data(forKey: Self.settingsKey),
-              var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              object.removeValue(forKey: "quickInserts") != nil,
+              var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return }
+        let removedInserts = object.removeValue(forKey: "quickInserts") != nil
+        let removedRecord = object.removeValue(forKey: Self.deletedQuickInsertIDsKey) != nil
+        guard removedInserts || removedRecord,
               let cleaned = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         else { return }
         defaults.set(cleaned, forKey: Self.settingsKey)
     }
 
-    /// The settings with, when given, quick inserts kept alongside them.
+    /// The settings with, when given, quick inserts and deleted quick insert ids kept alongside.
     private struct StoredSettings: Encodable {
         var settings: KeyboardSettings
         var quickInserts: [QuickInsert]?
+        var deleted: Set<UUID>
 
-        private enum CodingKeys: String, CodingKey { case quickInserts }
+        private enum CodingKeys: String, CodingKey {
+            case quickInserts
+            case deleted = "deletedQuickInsertIDs"
+        }
 
         func encode(to encoder: any Encoder) throws {
             try settings.encode(to: encoder)
+            var c = encoder.container(keyedBy: CodingKeys.self)
             if let quickInserts, !quickInserts.isEmpty {
-                var c = encoder.container(keyedBy: CodingKeys.self)
                 try c.encode(quickInserts, forKey: .quickInserts)
+            }
+            if !deleted.isEmpty {
+                try c.encode(deleted.map(\.uuidString).sorted(), forKey: .deleted)
             }
         }
     }
 
-    private func writeBlob(_ settings: KeyboardSettings, quickInserts: [QuickInsert]?) {
-        guard let data = try? JSONEncoder().encode(StoredSettings(settings: settings, quickInserts: quickInserts)) else { return }
+    private func writeBlob(_ settings: KeyboardSettings, quickInserts: [QuickInsert]?, deleted: Set<UUID> = []) {
+        guard let data = try? JSONEncoder().encode(StoredSettings(settings: settings, quickInserts: quickInserts, deleted: deleted)) else { return }
         defaults.set(data, forKey: Self.settingsKey)
     }
 
