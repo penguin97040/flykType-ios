@@ -9,9 +9,19 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         host: self
     )
 
+    /// The keyboard's view is the controller's view from the start. In other apps iOS places it
+    /// in a container that sizes its contents by autoresizing, not Auto Layout, so the view must
+    /// follow the container's width and height; left to Auto Layout alone it ends up 0 points
+    /// wide and the keyboard shows blank. Its height constraint still sets the keyboard's height.
+    override func loadView() {
+        let inputView = controller.inputView
+        inputView.translatesAutoresizingMaskIntoConstraints = true
+        inputView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view = inputView
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        inputView = controller.inputView
         registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitVerticalSizeClass.self]) { (self: Self, _) in
             self.controller.environmentDidChange()
             self.controller.documentDidChange()
