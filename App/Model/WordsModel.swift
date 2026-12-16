@@ -50,36 +50,40 @@ final class WordsModel {
         guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return }
         dictionary.add(trimmed)
         reload()
+        store.postWordsChangeNotification()
     }
 
     /// Forgets a word the user added; learned words are forgotten entirely.
     func forget(_ item: UserDictionary.Item) {
         dictionary.delete(item.word)
         reload()
+        store.postWordsChangeNotification()
     }
 
     func block(_ item: UserDictionary.Item) {
         dictionary.block(item.word)
         reload()
+        store.postWordsChangeNotification()
     }
 
     func unblock(_ item: UserDictionary.Item) {
         dictionary.unblock(item.word)
         reload()
+        store.postWordsChangeNotification()
     }
 
     /// Forgets the words learned from use. Added and blocked words stay.
     func deleteLearned() {
         dictionary.deleteLearnedWords()
         reload()
-        store.postChangeNotification()
+        store.postWordsChangeNotification()
     }
 
     /// Forgets the recently used emojis. Returns false if they couldn't be removed.
     @discardableResult
     func clearRecentEmoji() -> Bool {
         let cleared = RecentEmojiStore(folder: folder).clear()
-        store.postChangeNotification()
+        store.postWordsChangeNotification()
         return cleared
     }
 
@@ -94,7 +98,7 @@ final class WordsModel {
         }
         if !RecentEmojiStore(folder: folder).clear() { erased = false }
         reload()
-        store.postChangeNotification()
+        store.postWordsChangeNotification()
         return erased
     }
 }

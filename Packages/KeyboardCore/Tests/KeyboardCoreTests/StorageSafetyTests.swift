@@ -252,6 +252,51 @@ import Testing
         #expect(UserDictionary(folder: shared, language: .enNZ).info(for: "mate")?.uses == 3)
     }
 
+    @Test func legacyWordsAreNeverMergedTwice() throws {
+        let legacy = Fixtures.temporaryFolder().appendingPathComponent("flykType", isDirectory: true)
+        let shared = Fixtures.temporaryFolder()
+        let old = UserDictionary(folder: legacy, language: .enNZ)
+        old.recordUse("mate")
+        old.recordUse("mate")
+        #expect(old.save())
+
+        // The old folder can't be changed, so the old file can't be deleted.
+        let oldFolder = legacy.appendingPathComponent("UserDictionary", isDirectory: true)
+        try Self.setPermissions(0o555, of: oldFolder)
+        defer { try? Self.setPermissions(0o755, of: oldFolder) }
+
+        #expect(!LegacyLocalData.migrate(from: legacy, into: shared))
+        #expect(UserDictionary(folder: shared, language: .enNZ).info(for: "mate")?.uses == 2)
+        #expect(FileManager.default.fileExists(atPath: LegacyLocalData.markerURL(for: .enNZ, in: shared).path))
+        #expect(!LegacyLocalData.migrate(from: legacy, into: shared))
+        #expect(UserDictionary(folder: shared, language: .enNZ).info(for: "mate")?.uses == 2)
+
+        // Once the folder can be changed again, the old file goes.
+        try Self.setPermissions(0o755, of: oldFolder)
+        #expect(LegacyLocalData.migrate(from: legacy, into: shared))
+        #expect(UserDictionary(folder: shared, language: .enNZ).info(for: "mate")?.uses == 2)
+        #expect(!FileManager.default.fileExists(atPath: legacy.path))
+    }
+
+    @Test func legacyWordsAreEmptiedWhenNoMarkerCanBeWritten() throws {
+        let legacy = Fixtures.temporaryFolder().appendingPathComponent("flykType", isDirectory: true)
+        let shared = Fixtures.temporaryFolder()
+        let old = UserDictionary(folder: legacy, language: .enNZ)
+        old.recordUse("mate")
+        #expect(old.save())
+        // The shared dictionary exists, but no marker folder can be made.
+        let sharedEnglish = UserDictionary(folder: shared, language: .enNZ)
+        sharedEnglish.add("kiwi")
+        try Data("x".utf8).write(to: shared.appendingPathComponent("LegacyMigration"))
+        let oldFolder = legacy.appendingPathComponent("UserDictionary", isDirectory: true)
+        try Self.setPermissions(0o555, of: oldFolder)
+        defer { try? Self.setPermissions(0o755, of: oldFolder) }
+
+        #expect(!LegacyLocalData.migrate(from: legacy, into: shared))
+        #expect(!LegacyLocalData.migrate(from: legacy, into: shared))
+        #expect(UserDictionary(folder: shared, language: .enNZ).info(for: "mate")?.uses == 1)
+    }
+
     @Test func unreadableLegacyDataIsLeftInPlace() throws {
         let legacy = Fixtures.temporaryFolder()
         let shared = Fixtures.temporaryFolder()
@@ -262,12 +307,23 @@ import Testing
     }
 }
 
-@Suite struct EraseTests {
-    @Test func eraseRemovesEvenAFileThatCantBeRead() throws {
+@Suite(.serialized) struct EraseTests {
+    /// The file's top-level JSON.
+    private static func json(at url: URL) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    }
+
+    /// A clock the test moves by hand.
+    final class ManualClock: @unchecked Sendable {
+        var seconds: Double = 1_700_000_000
+        func date() -> Date { Date(timeIntervalSince1970: seconds) }
+    }
+
+    @Test func eraseReplacesEvenAFileThatCantBeRead() throws {
         let folder = Fixtures.temporaryFolder()
         let url = folder.appendingPathComponent("UserDictionary/en-NZ.json")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(#"{"version":9,"words":{}}"#.utf8).write(to: url)
+        try Data(#"{"version":9,"words":{"kiwi":{"added":true}}}"#.utf8).write(to: url)
         let user = UserDictionary(folder: folder, language: .enNZ)
         #expect(user.fileProblem == .newerVersion(9))
         user.recordUse("mate")
@@ -275,9 +331,165 @@ import Testing
         #expect(user.fileProblem == nil)
         #expect(!user.hasUnsavedChanges)
         #expect(user.items().isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: url.path))
-        // Erasing again, with no file, is fine.
+        let erased = try Self.json(at: url)
+        #expect(erased["version"] as? Int == UserDictionary.fileVersion)
+        #expect((erased["words"] as? [String: Any])?.isEmpty == true)
+        #expect(erased["erasedAt"] is Double)
+        #expect(UserDictionary(folder: folder, language: .enNZ).items().isEmpty)
+        // Erasing again is fine, and so is erasing a dictionary with no file.
         #expect(user.erase())
         #expect(UserDictionary(inMemoryFor: .enNZ).erase())
+    }
+
+    @Test func eraseReplacesAFileWithoutReadPermission() throws {
+        let folder = Fixtures.temporaryFolder()
+        let user = UserDictionary(folder: folder, language: .enNZ)
+        user.add("kiwi")
+        let url = try #require(user.fileURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path) }
+        #expect(user.erase())
+        #expect(UserDictionary(folder: folder, language: .enNZ).items().isEmpty)
+    }
+
+    @Test func unsavedUsesDontSurviveAnEraseElsewhere() throws {
+        let folder = Fixtures.temporaryFolder()
+        let clock = ManualClock()
+        let keyboard = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        let app = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        keyboard.add("ponga")
+        keyboard.recordUse("mate")
+        keyboard.recordUse("secret")
+        #expect(keyboard.hasUnsavedChanges)
+
+        clock.seconds += 1
+        #expect(app.erase())
+
+        clock.seconds += 1
+        keyboard.reload()
+        #expect(!keyboard.hasUnsavedChanges)
+        #expect(keyboard.items().isEmpty)
+        #expect(keyboard.save())
+        let url = try #require(keyboard.fileURL)
+        #expect((try Self.json(at: url)["words"] as? [String: Any])?.isEmpty == true)
+        #expect(UserDictionary(folder: folder, language: .enNZ).items().isEmpty)
+    }
+
+    @Test func unsavedUsesAreDroppedWhenSavingWithoutReloading() throws {
+        let folder = Fixtures.temporaryFolder()
+        let clock = ManualClock()
+        let keyboard = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        let app = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        keyboard.recordUse("mate")
+        #expect(app.erase())
+        // Saving merges into the erased file, so it has to drop the old use itself.
+        #expect(keyboard.save())
+        #expect(UserDictionary(folder: folder, language: .enNZ).items().isEmpty)
+        #expect(keyboard.items().isEmpty)
+    }
+
+    @Test func usesAfterAnEraseAreKept() throws {
+        let folder = Fixtures.temporaryFolder()
+        let clock = ManualClock()
+        let keyboard = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        let app = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        keyboard.recordUse("before")
+        clock.seconds += 1
+        #expect(app.erase())
+        // Typed after the erase, before the keyboard has noticed it.
+        clock.seconds += 1
+        keyboard.recordUse("after")
+        #expect(keyboard.save())
+        // And typed after noticing it, even with the clock on the same second.
+        keyboard.reload()
+        keyboard.recordUse("later")
+        #expect(keyboard.save())
+        let reopened = UserDictionary(folder: folder, language: .enNZ)
+        #expect(reopened.items().map(\.word) == ["after", "later"])
+        // The erasing copy can learn again straight away too.
+        app.recordUse("again")
+        #expect(app.save())
+        #expect(UserDictionary(folder: folder, language: .enNZ).info(for: "again")?.uses == 1)
+    }
+
+    @Test func aClockThatWasAheadDoesntStopLearning() throws {
+        let folder = Fixtures.temporaryFolder()
+        let clock = ManualClock()
+        let keyboard = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        let app = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        clock.seconds += 365 * 86_400
+        #expect(app.erase())
+        clock.seconds -= 365 * 86_400
+        keyboard.reload()
+        keyboard.recordUse("mate")
+        #expect(keyboard.save())
+        #expect(UserDictionary(folder: folder, language: .enNZ).info(for: "mate")?.uses == 1)
+    }
+
+    @Test func unsavedUsesDontSurviveDeletingLearnedWordsElsewhere() throws {
+        let folder = Fixtures.temporaryFolder()
+        let clock = ManualClock()
+        let keyboard = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        let app = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        keyboard.add("ponga")
+        keyboard.recordUse("ponga")
+        keyboard.recordUse("mate")
+        #expect(keyboard.save())
+        keyboard.recordUse("mate")
+        keyboard.recordUse("secret")
+        // An added word typed before the clear keeps its mark, not the unsaved use.
+        keyboard.recordUse("ponga")
+
+        clock.seconds += 1
+        app.reload()
+        #expect(app.deleteLearnedWords())
+        let url = try #require(app.fileURL)
+        #expect(try Self.json(at: url)["learnedClearedAt"] is Double)
+
+        clock.seconds += 1
+        keyboard.reload()
+        #expect(keyboard.items().map(\.word) == ["ponga"])
+        #expect(keyboard.info(for: "ponga")?.uses == 1)
+        #expect(keyboard.save())
+        let reopened = UserDictionary(folder: folder, language: .enNZ)
+        #expect(reopened.items().map(\.word) == ["ponga"])
+        #expect(reopened.info(for: "ponga")?.uses == 1)
+
+        // Uses recorded after it are kept.
+        keyboard.recordUse("mate")
+        #expect(keyboard.save())
+        #expect(UserDictionary(folder: folder, language: .enNZ).info(for: "mate")?.uses == 1)
+    }
+
+    @Test func deleteAllElsewhereAlsoDropsUnsavedChanges() throws {
+        let folder = Fixtures.temporaryFolder()
+        let clock = ManualClock()
+        let keyboard = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        let app = UserDictionary(folder: folder, language: .enNZ, now: { clock.date() })
+        keyboard.recordUse("mate")
+        clock.seconds += 1
+        #expect(app.deleteAll())
+        clock.seconds += 1
+        #expect(keyboard.save())
+        #expect(UserDictionary(folder: folder, language: .enNZ).items().isEmpty)
+    }
+
+    @Test func markersAreReadLenientlyAndOlderFilesStillLoad() throws {
+        let folder = Fixtures.temporaryFolder()
+        let url = folder.appendingPathComponent("UserDictionary/en-NZ.json")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"version":1,"words":{"kiwi":{"added":true}},"erasedAt":"soon","generation":-4}"#.utf8).write(to: url)
+        let user = UserDictionary(folder: folder, language: .enNZ)
+        #expect(user.fileProblem == nil)
+        #expect(user.isAdded("kiwi"))
+        user.recordUse("mate")
+        #expect(user.save())
+        #expect(UserDictionary(folder: folder, language: .enNZ).info(for: "mate")?.uses == 1)
+        // Ordinary saves don't add markers.
+        let plain = Fixtures.temporaryFolder()
+        let fresh = UserDictionary(folder: plain, language: .enNZ)
+        fresh.add("kiwi")
+        let written = try Self.json(at: try #require(fresh.fileURL))
+        #expect(Set(written.keys) == ["version", "words"])
     }
 }

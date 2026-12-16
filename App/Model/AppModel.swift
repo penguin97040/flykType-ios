@@ -23,8 +23,12 @@ final class AppModel {
                 toSave.enabledLanguages = stored.enabledLanguages
             }
             store.save(toSave)
+            quickInsertsInSettingsFile = store.quickInsertsInSettingsFile
         }
     }
+
+    /// True when quick inserts are kept in the settings file because the Keychain isn't available.
+    private(set) var quickInsertsInSettingsFile = false
 
     @ObservationIgnored private var isReloading = false
 
@@ -32,6 +36,7 @@ final class AppModel {
     /// Called whenever the app comes to the front, so the app never writes back stale values.
     func reloadFromStore() {
         let stored = store.load()
+        quickInsertsInSettingsFile = store.quickInsertsInSettingsFile
         guard stored != settings else { return }
         isReloading = true
         var merged = stored
@@ -43,9 +48,10 @@ final class AppModel {
     }
 
     init() {
-        let store = SettingsStore(appGroupID: SettingsStore.bundleAppGroupID)
+        let store = SettingsStore.forMainBundle()
         self.store = store
         var loaded = store.load()
+        self.quickInsertsInSettingsFile = store.quickInsertsInSettingsFile
         // `-flykSampleQuickInserts YES` fills in two example items for screenshots.
         if Self.showsSampleQuickInserts {
             loaded.quickInserts = [

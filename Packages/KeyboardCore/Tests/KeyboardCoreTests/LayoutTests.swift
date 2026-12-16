@@ -148,11 +148,16 @@ import Testing
         #expect(settings.themeID == "ponga")
     }
 
-    @Test func quickInsertsRoundTrip() throws {
+    @Test func quickInsertsAreNotEncodedWithTheSettings() throws {
         var settings = KeyboardSettings()
         settings.quickInserts = [QuickInsert(label: "Email", text: "someone@example.co.nz")]
+        settings.keyStyle = .joined
         let data = try JSONEncoder().encode(settings)
-        let back = try JSONDecoder().decode(KeyboardSettings.self, from: data)
+        #expect(!String(decoding: data, as: UTF8.self).contains("someone@example"))
+        var back = try JSONDecoder().decode(KeyboardSettings.self, from: data)
+        #expect(back.quickInserts.isEmpty)
+        #expect(back.keyStyle == .joined)
+        back.quickInserts = settings.quickInserts
         #expect(back == settings)
     }
 

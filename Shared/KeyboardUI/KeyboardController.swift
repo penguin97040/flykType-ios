@@ -18,6 +18,8 @@ protocol KeyboardHost: AnyObject {
 extension Notification.Name {
     /// Posted on the main queue when the shared settings change in any process.
     static let flykSettingsChanged = Notification.Name("app.flyktype.settingsChanged.local")
+    /// Posted on the main queue when the app changes words or recent emojis.
+    static let flykWordsChanged = Notification.Name("app.flyktype.wordsChanged.local")
 }
 
 /// Owns the typing engine, the text document and the keyboard view, and connects them. The
@@ -44,6 +46,7 @@ final class KeyboardController {
     }
     private var quickInserts: [QuickInsert] { quickInsertsOverride ?? settings.quickInserts }
     private var settingsObserver: NSObjectProtocol?
+    private var wordsObserver: NSObjectProtocol?
     private var isListeningForSettings = false
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
@@ -75,7 +78,7 @@ final class KeyboardController {
         KeyboardFonts.ensureRegistered()
         self.document = document
         self.host = host
-        let store = SettingsStore(appGroupID: SettingsStore.bundleAppGroupID)
+        let store = SettingsStore.forMainBundle()
         settingsStore = store
         settings = store.load()
         // Without Full Access the keyboard can't write to the App Group container, and the
@@ -106,17 +109,19 @@ final class KeyboardController {
         Self.startListeningForSettingsChanges()
         isListeningForSettings = true
         settingsObserver = NotificationCenter.default.addObserver(forName: .flykSettingsChanged, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.reloadSettings()
-                // The app also sends this after changing or erasing words and recent emojis.
-                self?.reloadSharedData()
-            }
+            MainActor.assumeIsolated { self?.reloadSettings() }
+        }
+        // Sent by the app after changing, deleting or erasing words and recent emojis. Not
+        // sent for settings, so switching language on the space bar doesn't re-read the words.
+        wordsObserver = NotificationCenter.default.addObserver(forName: .flykWordsChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reloadSharedData() }
         }
         refreshAppearance()
     }
 
     isolated deinit {
         if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver) }
+        if let wordsObserver { NotificationCenter.default.removeObserver(wordsObserver) }
         if isListeningForSettings { Self.stopListeningForSettingsChanges() }
     }
 
@@ -365,26 +370,34 @@ final class KeyboardController {
     /// Identifies this process's Darwin observer, so it can be removed again.
     private nonisolated(unsafe) static let darwinObserverToken = UnsafeMutableRawPointer.allocate(byteCount: 1, alignment: 1)
 
-    /// Turns the cross-process Darwin notification into a local one on the main queue.
+    /// Turns the cross-process Darwin notifications into local ones on the main queue.
     private static func startListeningForSettingsChanges() {
         listenerCount += 1
         guard listenerCount == 1 else { return }
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
         CFNotificationCenterAddObserver(
-            CFNotificationCenterGetDarwinNotifyCenter(), darwinObserverToken,
+            center, darwinObserverToken,
             { _, _, _, _, _ in
                 DispatchQueue.main.async { NotificationCenter.default.post(name: .flykSettingsChanged, object: nil) }
             },
             SettingsStore.changeNotification as CFString, nil, .deliverImmediately
+        )
+        CFNotificationCenterAddObserver(
+            center, darwinObserverToken,
+            { _, _, _, _, _ in
+                DispatchQueue.main.async { NotificationCenter.default.post(name: .flykWordsChanged, object: nil) }
+            },
+            SettingsStore.wordsChangeNotification as CFString, nil, .deliverImmediately
         )
     }
 
     private static func stopListeningForSettingsChanges() {
         listenerCount = max(0, listenerCount - 1)
         guard listenerCount == 0 else { return }
-        CFNotificationCenterRemoveObserver(
-            CFNotificationCenterGetDarwinNotifyCenter(), darwinObserverToken,
-            CFNotificationName(SettingsStore.changeNotification as CFString), nil
-        )
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        for name in [SettingsStore.changeNotification, SettingsStore.wordsChangeNotification] {
+            CFNotificationCenterRemoveObserver(center, darwinObserverToken, CFNotificationName(name as CFString), nil)
+        }
     }
 
     /// Saves the language chosen on the keyboard, so it reopens in the last-used language.

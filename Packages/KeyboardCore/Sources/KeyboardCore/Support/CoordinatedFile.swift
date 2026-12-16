@@ -54,6 +54,24 @@ enum CoordinatedFile {
         return written
     }
 
+    /// Like `update`, but a file that can't be read (no permission, too large) is passed to
+    /// `make` as nil and replaced rather than left alone. For erasing.
+    static func replace(_ url: URL, maximumSize: Int? = nil, _ make: (Data?) throws -> Data) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var coordinationError: NSError?
+        var thrown: Error?
+        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: url, options: [.forReplacing], error: &coordinationError) { writeURL in
+            do {
+                let current = try? contents(of: writeURL, maximumSize: maximumSize)
+                try make(current ?? nil).write(to: writeURL, options: .atomic)
+            } catch {
+                thrown = error
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        if let thrown { throw thrown }
+    }
+
     /// Deletes the file under a coordinated write. A file that is already gone is not an error.
     static func remove(_ url: URL) throws {
         var coordinationError: NSError?

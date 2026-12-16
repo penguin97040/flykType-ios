@@ -2,6 +2,9 @@
 // go in Config/Local.xcconfig, which is ignored by Git.
 FLYK_BUNDLE_ID = app.flyktype.ios
 FLYK_APP_GROUP = group.app.flyktype.shared
+// Keychain group shared by the app and the keyboard (for quick inserts). The team prefix
+// is added when signing.
+FLYK_KEYCHAIN_GROUP = $(FLYK_BUNDLE_ID).shared
 DEVELOPMENT_TEAM =
 CODE_SIGN_STYLE = Automatic
 SWIFT_VERSION = 6.0

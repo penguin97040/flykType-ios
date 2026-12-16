@@ -22,6 +22,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>FlykAppGroup</key>
 	<string>$(FLYK_APP_GROUP)</string>
+	<key>FlykKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)$(FLYK_KEYCHAIN_GROUP)</string>
 	<key>UIAppFonts</key>
 	<array>
 		<string>Assets/Fonts/Geist-Regular.ttf</string>

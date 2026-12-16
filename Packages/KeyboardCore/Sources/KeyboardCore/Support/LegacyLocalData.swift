@@ -3,7 +3,17 @@ import Foundation
 /// Earlier builds kept the keyboard's learned words and recent emojis in its own folder when it
 /// had no shared container. Now they are kept in memory only in that case. This moves anything
 /// left in that old folder into the shared container, then deletes it.
+///
+/// Once a language's words are merged, a marker file is written in the shared container
+/// (`LegacyMigration/<language>.done`). A later run that finds the marker never merges that
+/// language again, so if the old file couldn't be deleted its use counts aren't added twice.
 public enum LegacyLocalData {
+    /// The marker saying `language`'s old words were merged into `sharedFolder`.
+    static func markerURL(for language: KeyboardLanguage, in sharedFolder: URL) -> URL {
+        sharedFolder.appendingPathComponent("LegacyMigration", isDirectory: true)
+            .appendingPathComponent("\(language.rawValue).done")
+    }
+
     /// Merges the user dictionaries and recent emojis in `legacyFolder` into those in
     /// `sharedFolder`, deleting each old file once its contents are saved in the shared one.
     /// A file that can't be read, or whose contents can't be saved, is left where it is.
@@ -17,21 +27,40 @@ public enum LegacyLocalData {
         var leftBehind = false
 
         for language in KeyboardLanguage.allCases {
-            let old = UserDictionary(folder: legacyFolder, language: language)
-            guard let oldURL = old.fileURL, fileManager.fileExists(atPath: oldURL.path) else { continue }
-            guard old.fileProblem == nil else {
-                leftBehind = true
-                continue
-            }
-            let words = old.snapshot.words
-            if !words.isEmpty {
-                let shared = UserDictionary(folder: sharedFolder, language: language)
-                guard shared.merge(words) else {
+            let oldURL = legacyFolder.appendingPathComponent("UserDictionary", isDirectory: true)
+                .appendingPathComponent("\(language.rawValue).json")
+            guard fileManager.fileExists(atPath: oldURL.path) else { continue }
+            let marker = markerURL(for: language, in: sharedFolder)
+            if !fileManager.fileExists(atPath: marker.path) {
+                let old = UserDictionary(folder: legacyFolder, language: language)
+                guard old.fileProblem == nil else {
                     leftBehind = true
                     continue
                 }
+                let words = old.snapshot.words
+                if !words.isEmpty {
+                    let shared = UserDictionary(folder: sharedFolder, language: language)
+                    guard shared.merge(words) else {
+                        leftBehind = true
+                        continue
+                    }
+                }
+                // Recorded before deleting, so a failed delete can't lead to a second merge.
+                do {
+                    try fileManager.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data().write(to: marker, options: .atomic)
+                } catch {
+                    // Without the marker, deleting the old file is the only guard: try it anyway.
+                }
             }
-            if (try? CoordinatedFile.remove(oldURL)) == nil { leftBehind = true }
+            if (try? CoordinatedFile.remove(oldURL)) == nil {
+                leftBehind = true
+                // A second guard in case the marker couldn't be written either: empty the old
+                // file in place (this can work in a folder where files can't be deleted).
+                if !fileManager.fileExists(atPath: marker.path) {
+                    try? Data(#"{"version":1,"words":{}}"#.utf8).write(to: oldURL)
+                }
+            }
         }
 
         let oldRecentsURL = legacyFolder.appendingPathComponent("RecentEmoji.json")

@@ -8,6 +8,11 @@ import Foundation
 /// operations and merged into the latest file under a coordinated write, so neither side
 /// overwrites the other's changes.
 ///
+/// Erasing, deleting every word and deleting learned words also leave markers in the file
+/// (`erasedAt` and `learnedClearedAt`, Unix seconds, and `generation`, a counter that goes up
+/// each time). Another copy with changes not yet saved drops those made before the marker when
+/// it next reads or saves, so words typed just before an erase don't come back.
+///
 /// A file that can't be read (damaged, too large, not readable, or written by a newer version)
 /// is never written over. The words are then kept in memory only and `fileProblem` says why.
 /// Single entries that don't decode, and words longer than `maximumWordLength`, are skipped
@@ -85,15 +90,54 @@ public final class UserDictionary: @unchecked Sendable {
     /// The file format version this code writes and reads.
     public static let fileVersion = 1
 
+    /// When words were last cleared, as recorded in the file. Files from before these markers
+    /// existed have none.
+    struct ClearMarkers: Equatable, Sendable {
+        /// Unix seconds of the last erase (or delete-all): every change made before it is void.
+        var erasedAt: Double?
+        /// Unix seconds of the last "delete learned words": uses recorded before it are void.
+        var learnedClearedAt: Double?
+        /// Goes up by one with every erase, delete-all or delete-learned.
+        var generation = 0
+    }
+
     private struct FileContents: Encodable {
         var version: Int
         var words: [String: WordInfo]
+        var erasedAt: Double?
+        var learnedClearedAt: Double?
+        var generation: Int?
+
+        init(words: [String: WordInfo], markers: ClearMarkers) {
+            version = UserDictionary.fileVersion
+            self.words = words
+            erasedAt = markers.erasedAt
+            learnedClearedAt = markers.learnedClearedAt
+            generation = markers.generation > 0 ? markers.generation : nil
+        }
     }
 
-    /// The file's top level, with each word decoded on its own so one bad entry can't spoil the rest.
+    /// The file's top level, with each word decoded on its own so one bad entry can't spoil the
+    /// rest. The markers are optional and a bad one is ignored.
     private struct LenientFileContents: Decodable {
         var version: Int
         var words: [String: LenientWordInfo]
+        var markers = ClearMarkers()
+
+        private enum CodingKeys: String, CodingKey { case version, words, erasedAt, learnedClearedAt, generation }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            version = try c.decode(Int.self, forKey: .version)
+            words = try c.decode([String: LenientWordInfo].self, forKey: .words)
+            func time(_ key: CodingKeys) -> Double? {
+                guard let value = try? c.decodeIfPresent(Double.self, forKey: key), value.isFinite, value >= 0 else { return nil }
+                return value
+            }
+            markers.erasedAt = time(.erasedAt)
+            markers.learnedClearedAt = time(.learnedClearedAt)
+            markers.generation = max(0, (try? c.decodeIfPresent(Int.self, forKey: .generation)) ?? 0)
+        }
     }
 
     private struct LenientWordInfo: Decodable {
@@ -105,7 +149,7 @@ public final class UserDictionary: @unchecked Sendable {
 
     /// What reading the file found.
     private enum Loaded {
-        case words([String: WordInfo])
+        case words([String: WordInfo], ClearMarkers)
         case problem(FileProblem)
     }
 
@@ -120,6 +164,33 @@ public final class UserDictionary: @unchecked Sendable {
         case delete(String)
         case clear
         case clearLearned
+
+        /// Undone by a "delete learned words" made elsewhere after it.
+        var isUse: Bool {
+            switch self {
+            case .use, .unuse: true
+            default: false
+            }
+        }
+    }
+
+    /// A change not yet saved, with when it was made and the clear generation known then.
+    private struct PendingOperation {
+        var operation: Operation
+        /// Unix seconds, with fractions.
+        var time: Double
+        var generation: Int
+
+        /// True if a clear recorded in `markers` happened after this change, so the change is
+        /// void. Both the time and the generation must say so: the generation alone would also
+        /// drop changes made after the clear but before this copy noticed it, and the time alone
+        /// would drop everything after a clear stamped by a clock that was ahead.
+        func isVoided(by markers: ClearMarkers) -> Bool {
+            guard generation < markers.generation else { return false }
+            if let erasedAt = markers.erasedAt, time <= erasedAt { return true }
+            if operation.isUse, let cleared = markers.learnedClearedAt, time <= cleared { return true }
+            return false
+        }
     }
 
     /// Words kept before the least recently used learned words are dropped.
@@ -138,7 +209,9 @@ public final class UserDictionary: @unchecked Sendable {
 
     private let lock = NSLock()
     private var words: [String: WordInfo] = [:]
-    private var pending: [Operation] = []
+    private var pending: [PendingOperation] = []
+    /// The clear generation in the file when it was last read or written.
+    private var knownGeneration = 0
     private var revisionCounter = 0
     private var problem: FileProblem?
     private let now: @Sendable () -> Date
@@ -164,16 +237,19 @@ public final class UserDictionary: @unchecked Sendable {
 
     // MARK: Reading
 
-    /// Re-reads the file, keeping any changes not yet saved. If the file can't be used, the
-    /// words already in memory are kept.
+    /// Re-reads the file, keeping any changes not yet saved, except those made before an erase
+    /// or "delete learned words" recorded in the file. If the file can't be used, the words
+    /// already in memory are kept.
     public func reload() {
         guard let fileURL else { return }
         let loaded = Self.load(fileURL)
         lock.withLock {
             switch loaded {
-            case .words(let fromDisk):
+            case .words(let fromDisk, let markers):
+                pending.removeAll { $0.isVoided(by: markers) }
+                knownGeneration = markers.generation
                 var merged = fromDisk
-                for op in pending { Self.apply(op, to: &merged) }
+                for op in pending { Self.apply(op.operation, to: &merged) }
                 words = merged
                 problem = nil
             case .problem(let found):
@@ -274,24 +350,35 @@ public final class UserDictionary: @unchecked Sendable {
         return save()
     }
 
-    /// Erases the file and everything in memory, including changes not yet saved. Unlike
-    /// `deleteAll()`, this also removes a file that can't be read or came from a newer version.
-    /// Returns false if the file couldn't be removed.
+    /// Erases the words on disk and in memory, including changes not yet saved. The file is
+    /// replaced by one with no words and an erase marker, so another copy (the keyboard, or the
+    /// app's practice area) drops changes it made before the erase instead of saving them back.
+    /// Unlike `deleteAll()`, this also replaces a file that can't be read or came from a newer
+    /// version. Returns false if the file couldn't be written.
     @discardableResult
     public func erase() -> Bool {
-        lock.withLock {
+        let known: Int = lock.withLock {
             pending.removeAll()
             words = [:]
             problem = nil
             revisionCounter += 1
+            return knownGeneration
         }
         guard let fileURL else { return true }
+        let time = preciseTimestamp
+        var markers = ClearMarkers()
         do {
-            try CoordinatedFile.remove(fileURL)
-            return true
+            try CoordinatedFile.replace(fileURL, maximumSize: Self.maximumFileSize) { current in
+                var generation = known
+                if case .words(_, let found) = Self.decode(current) { generation = max(generation, found.generation) }
+                markers = ClearMarkers(erasedAt: time, learnedClearedAt: nil, generation: generation + 1)
+                return try Self.encode([:], markers: markers)
+            }
         } catch {
             return false
         }
+        lock.withLock { knownGeneration = markers.generation }
+        return true
     }
 
     /// Forgets the words learned from use: every word that is neither added nor blocked.
@@ -338,20 +425,35 @@ public final class UserDictionary: @unchecked Sendable {
     @discardableResult
     public func save() -> Bool {
         guard let fileURL else { return false }
-        let ops: [Operation] = lock.withLock { pending }
+        let ops: [PendingOperation] = lock.withLock { pending }
         guard !ops.isEmpty else { return true }
         var merged: [String: WordInfo] = [:]
+        var markers = ClearMarkers()
         do {
             try CoordinatedFile.update(fileURL, maximumSize: Self.maximumFileSize) { current in
                 switch Self.decode(current) {
-                case .words(let fromDisk): merged = fromDisk
+                case .words(let fromDisk, let found):
+                    merged = fromDisk
+                    markers = found
                 case .problem(let found): throw FileProblemError(problem: found)
                 }
-                for op in ops { Self.apply(op, to: &merged) }
+                // Changes made before a clear saved by another copy are dropped; this copy's
+                // own clears are recorded for the others.
+                let before = markers
+                for op in ops where !op.isVoided(by: before) {
+                    Self.apply(op.operation, to: &merged)
+                    switch op.operation {
+                    case .clear:
+                        markers.erasedAt = max(markers.erasedAt ?? 0, op.time)
+                        markers.generation = max(markers.generation, op.generation) + 1
+                    case .clearLearned:
+                        markers.learnedClearedAt = max(markers.learnedClearedAt ?? 0, op.time)
+                        markers.generation = max(markers.generation, op.generation) + 1
+                    default: break
+                    }
+                }
                 Self.prune(&merged)
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.sortedKeys]
-                return try encoder.encode(FileContents(version: Self.fileVersion, words: merged))
+                return try Self.encode(merged, markers: markers)
             }
         } catch let error as FileProblemError {
             lock.withLock { problem = error.problem }
@@ -365,8 +467,13 @@ public final class UserDictionary: @unchecked Sendable {
         }
         lock.withLock {
             pending.removeFirst(min(ops.count, pending.count))
+            // Changes made while saving were stamped with the generation known before it.
+            for index in pending.indices where pending[index].generation == knownGeneration {
+                pending[index].generation = markers.generation
+            }
+            knownGeneration = markers.generation
             var latest = merged
-            for op in pending { Self.apply(op, to: &latest) }
+            for op in pending { Self.apply(op.operation, to: &latest) }
             words = latest
             problem = nil
             revisionCounter += 1
@@ -375,16 +482,18 @@ public final class UserDictionary: @unchecked Sendable {
     }
 
     private var timestamp: Int { Int(now().timeIntervalSince1970) }
+    private var preciseTimestamp: Double { now().timeIntervalSince1970 }
 
     /// Most unsaved changes kept while the file can't be written. Beyond this, the oldest
     /// usage counts are dropped first; explicit adds, removes and blocks are kept.
     static let maximumPending = 2000
 
     private func mutate(_ op: Operation) {
+        let time = preciseTimestamp
         lock.withLock {
-            if fileURL != nil { pending.append(op) }
+            if fileURL != nil { pending.append(PendingOperation(operation: op, time: time, generation: knownGeneration)) }
             if pending.count > Self.maximumPending, let oldestUse = pending.firstIndex(where: {
-                if case .use = $0 { true } else { false }
+                if case .use = $0.operation { true } else { false }
             }) {
                 pending.remove(at: oldestUse)
             }
@@ -472,9 +581,16 @@ public final class UserDictionary: @unchecked Sendable {
         }
     }
 
+    /// The file's bytes for `words` and `markers`.
+    private static func encode(_ words: [String: WordInfo], markers: ClearMarkers) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(FileContents(words: words, markers: markers))
+    }
+
     /// Reads the file's contents. No file (or an empty one) is an empty dictionary.
     private static func decode(_ data: Data?) -> Loaded {
-        guard let data, !data.isEmpty else { return .words([:]) }
+        guard let data, !data.isEmpty else { return .words([:], ClearMarkers()) }
         guard data.count <= maximumFileSize else { return .problem(.unreadable) }
         guard let contents = try? JSONDecoder().decode(LenientFileContents.self, from: data) else {
             return .problem(.unreadable)
@@ -485,6 +601,6 @@ public final class UserDictionary: @unchecked Sendable {
         for (word, entry) in contents.words where isStorable(word) {
             if let info = entry.info { words[word] = info }
         }
-        return .words(words)
+        return .words(words, contents.markers)
     }
 }
