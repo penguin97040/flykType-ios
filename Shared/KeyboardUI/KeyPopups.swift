@@ -3,6 +3,8 @@ import UIKit
 /// The enlarged letter shown above a key while it's held.
 final class KeyPopupView: UIView {
     private let label = UILabel()
+    /// When it was last shown, as `CACurrentMediaTime`.
+    private(set) var shownAt: CFTimeInterval = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -28,7 +30,7 @@ final class KeyPopupView: UIView {
     }
 
     /// Shows `text` above `keyRect` (both in the overlay's coordinates), kept inside `bounds`.
-    /// Animated, it rises a few points and fades in over a few frames, with no bounce.
+    /// It appears at once, fully shown, as Fleksy's do.
     func show(_ text: String, above keyRect: CGRect, within container: CGRect, style: KeyboardStyle, animated: Bool) {
         stopFading()
         backgroundColor = style.key
@@ -49,30 +51,33 @@ final class KeyPopupView: UIView {
         frame = rect
         isHidden = false
         alpha = 1
-        guard animated else { return }
-        transform = CGAffineTransform(scaleX: 0.95, y: 0.95).translatedBy(x: 0, y: 4)
-        alpha = 0.4
-        UIView.animate(withDuration: 0.08, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]) {
-            self.transform = .identity
-            self.alpha = 1
-        }
+        shownAt = CACurrentMediaTime()
     }
 
     private var fadeGeneration = 0
 
-    /// Fades out and drifts up a little, then hides and calls `completion`. With no duration it
-    /// hides straight away.
-    func fadeOut(duration: TimeInterval, completion: @escaping () -> Void) {
+    /// After `delay`, fades out while sinking and shrinking a little, then hides and calls
+    /// `completion`. With no duration it hides at the end of the delay.
+    func fadeOut(after delay: TimeInterval, duration: TimeInterval, completion: @escaping () -> Void) {
         fadeGeneration += 1
         let generation = fadeGeneration
         guard duration > 0 else {
-            stopFading()
-            completion()
+            guard delay > 0 else {
+                stopFading()
+                completion()
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                // A popup taken back into use meanwhile has a new generation; leave it alone.
+                guard let self, self.fadeGeneration == generation else { return }
+                self.stopFading()
+                completion()
+            }
             return
         }
-        UIView.animate(withDuration: duration, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]) {
+        UIView.animate(withDuration: duration, delay: delay, options: [.curveLinear, .allowUserInteraction, .beginFromCurrentState]) {
             self.alpha = 0
-            self.transform = CGAffineTransform(translationX: 0, y: -3)
+            self.transform = CGAffineTransform(translationX: 0, y: 2).scaledBy(x: 0.94, y: 0.94)
         } completion: { _ in
             // A popup taken back into use meanwhile has a new generation; leave it alone.
             guard self.fadeGeneration == generation else { return }

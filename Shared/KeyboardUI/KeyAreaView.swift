@@ -63,7 +63,8 @@ final class KeyAreaView: UIView {
     private let dividers = CAShapeLayer()
     /// Full-width bands behind every other row, when rows are shaded.
     private let rowBands = CAShapeLayer()
-    /// A soft glow in the middle of the keys, shown for a moment when a swipe is recognised.
+    /// A soft glow across the whole middle row of letters, shown for a moment when a swipe is
+    /// recognised.
     private let glowView = SwipeGlowView()
     private var swipeGlow: CAGradientLayer { glowView.gradient }
     /// Popups not in use. Each finger gets its own, and a released one fades out on its own, so
@@ -85,11 +86,15 @@ final class KeyAreaView: UIView {
     static let backspaceRepeatInterval: TimeInterval = 0.08
     static let backspaceWordDelay: TimeInterval = 1.5
     static let backspaceWordInterval: TimeInterval = 0.2
-    /// A swipe left held this long starts deleting words one after another.
-    static let swipeDeleteHoldDelay: TimeInterval = 0.2
-    /// Time between words deleted by a held swipe left, at first and once it has sped up.
-    static let swipeDeleteSlowInterval: TimeInterval = 0.18
-    static let swipeDeleteFastInterval: TimeInterval = 0.08
+    /// A swipe left held still this long deletes its word without waiting for the finger to lift.
+    static let swipeDeleteHoldDelay: TimeInterval = 0.12
+    /// Time before each further word a held swipe left deletes: two slow ones, then speeding up
+    /// to the last value, which repeats.
+    static let swipeDeleteIntervals: [TimeInterval] = [0.5, 0.5, 0.25, 0.14, 0.1]
+    /// A tapped key's popup stays fully shown at least this long after it appears, then fades
+    /// over `popupFadeDuration`.
+    static let popupMinimumShow: TimeInterval = 0.2
+    static let popupFadeDuration: TimeInterval = 0.15
     /// A finger that moves less than this counts as held still, for a held swipe left.
     static let holdStillDistance: CGFloat = 8
     /// Most popups shown at once (pressed and fading).
@@ -159,7 +164,7 @@ final class KeyAreaView: UIView {
         if styleChanged { placeKeyViews() }
         if accentChanged {
             let accent = style.accent
-            swipeGlow.colors = [accent.cgColor, accent.withAlphaComponent(0.55).cgColor, accent.withAlphaComponent(0).cgColor]
+            swipeGlow.colors = [accent.withAlphaComponent(0).cgColor, accent.cgColor, accent.cgColor, accent.withAlphaComponent(0).cgColor]
         }
         refreshKeys()
         updateDividers()
@@ -172,10 +177,20 @@ final class KeyAreaView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        // About two thirds of the width and half the height, in the middle of the keys.
-        let glowSize = CGSize(width: min(bounds.width * 0.62, 320), height: bounds.height * 0.55)
-        glowView.frame = CGRect(x: bounds.midX - glowSize.width / 2, y: bounds.midY - glowSize.height / 2, width: glowSize.width, height: glowSize.height)
         if bounds.size != framesSize { rebuildFrames() }
+        placeGlow()
+    }
+
+    /// Lays the glow over the middle row of letters (the a–l row in English, with or without
+    /// the number row), the full width of the keyboard and as tall as the row's touch areas.
+    private func placeGlow() {
+        let middle = (rowCount - 1) / 2
+        let row = frames.filter { $0.row == middle }.map(\.hitFrame)
+        guard let top = row.map(\.minY).min(), let bottom = row.map(\.maxY).max() else {
+            glowView.frame = .zero
+            return
+        }
+        glowView.frame = CGRect(x: 0, y: top, width: bounds.width, height: bottom - top)
     }
 
     private func rebuildFrames() {
@@ -196,6 +211,7 @@ final class KeyAreaView: UIView {
         refreshKeys()
         updateDividers()
         updateRowBands()
+        placeGlow()
         delegate?.keyArea(self, didUpdate: frames)
     }
 
@@ -526,7 +542,7 @@ final class KeyAreaView: UIView {
     }
 
     /// Deletes the next word for a swipe left that is being held: the first after a short hold,
-    /// then one after another, speeding up after a few.
+    /// then one after another, slowly at first and then speeding up (as Fleksy does).
     private func deleteHeldSwipeIfDue(_ record: TouchRecord, now: TimeInterval) {
         guard record.isInLeftSwipe, let still = record.stillSince else { return }
         if record.heldDeletes == 0 {
@@ -537,8 +553,8 @@ final class KeyAreaView: UIView {
         record.heldDeletes += 1
         flash()
         delegate?.keyArea(self, swiped: .left)
-        let interval = record.heldDeletes >= 3 ? Self.swipeDeleteFastInterval : Self.swipeDeleteSlowInterval
-        record.nextHeldDelete = now + interval
+        let intervals = Self.swipeDeleteIntervals
+        record.nextHeldDelete = now + intervals[min(record.heldDeletes - 1, intervals.count - 1)]
     }
 
     // MARK: Popups
@@ -566,13 +582,15 @@ final class KeyAreaView: UIView {
         return KeyPopupView()
     }
 
-    /// Lets go of a finger's popup. After a tap it lingers and fades; after a swipe or a
-    /// cancelled touch it goes quickly.
+    /// Lets go of a finger's popup. After a tap it stays until it has been up for
+    /// `popupMinimumShow`, then fades; after a swipe or a cancelled touch it goes quickly.
     private func releasePopup(of record: TouchRecord, quickly: Bool) {
         guard let popup = record.popup else { return }
         record.popup = nil
         fadingPopups.append(popup)
-        popup.fadeOut(duration: animatesEffects ? (quickly ? 0.08 : 0.26) : 0) { [weak self, weak popup] in
+        let delay = quickly ? 0 : max(0, Self.popupMinimumShow - (CACurrentMediaTime() - popup.shownAt))
+        let duration = animatesEffects ? (quickly ? 0.08 : Self.popupFadeDuration) : 0
+        popup.fadeOut(after: delay, duration: duration) { [weak self, weak popup] in
             guard let self, let popup, let index = self.fadingPopups.firstIndex(where: { $0 === popup }) else { return }
             self.fadingPopups.remove(at: index)
             self.idlePopups.append(popup)
@@ -617,36 +635,34 @@ final class KeyAreaView: UIView {
 
     // MARK: Swipe glow
 
-    /// A short, soft glow in the accent colour in the middle of the keys, to show a swipe was
-    /// recognised without washing over the whole keyboard. It brightens in about 60 ms and has
-    /// faded by about a quarter of a second, growing slightly as it goes. With Reduce Motion it
-    /// only fades, and is fainter.
+    /// A short glow in the accent colour across the whole middle row of letters, to show a
+    /// swipe was recognised. Timed on Fleksy's: it comes on at once, brightens a little more
+    /// over about 0.18 s, then fades out over about 0.18 s. A held swipe left glows again with
+    /// each word, carrying on from the glow already showing rather than dipping first. With
+    /// Reduce Motion it is fainter and only fades.
     private func flash() {
         guard style != nil else { return }
+        let peak: Float = animatesEffects ? 0.2 : 0.12
+        let current = swipeGlow.presentation()?.opacity ?? 0
         swipeGlow.removeAllAnimations()
-        let peak: Float = animatesEffects ? 0.22 : 0.14
         let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = [0, peak, 0]
-        fade.keyTimes = [0, 0.25, 1]
-        fade.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn)]
-        var animations: [CAAnimation] = [fade]
         if animatesEffects {
-            let grow = CABasicAnimation(keyPath: "transform.scale")
-            grow.fromValue = 0.85
-            grow.toValue = 1.08
-            grow.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            animations.append(grow)
+            fade.values = [max(current, peak * 0.7), peak, peak, 0]
+            fade.keyTimes = [0, 0.45, 0.55, 1]
+            fade.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .linear), CAMediaTimingFunction(name: .linear)]
+            fade.duration = 0.4
+        } else {
+            fade.values = [max(current, peak), 0]
+            fade.duration = 0.3
         }
-        let group = CAAnimationGroup()
-        group.animations = animations
-        group.duration = animatesEffects ? 0.24 : 0.16
         swipeGlow.opacity = 0
-        swipeGlow.add(group, forKey: "glow")
+        swipeGlow.add(fade, forKey: "glow")
     }
 }
 
-/// Holds the swipe glow: a radial gradient that fades to nothing at its edges, so it has no
-/// visible outline. A view rather than a bare layer so key views can be inserted below it.
+/// Holds the swipe glow: a band across the middle row whose top and bottom edges soften to
+/// nothing, so it has no hard outline. A view rather than a bare layer so key views can be
+/// inserted below it.
 private final class SwipeGlowView: UIView {
     override class var layerClass: AnyClass { CAGradientLayer.self }
     var gradient: CAGradientLayer { layer as! CAGradientLayer }
@@ -654,10 +670,10 @@ private final class SwipeGlowView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
-        gradient.type = .radial
-        gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
-        gradient.endPoint = CGPoint(x: 1, y: 1)
-        gradient.locations = [0, 0.45, 1]
+        gradient.type = .axial
+        gradient.startPoint = CGPoint(x: 0.5, y: 0)
+        gradient.endPoint = CGPoint(x: 0.5, y: 1)
+        gradient.locations = [0, 0.12, 0.88, 1]
         gradient.opacity = 0
     }
 
