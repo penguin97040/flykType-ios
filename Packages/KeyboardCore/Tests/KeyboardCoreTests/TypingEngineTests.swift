@@ -1247,6 +1247,15 @@ import Testing
         #expect(t.text == "go to \(tapped)")
     }
 
+    @Test func anAutocorrectedWordBeforeAnAddressGoesBackToTheLettersTyped() {
+        let h = EngineHarness(text: "go to ")
+        h.type("wprd.")
+        #expect(h.text == "go to word. ")
+        h.engine.backspace()
+        h.type("com ")
+        #expect(h.text == "go to wprd.com ")
+    }
+
     @Test func swipeDownChangesTheWordBeforeTheFullStop() {
         let h = EngineHarness(text: "go to ")
         h.type("wprd.")

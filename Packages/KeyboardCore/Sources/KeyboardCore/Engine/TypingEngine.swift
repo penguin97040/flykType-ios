@@ -949,9 +949,9 @@ public final class TypingEngine {
             forgetCursorMove()
             replaceLiveWord(current, with: index)
         } else if case let (punctuation, previous)? = wordBeforePunctuation() {
+            fullStop = stop
             guard previous.word.suggestions.indices.contains(index), hostAllowsEditAfterCursorMove() else { return }
             forgetCursorMove()
-            fullStop = stop
             replaceLiveWord(previous, with: index, punctuation: punctuation)
         } else if livePunctuation != nil, Self.punctuationCycle.indices.contains(index) {
             forgetCursorMove()
