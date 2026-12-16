@@ -117,10 +117,10 @@ public final class TypingEngine {
     /// `shownMoveInterval` passes or the user types, taps a key (but not a correction that
     /// isn't allowed), drags again or moves the cursor (`ShownCursorMove.isUserMove`).
     private var shownCursorMove: ShownCursorMove?
-    /// Every point of the drag so far (`CursorMove.trail`), steps the host has already shown
+    /// Every place of the drag so far (`CursorMove.trail`), steps the host has already shown
     /// included, which a host reporting out of order may still show. Kept while the space bar
     /// holds the cursor.
-    private var dragTrail: [CursorMove.Expected] = []
+    private var dragTrail = CursorMove.Trail()
 
     /// Tells fields apart: by the host's identifier for the document, or, where it gives none, by
     /// the traits that set what kind of text the field takes. Never by the return key or
@@ -998,7 +998,7 @@ public final class TypingEngine {
     public func beginCursorMovement() {
         resetWordState()
         isMovingCursor = true
-        dragTrail = []
+        dragTrail = CursorMove.Trail()
         publish()
     }
 
@@ -1006,7 +1006,7 @@ public final class TypingEngine {
     /// corrections are shown, so a swipe can change it.
     public func endCursorMovement() {
         isMovingCursor = false
-        dragTrail = []
+        dragTrail = CursorMove.Trail()
         // What the host shows as the drag ends is the last thing seen before; anything else it
         // reports from now on that isn't on the way is a fresh report (`hostShowsCursorMove`).
         _ = hostShowsCursorMove()
@@ -1023,23 +1023,50 @@ public final class TypingEngine {
     /// While the host may still be catching up with the moves before it (`CursorMove`), the move
     /// starts from where the engine expects them to have left the cursor (not known, if a move
     /// went past what the host shared), and otherwise from what the host shows.
+    ///
+    /// Each place of the run is kept with its offset in characters from where the run started,
+    /// so a place reached again counts as the same place however the host cuts its context. The
+    /// offsets hold while the host shows the moves or lags behind them; anything else the host
+    /// shows is the user moving the cursor, and the run's places are then of unknown offset.
     public func moveCursor(by characters: Int) {
         guard characters != 0, let document else { return }
         resetWordState()
+        let accepted = shownCursorMove
         shownCursorMove = nil
         let shown = shownContext(of: document)
         var start = CursorMove.start(from: shown)
-        // A host reporting out of order may still show any earlier point of the drag, steps it
-        // has already shown included, so the trail goes on from them.
-        var trail = dragTrail + (start.before.map { [CursorMove.Expected(before: $0, after: start.after)] } ?? [])
-        if let move = cursorMove, !move.isShown(in: shown), move.isOnTheWay(shown) {
-            start = move.exact.map { ($0.before, $0.after) } ?? (nil, "")
+        var startOffset: Int?
+        var trail = dragTrail
+        if let move = cursorMove, !move.isShown(in: shown), move.isOnTheWay(shown) || move.trail.overflowed {
+            // The host lags (or shows something a long drag's trail may no longer hold).
+            let exact = move.isOnTheWay(shown) ? move.exact : nil
+            start = exact.map { ($0.before, $0.after) } ?? (nil, "")
+            startOffset = exact == nil ? nil : move.offset
             trail = move.trail
+        } else {
+            // A host showing the last move, or the place the drag was last shown at, is at that
+            // place; anything else is the user moving the cursor somewhere.
+            if let move = cursorMove {
+                startOffset = move.isShown(in: shown) ? move.offset : nil
+            } else if let accepted, accepted.isAsShown(shown) {
+                startOffset = accepted.offset
+            }
+            if startOffset == nil {
+                trail.forgetOffsets()
+                startOffset = 0
+            }
+            if let before = start.before {
+                trail.append(CursorMove.Point(
+                    expected: CursorMove.Expected(before: before, after: start.after), offset: startOffset, isSeen: true
+                ))
+            }
         }
         let plan = CursorMove.plan(characters: characters, before: start.before, after: start.after)
         document.adjustTextPosition(byCharacterOffset: plan.units)
+        // The place is known only if the move stayed within what the host shared.
+        let offset = CursorMove.exact(plan.expected) == nil ? nil : startOffset.map { $0 + characters }
         let move = CursorMove(
-            expected: plan.expected, trail: trail, until: clock() + Self.pickUpWaitInterval,
+            expected: plan.expected, offset: offset, trail: trail, until: clock() + Self.pickUpWaitInterval,
             lastSeen: shownContext(of: document)
         )
         cursorMove = move
@@ -1052,19 +1079,21 @@ public final class TypingEngine {
     /// be read from it. Until it does, the host is taken to still share the text from before the
     /// move, or from part way through it, and nothing is read. Once the drag has ended, a fresh
     /// report (`CursorMove.isFresh`: the user moving the cursor, or the host at last catching
-    /// up) is read. If the host hasn't shown the move after `pickUpWaitInterval`, anything it
-    /// shows that is still on the way, or the last thing it showed until then, is never read;
-    /// any fresh report is.
+    /// up) is read, unless the drag's trail has lost places (`Trail.overflowed`). If the host
+    /// hasn't shown the move after `pickUpWaitInterval`, anything it shows that is still on the
+    /// way, or the last thing it showed until then, is never read; any fresh report is, and so
+    /// is anything else that agrees with the move even if another place of the drag agrees with
+    /// it too (`isShownAfterWait`; the text is then changed only once `ShownCursorMove` allows).
     private func hostShowsCursorMove() -> Bool {
         guard let move = cursorMove, let document else { return true }
         let shown = shownContext(of: document)
         if !move.isShown(in: shown) {
             if clock() <= move.until {
-                guard move.dragEnded, move.isFresh(shown) else {
+                guard move.dragEnded, !move.trail.overflowed, move.isFresh(shown) else {
                     cursorMove?.lastSeen = shown
                     return false
                 }
-            } else if !move.isFresh(shown) {
+            } else if !move.isFresh(shown), !move.isShownAfterWait(shown) {
                 return false
             }
         }
@@ -1092,7 +1121,7 @@ public final class TypingEngine {
     private func forgetCursorMove() {
         cursorMove = nil
         shownCursorMove = nil
-        dragTrail = []
+        dragTrail = CursorMove.Trail()
     }
 
     private func shownContext(of document: any TextDocument) -> CursorMove.Context {
