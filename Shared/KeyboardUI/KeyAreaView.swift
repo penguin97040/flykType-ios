@@ -15,6 +15,8 @@ protocol KeyAreaViewDelegate: AnyObject {
     func keyAreaSwipedSpaceBar(_ keyArea: KeyAreaView, direction: SwipeDirection)
     func keyAreaBeganCursorMovement(_ keyArea: KeyAreaView)
     func keyArea(_ keyArea: KeyAreaView, movedCursorBy characters: Int)
+    /// The space bar let go of the cursor.
+    func keyAreaEndedCursorMovement(_ keyArea: KeyAreaView)
     /// Backspace pressed or still held. `wholeWord` once it has been held a while.
     func keyArea(_ keyArea: KeyAreaView, backspace wholeWord: Bool)
     func keyArea(_ keyArea: KeyAreaView, choseAlternate text: String)
@@ -412,7 +414,10 @@ final class KeyAreaView: UIView {
             guard let record = records.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
             keyView(for: record.key)?.isPressed = false
             releasePopup(of: record, quickly: true)
-            if record.tracker.isInCursorMode { isInCursorMode = false }
+            if record.tracker.isInCursorMode {
+                isInCursorMode = false
+                delegate?.keyAreaEndedCursorMovement(self)
+            }
         }
         alternatesView.isHidden = true
         if records.isEmpty { stopDisplayLink() }
@@ -424,6 +429,7 @@ final class KeyAreaView: UIView {
         // Before the records go: the popups of fingers still down are found through them.
         hideAllPopups()
         records.removeAll()
+        if isInCursorMode { delegate?.keyAreaEndedCursorMovement(self) }
         isInCursorMode = false
         alternatesView.isHidden = true
         stopDisplayLink()
@@ -491,8 +497,12 @@ final class KeyAreaView: UIView {
         case .spaceCursorDrag(let delta):
             if delta != 0 { delegate?.keyArea(self, movedCursorBy: delta) }
             isInCursorMode = false
+            delegate?.keyAreaEndedCursorMovement(self)
         case .spaceCursorModeBegan, .none:
-            if record.tracker.isInCursorMode { isInCursorMode = false }
+            if record.tracker.isInCursorMode {
+                isInCursorMode = false
+                delegate?.keyAreaEndedCursorMovement(self)
+            }
         }
     }
 

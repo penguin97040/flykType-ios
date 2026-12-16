@@ -41,6 +41,10 @@ public final class TypingEngine {
     public static let addConfirmationInterval: TimeInterval = 4
     /// Corrections the user turned down that are remembered, in memory only.
     static let maxRejectedCorrections = 32
+    /// Words just committed that are remembered with their taps, in memory only.
+    static let maxRecentCommits = 20
+    /// The longest word swipe down or up picks up from the text.
+    static let maxPickUpLength = 24
 
     // MARK: Private state
 
@@ -78,6 +82,21 @@ public final class TypingEngine {
     /// Corrections the user undid or swiped away, oldest first. Kept in memory only, never
     /// saved, and forgotten when the keyboard goes away.
     private var rejectedCorrections: [RejectedCorrection] = []
+    /// The latest words committed, oldest first, so a word picked up from the text gets its
+    /// real taps back. Kept in memory only, never from sensitive or literal fields, and
+    /// forgotten when the document changes.
+    private var recentCommits: [RecentCommit] = []
+    /// The word last picked up from the text by reading its letters, so moving the cursor back
+    /// and forth doesn't decode it again.
+    private var pickUpCache: (key: PickUpKey, word: ActiveWord)?
+    /// A swipe inside a word moved the cursor to its end; the word is picked up once the host
+    /// shows the cursor there.
+    private var pendingPickUp: PendingPickUp?
+    /// The space bar is moving the cursor, so the word before it isn't shown until it stops.
+    private var isMovingCursor = false
+    /// The text before the cursor after the engine's last edit, to tell the user's cursor moves
+    /// from the host reporting the engine's own edits.
+    private var lastEditContext: String?
 
     struct PendingAdd {
         var word: String
@@ -97,6 +116,30 @@ public final class TypingEngine {
         /// The form counted; two words for a split, each counted `count` times.
         var form: String
         var count = 1
+    }
+
+    /// A word committed lately, as it went into the text.
+    struct RecentCommit {
+        var language: KeyboardLanguage
+        var text: String
+        var word: ActiveWord
+    }
+
+    /// What a word picked up from its letters depends on.
+    struct PickUpKey: Equatable {
+        var language: KeyboardLanguage
+        var text: String
+        var userRevision: Int
+    }
+
+    /// A pick-up waiting for the cursor to reach the end of `text`.
+    struct PendingPickUp {
+        /// The swipe: +1 down, -1 up.
+        var delta: Int
+        /// The whole word the cursor was inside.
+        var text: String
+        /// The text before the cursor before it moved, while the host still shows it.
+        var contextBefore: String?
     }
 
     /// What the prediction row depends on.
@@ -150,6 +193,9 @@ public final class TypingEngine {
         /// The user chose the letters as typed over a correction (undoing it, swiping back to
         /// them or tapping them), so committing them learns them at once.
         var keptAsTyped = false
+        /// Picked up from the text by a swipe (`pickUpWordBeforeCursor`) rather than just
+        /// committed: backspace doesn't undo it, and it isn't offered as two words.
+        var pickedUp = false
 
         var isRaw: Bool { raw != nil }
         var letters: String { parts.map(\.text).joined() }
@@ -158,10 +204,13 @@ public final class TypingEngine {
         var firstLetterAutoCapitalised: Bool { parts.first?.autoCapitalised ?? false }
     }
 
-    /// The word just committed, which swipes can still change.
+    /// The word just committed, or picked up from the text, which swipes can still change.
     struct LiveWord {
         var word: ActiveWord
         var committed: String
+        /// What lies between the word and the cursor: the space after a word just committed,
+        /// or "" or " " for a word picked up from the text.
+        var tail = " "
     }
 
     /// Punctuation just typed with a space after it, which swipe-down can change.
@@ -218,6 +267,10 @@ public final class TypingEngine {
     public func setDocument(_ document: any TextDocument) {
         self.document = document
         resetWordState()
+        recentCommits = []
+        pickUpCache = nil
+        isMovingCursor = false
+        lastEditContext = nil
         shift = .off
         shiftIsAuto = false
         updateAutoShift()
@@ -253,6 +306,7 @@ public final class TypingEngine {
             }
             self.word = word
         }
+        if letters.map(\.frame) != letterFrames.map(\.frame) { pickUpCache = nil }
         letterFrames = letters
     }
 
@@ -277,6 +331,7 @@ public final class TypingEngine {
 
     public func setPage(_ page: KeyboardPage) {
         pendingAdd = nil
+        pendingPickUp = nil
         self.page = page
         publish()
     }
@@ -335,6 +390,7 @@ public final class TypingEngine {
     /// A tap in the letter area: types the nearest letter and updates the suggestions.
     public func tapLetter(at point: CGPoint) {
         pendingAdd = nil
+        pendingPickUp = nil
         guard let key = LayoutGeometry.key(at: point, in: letterFrames), case .character(let c) = key.key.kind else { return }
         lastSpaceTap = nil
         onFeedback?(.keyTap)
@@ -345,6 +401,7 @@ public final class TypingEngine {
     /// A character chosen from a long-press (for example "ā" or ".co.nz").
     public func insertAlternate(_ text: String) {
         pendingAdd = nil
+        pendingPickUp = nil
         lastSpaceTap = nil
         if text.count != 1 { fullStop = nil }
         if text.count == 1, let c = text.first, c.isLetter {
@@ -363,6 +420,7 @@ public final class TypingEngine {
     /// A non-letter key: punctuation, digits or symbols.
     public func insertCharacter(_ text: String) {
         pendingAdd = nil
+        pendingPickUp = nil
         lastSpaceTap = nil
         onFeedback?(.keyTap)
         defer { publish() }
@@ -402,6 +460,7 @@ public final class TypingEngine {
     /// Types an emoji, accepting the word in progress first.
     public func insertEmoji(_ emoji: String) {
         pendingAdd = nil
+        pendingPickUp = nil
         lastSpaceTap = nil
         fullStop = nil
         onFeedback?(.keyTap)
@@ -418,6 +477,7 @@ public final class TypingEngine {
     /// accepting the word in progress first. No autocorrect or auto-space is applied to it.
     public func insertQuickInsert(_ text: String) {
         pendingAdd = nil
+        pendingPickUp = nil
         guard !text.isEmpty else { return }
         lastSpaceTap = nil
         fullStop = nil
@@ -433,6 +493,7 @@ public final class TypingEngine {
 
     public func space() {
         pendingAdd = nil
+        pendingPickUp = nil
         let now = clock()
         let previousWord = live
         let stop = fullStop
@@ -485,6 +546,7 @@ public final class TypingEngine {
 
     public func returnKey() {
         pendingAdd = nil
+        pendingPickUp = nil
         lastSpaceTap = nil
         fullStop = nil
         onFeedback?(.keyTap)
@@ -501,6 +563,7 @@ public final class TypingEngine {
     /// one character.
     public func backspace() {
         pendingAdd = nil
+        pendingPickUp = nil
         lastSpaceTap = nil
         onFeedback?(.delete)
         defer { publish() }
@@ -538,7 +601,8 @@ public final class TypingEngine {
             afterEdit()
             return
         }
-        if let current = live, contextEnds(with: current.committed + " ") {
+        // A word picked up from the text isn't undone or picked up again: backspace just deletes.
+        if let current = live, !current.word.pickedUp, contextEnds(with: current.committed + " ") {
             if revertCorrection(current.word, committed: current.committed, followedBy: " ") { return }
             // Deleting the space after a word picks the word up again.
             document?.deleteBackward()
@@ -703,6 +767,7 @@ public final class TypingEngine {
 
     public func shiftTapped() {
         pendingAdd = nil
+        pendingPickUp = nil
         let now = clock()
         lastSpaceTap = nil
         onFeedback?(.keyTap)
@@ -724,6 +789,7 @@ public final class TypingEngine {
         lastSpaceTap = nil
         let armed = pendingAdd
         pendingAdd = nil
+        pendingPickUp = nil
         let stop = fullStop
         fullStop = nil
         let awaiting = wordAwaitingDelete
@@ -742,6 +808,7 @@ public final class TypingEngine {
     /// Picks a suggestion by tapping it in the suggestion bar.
     public func selectSuggestion(at index: Int) {
         pendingAdd = nil
+        pendingPickUp = nil
         lastSpaceTap = nil
         fullStop = nil
         onFeedback?(.keyTap)
@@ -768,6 +835,7 @@ public final class TypingEngine {
               let prediction = currentPredictions().first(where: { $0.shown == shown[index] }) else { return }
         lastSpaceTap = nil
         pendingAdd = nil
+        pendingPickUp = nil
         fullStop = nil
         onFeedback?(.keyTap)
         defer { publish() }
@@ -828,6 +896,16 @@ public final class TypingEngine {
     /// The space bar went into cursor mode: the word in progress is left as typed.
     public func beginCursorMovement() {
         resetWordState()
+        isMovingCursor = true
+        publish()
+    }
+
+    /// The space bar let go of the cursor: if it stopped right after a word, that word's
+    /// corrections are shown, so a swipe can change it.
+    public func endCursorMovement() {
+        isMovingCursor = false
+        if word == nil, live == nil, livePunctuation == nil { previewWordBeforeCursor() }
+        afterEdit()
         publish()
     }
 
@@ -852,10 +930,30 @@ public final class TypingEngine {
     }
 
     /// Call from the input view controller's `textDidChange` and `selectionDidChange`. Forgets
-    /// the word in progress if the text no longer matches what the engine last did.
+    /// the word in progress if the text no longer matches what the engine last did. When the
+    /// user has moved the cursor to just after a word, shows that word's corrections.
     public func documentDidChange() {
         guard let document else { return }
+        if let pending = pendingPickUp {
+            if finishPendingPickUp() {
+                publish()
+                return
+            }
+            // Still the text from before the cursor moved: wait for the host to catch up.
+            if document.documentContextBeforeInput == pending.contextBefore {
+                publish()
+                return
+            }
+            pendingPickUp = nil
+        }
         let hasState = word != nil || live != nil || livePunctuation != nil || autoSpace || fullStop != nil || wordAwaitingDelete != nil
+        // The user (or the app) changed the text or moved the cursor, rather than the host
+        // reporting the engine's own edit.
+        var changedElsewhere = false
+        if !hasState {
+            changedElsewhere = document.documentContextBeforeInput != lastEditContext
+                || (document.documentContextAfterInput ?? "") != (expectedAfterContext ?? "")
+        }
         if hasState {
             var consistent = true
             if let selected = document.selectedText, !selected.isEmpty { consistent = false }
@@ -867,8 +965,12 @@ public final class TypingEngine {
             if word == nil, live == nil, let punctuation = livePunctuation, document.documentContextBeforeInput != punctuation.context {
                 consistent = false
             }
-            if !consistent { resetWordState() }
+            if !consistent {
+                resetWordState()
+                changedElsewhere = true
+            }
         }
+        if changedElsewhere, !isMovingCursor { previewWordBeforeCursor() }
         updateAutoShift()
         publish()
     }
@@ -883,6 +985,7 @@ public final class TypingEngine {
 
     private func resetWordState() {
         pendingAdd = nil
+        pendingPickUp = nil
         word = nil
         live = nil
         livePunctuation = nil
@@ -1169,7 +1272,7 @@ public final class TypingEngine {
         }
         // Deleting the word just committed takes back its use, so a wrong correction swiped
         // away isn't learned (and made more likely next time).
-        if let current = live, contextEnds(with: current.committed + " ") {
+        if let current = live, contextEnds(with: current.committed + current.tail) {
             if let used = current.word.recordedUse { undoUses(used) }
             rememberDeletedCorrection(current)
             if current.committed.contains(" ") {
@@ -1230,7 +1333,9 @@ public final class TypingEngine {
             return
         }
         if let current = live {
-            guard contextEnds(with: current.committed + " ") else {
+            // The text changed under the word: leave it alone. The next swipe picks up whatever
+            // word is before the cursor now.
+            guard contextEnds(with: current.committed + current.tail) else {
                 resetWordState()
                 return
             }
@@ -1247,12 +1352,32 @@ public final class TypingEngine {
             let marks = Self.punctuationCycle
             let index = marks.firstIndex(of: punctuation.mark) ?? 0
             replaceLivePunctuation(with: marks[(index + delta + marks.count) % marks.count])
+            return
         }
+        if !pickUp(thenCycleBy: delta) { moveToEndOfWord(thenCycleBy: delta) }
+    }
+
+    /// Swipe down or up with nothing in progress: picks up the word just before the cursor
+    /// (`pickUpWordBeforeCursor`), so a word typed earlier can still be changed, as Fleksy
+    /// allows. Swipe down also puts its first correction in place of it; swipe up only shows the
+    /// corrections. Further swipes step through them as for a word just committed. False if
+    /// there is no word to pick up.
+    @discardableResult
+    private func pickUp(thenCycleBy delta: Int) -> Bool {
+        guard let picked = pickUpWordBeforeCursor() else { return false }
+        live = picked
+        afterEdit()
+        let count = picked.word.suggestions.count
+        if delta > 0, count > 1 {
+            replaceLiveWord(picked, with: (picked.word.selected + 1) % count)
+        }
+        return true
     }
 
     private func replaceLiveWord(_ current: LiveWord, with index: Int) {
         let text = current.word.suggestions[index]
-        guard replaceBeforeCursor(current.committed + " ", with: text + " ") else {
+        let tail = current.tail
+        guard replaceBeforeCursor(current.committed + tail, with: text + tail), contextEnds(with: text + tail) else {
             resetWordState()
             return
         }
@@ -1266,7 +1391,9 @@ public final class TypingEngine {
         // Count the word now in the text, not the one it replaced.
         updated.word.recordedUse = learn(updated.word)
         live = updated
-        autoSpace = true
+        rememberCommit(updated.word, as: text, replacing: current.committed)
+        // A word picked up from the text has whatever space the user left after it.
+        if !current.word.pickedUp { autoSpace = true }
         afterEdit()
     }
 
@@ -1368,6 +1495,7 @@ public final class TypingEngine {
         w.recordedUse = learn(w)
         live = (trailingSpace && !w.isRaw) ? LiveWord(word: w, committed: final) : nil
         lastCommitted = w.isRaw ? nil : LiveWord(word: w, committed: final)
+        if !w.isRaw { rememberCommit(w, as: final) }
     }
 
     /// Records a use of the committed word and returns what was recorded, or nil if nothing was.
@@ -1426,6 +1554,9 @@ public final class TypingEngine {
 
     /// Takes back the uses recorded by `learn` (both words of a split).
     private func undoUses(_ used: RecordedUse) {
+        // A word remembered with these uses mustn't take them back a second time if it is
+        // picked up from the text later.
+        recentCommits.removeAll { $0.word.recordedUse == used }
         guard let userDictionary = resources.userDictionary(for: language) else { return }
         for part in used.form.split(separator: " ") { userDictionary.undoUse(String(part), count: used.count) }
     }
@@ -1449,12 +1580,13 @@ public final class TypingEngine {
             w.selectionLocked = true
             return w
         }
-        // The text now shows a suggestion: treat its letters as typed exactly.
+        // The text now shows a suggestion: treat its letters as typed, each on the centre of
+        // its key, so the words near them are still offered.
         var parts: [Part] = []
         var suffix = ""
         for c in current.committed {
             if c.isLetter, suffix.isEmpty {
-                parts.append(Part(text: String(c), input: .letter(Character(c.lowercased()))))
+                parts.append(Part(text: String(c), input: keyCentre(for: c) ?? .letter(Character(c.lowercased()))))
             } else if Self.wordJoiners.contains(c), suffix.isEmpty {
                 parts.append(Part(text: String(c), input: nil))
             } else if c == "." || c == ":" {
@@ -1470,6 +1602,164 @@ public final class TypingEngine {
         fresh.selectionLocked = true
         fresh.recordedUse = current.word.recordedUse
         return fresh
+    }
+
+    // MARK: Picking up a word from the text
+
+    /// The word just before the cursor, as a word swipes can change, or nil if there isn't one
+    /// to pick up. It must be letters, apostrophes and hyphens only (no digits or addresses), at
+    /// most `maxPickUpLength` long, start after a space, an opening bracket or quote, or the
+    /// start of the context, and be followed by the cursor or a single space and the cursor,
+    /// with no letter or digit straight after the cursor. Never in sensitive or literal fields,
+    /// nor with text selected.
+    ///
+    /// A word committed lately (`recentCommits`) comes back with its real taps and corrections,
+    /// so "brownfx" corrected to "browns" offers "brownfx" again. Any other word is read from
+    /// its letters, each a tap on the centre of its key (not `.letter`, which would rule out
+    /// every neighbouring key), with the word as it is in the text first and selected.
+    private func pickUpWordBeforeCursor() -> LiveWord? {
+        guard let (text, tail) = wordBeforeCursor() else { return nil }
+        if let recent = recentCommits.last(where: { $0.language == language && $0.text == text }),
+           let index = recent.word.suggestions.firstIndex(of: text) {
+            var w = recent.word
+            w.selected = index
+            // Two words split from these taps aren't offered for a word picked up again.
+            for i in w.suggestions.indices.reversed() where i != index && w.suggestions[i].contains(" ") {
+                w.suggestions.remove(at: i)
+                if w.bases.indices.contains(i) { w.bases.remove(at: i) }
+                if i < w.selected { w.selected -= 1 }
+            }
+            w.selectionLocked = true
+            w.documentText = text
+            w.pickedUp = true
+            return LiveWord(word: w, committed: text, tail: tail)
+        }
+        let key = PickUpKey(language: language, text: text, userRevision: userRevision)
+        if let cached = pickUpCache, cached.key == key {
+            return LiveWord(word: cached.word, committed: text, tail: tail)
+        }
+        var w = ActiveWord()
+        for c in text {
+            if Self.wordJoiners.contains(c) {
+                w.parts.append(Part(text: String(c), input: nil))
+            } else if let input = keyCentre(for: c) {
+                w.parts.append(Part(text: String(c), input: input))
+            } else {
+                return nil
+            }
+        }
+        w.documentText = text
+        w.selectionLocked = true
+        w.pickedUp = true
+        // Decode it as if it were being typed, keeping the selection on the word in the text.
+        let inProgress = word
+        word = w
+        refreshSuggestions()
+        w = word ?? w
+        word = inProgress
+        guard w.suggestions.first == text else { return nil }
+        pickUpCache = (key, w)
+        return LiveWord(word: w, committed: text, tail: tail)
+    }
+
+    /// The word just before the cursor and what follows it ("" or " "), if it may be picked up
+    /// (see `pickUpWordBeforeCursor`).
+    private func wordBeforeCursor() -> (text: String, tail: String)? {
+        guard let document, !traits.isSensitive, !traits.isLiteral,
+              let context = document.documentContextBeforeInput else { return nil }
+        if let selected = document.selectedText, !selected.isEmpty { return nil }
+        return Self.pickUpWord(before: Substring(context), after: Substring(document.documentContextAfterInput ?? ""))
+    }
+
+    /// The word at the end of `context` that may be picked up, and the space after it, if any.
+    /// `after` is the text after the cursor.
+    static func pickUpWord(before context: Substring, after: Substring) -> (text: String, tail: String)? {
+        var rest = context
+        var tail = ""
+        if rest.last == " " {
+            tail = " "
+            rest = rest.dropLast()
+        }
+        var text = String(rest.reversed().prefix { $0.isLetter || Self.wordJoiners.contains($0) }.reversed())
+        // Glued to a digit, a full stop or other symbols: part of a number or an address.
+        if let start = rest.dropLast(text.count).last, !start.isWhitespace, !Self.openingCharacters.contains(start) { return nil }
+        // Apostrophes and hyphens before the word are quotes or dashes.
+        while let first = text.first, Self.wordJoiners.contains(first) {
+            guard Self.openingCharacters.contains(first) else { return nil }
+            text.removeFirst()
+        }
+        guard let first = text.first, first.isLetter, let last = text.last, last.isLetter,
+              text.count <= Self.maxPickUpLength, !Self.looksLikeAddress(text) else { return nil }
+        if let next = after.first, next.isLetter || next.isNumber || (tail.isEmpty && Self.wordJoiners.contains(next)) {
+            return nil
+        }
+        // The start of an address ("google|.com", "me|@example.nz").
+        if tail.isEmpty, Self.looksLikeAddress(text + after.prefix { !$0.isWhitespace }) { return nil }
+        return (text, tail)
+    }
+
+    /// A tap on the centre of the key for `letter` (folded onto its key, so "ā" is on "a"),
+    /// or nil if the layout has no such key.
+    private func keyCentre(for letter: Character) -> DecoderInput? {
+        guard let key = KeyForm.keyLetter(for: letter, language: language) else { return nil }
+        let frame = letterFrames.first { frame in
+            if case .character(let c) = frame.key.kind { return c == String(key) }
+            return false
+        }
+        return frame.map { .point($0.centre) }
+    }
+
+    /// Remembers a word as it went into the text, with its taps and corrections, so it can be
+    /// picked up again later (`pickUpWordBeforeCursor`). `replacing` is the text it replaced,
+    /// which is forgotten. Only plain words, and nothing from sensitive or literal fields.
+    private func rememberCommit(_ w: ActiveWord, as text: String, replacing old: String? = nil) {
+        guard !traits.isSensitive, !traits.isLiteral, !w.isRaw, !text.isEmpty,
+              text.allSatisfy({ $0.isLetter || Self.wordJoiners.contains($0) }) else { return }
+        recentCommits.removeAll { $0.language == language && ($0.text == text || $0.text == old) }
+        recentCommits.append(RecentCommit(language: language, text: text, word: w))
+        if recentCommits.count > Self.maxRecentCommits {
+            recentCommits.removeFirst(recentCommits.count - Self.maxRecentCommits)
+        }
+    }
+
+    /// The cursor landed right after a word (the user moved it, or the space bar let go of it):
+    /// shows the word's corrections without changing the text, so the user can see a swipe will
+    /// change it.
+    private func previewWordBeforeCursor() {
+        guard word == nil, live == nil, livePunctuation == nil, let picked = pickUpWordBeforeCursor() else { return }
+        live = picked
+        afterEdit()
+    }
+
+    /// Swipe down or up with the cursor inside a word ("bro|wns"): moves the cursor to the end
+    /// of the word, then picks it up as `pickUp` does, straight away if the host already shows
+    /// the move, or else when it next reports a change (`documentDidChange`). Any other input
+    /// in between cancels it. The cursor stays at the end of the word.
+    private func moveToEndOfWord(thenCycleBy delta: Int) {
+        guard let document, !traits.isSensitive, !traits.isLiteral,
+              let context = document.documentContextBeforeInput, let after = document.documentContextAfterInput,
+              let last = context.last, last.isLetter, let next = after.first, next.isLetter else { return }
+        if let selected = document.selectedText, !selected.isEmpty { return }
+        var end = String(after.prefix { $0.isLetter || Self.wordJoiners.contains($0) })
+        while let c = end.last, !c.isLetter { end.removeLast() }
+        // Only move the cursor if the word at its new place can be picked up.
+        guard let whole = Self.pickUpWord(before: Substring(context + end), after: after.dropFirst(end.count))?.text,
+              whole.count > end.count, whole.allSatisfy({ Self.wordJoiners.contains($0) || keyCentre(for: $0) != nil }) else { return }
+        pendingPickUp = PendingPickUp(delta: delta, text: whole, contextBefore: context)
+        document.adjustTextPosition(byCharacterOffset: end.utf16.count)
+        afterEdit()
+        finishPendingPickUp()
+    }
+
+    /// Picks up the word a swipe inside it moved the cursor to the end of, once the text before
+    /// the cursor shows it. False while it doesn't yet (or there is nothing pending).
+    @discardableResult
+    private func finishPendingPickUp() -> Bool {
+        guard let pending = pendingPickUp, let context = document?.documentContextBeforeInput,
+              context.hasSuffix(pending.text), context != pending.contextBefore else { return false }
+        pendingPickUp = nil
+        if !pickUp(thenCycleBy: pending.delta) { afterEdit() }
+        return true
     }
 
     // MARK: Suggestions
@@ -1555,7 +1845,7 @@ public final class TypingEngine {
     /// the user added, hyphens or apostrophes typed, or wherever autocorrect doesn't apply
     /// (autocorrect off, address and other literal fields, raw tokens, long-press letters).
     private func splitCandidate(for w: ActiveWord, inputs: [DecoderInput], best: DecoderCandidate?, decoder: SpatialDecoder, context: ((String) -> Double?)?) -> DecoderCandidate? {
-        guard inputs.count >= 3, w.parts.allSatisfy({ $0.input != nil }), autocorrectApplies(to: w) else { return nil }
+        guard inputs.count >= 3, !w.pickedUp, w.parts.allSatisfy({ $0.input != nil }), autocorrectApplies(to: w) else { return nil }
         if let best, best.isExactMatch { return nil }
         let user = resources.userDictionary(for: language)
         if let user, user.isAdded(learnableForm(of: w)) || (best.map { user.isAdded($0.word) } ?? false) { return nil }
@@ -1658,7 +1948,7 @@ public final class TypingEngine {
     /// The text the engine expects right before the cursor.
     private var expectedSuffix: String? {
         if let word { return word.documentText.isEmpty ? nil : word.documentText }
-        if let live { return live.committed + " " }
+        if let live { return live.committed + live.tail }
         if let livePunctuation { return livePunctuation.mark + " " }
         if autoSpace { return " " }
         if let fullStop, fullStop.spaceRemoved { return fullStop.committed + "." }
@@ -1708,6 +1998,7 @@ public final class TypingEngine {
 
     private func afterEdit() {
         updateAutoShift()
+        lastEditContext = document?.documentContextBeforeInput
         expectedAfterContext = document?.documentContextAfterInput
         livePunctuation?.context = document?.documentContextBeforeInput
     }

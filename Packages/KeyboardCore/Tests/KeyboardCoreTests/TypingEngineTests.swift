@@ -1240,7 +1240,10 @@ import Testing
         h.type("tge")
         h.document.replaceAll(with: "something else")
         h.engine.documentDidChange()
-        #expect(h.state.suggestionKind == .none)
+        // The word in progress is forgotten; the word now before the cursor is shown instead.
+        #expect(h.state.suggestionKind == .committedWord)
+        #expect(h.state.suggestions.first == "else")
+        #expect(h.text == "something else")
         h.engine.space()
         #expect(h.text == "something else ")
     }

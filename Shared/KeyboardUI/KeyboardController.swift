@@ -489,6 +489,11 @@ extension KeyboardController: KeyAreaViewDelegate {
         engine.moveCursor(by: characters)
     }
 
+    func keyAreaEndedCursorMovement(_ keyArea: KeyAreaView) {
+        guard searchQuery == nil else { return }
+        engine.endCursorMovement()
+    }
+
     func keyArea(_ keyArea: KeyAreaView, backspace wholeWord: Bool) {
         if var query = searchQuery {
             if !query.isEmpty { query.removeLast() }
