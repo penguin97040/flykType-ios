@@ -34,6 +34,8 @@ EN_LETTERS = set("abcdefghijklmnopqrstuvwxyz")
 # Letters that make a lowercase English entry look like a word rather than an
 # abbreviation ("ltd", "mph"); see clean_english.
 EN_VOWELS = set("aeiouy")
+# Roman numerals the word lists carry as words ("iii", "xvi").
+EN_ROMAN_NUMERAL = re.compile(r"x{0,3}(ix|iv|v?i{0,3})")
 RU_LAYOUT = set("йцукенгшщзхфывапролджэячсмитьбю")
 RU_SINGLE_WORDS = {"а", "я", "и", "в", "с", "к", "у", "о"}
 EN_SINGLE_WORDS = {"a", "i"}
@@ -200,9 +202,12 @@ def read_keep(path):
         parts = line.split("#")[0].split()
         if not parts:
             continue
-        if len(parts) > 2 or (len(parts) == 2 and not parts[1].isdigit()):
-            raise SystemExit(f"{path}: bad line {line.strip()!r}")
-        keep[parts[0].replace("’", "'")] = int(parts[1]) if len(parts) == 2 else None
+        form = parts[0].replace("’", "'")
+        if len(parts) > 2 or (len(parts) == 2 and not (parts[1].isdigit() and 1 <= int(parts[1]) <= 255)):
+            raise SystemExit(f"{path}: bad line {line.strip()!r} (the floor must be 1-255)")
+        if form in keep:
+            raise SystemExit(f"{path}: {form!r} is listed twice")
+        keep[form] = int(parts[1]) if len(parts) == 2 else None
     return keep
 
 
@@ -309,16 +314,17 @@ def estimate_contractions(freq):
 
 
 def clean_english(forms, keep, supplement):
-    """Drops two-letter junk, vowel-less abbreviations and all-capitals twins.
+    """Drops two-letter junk, vowel-less abbreviations, Roman numerals and
+    all-capitals, mixed-case and apostrophe twins.
 
     `forms` are the word-list forms, `keep` the forms en-NZ-keep.txt protects and
     `supplement` the NZ supplement's forms (never dropped here, but they count as
     twins: "KIA" goes because the supplement has "kia"). Returns (kept forms,
     {rule: number dropped})."""
-    dropped = {"two-letter": 0, "no vowel": 0, "capital twin": 0}
+    dropped = {"two-letter": 0, "no vowel": 0, "Roman numeral": 0, "capital twin": 0}
     words = set()
     for form in forms:
-        if form in keep:
+        if form in keep or form in supplement:
             words.add(form)
             continue
         key = key_en(form)
@@ -327,6 +333,8 @@ def clean_english(forms, keep, supplement):
             dropped["two-letter"] += 1
         elif form == form.lower() and not set(key) & EN_VOWELS:
             dropped["no vowel"] += 1
+        elif form == form.lower() and EN_ROMAN_NUMERAL.fullmatch(key):
+            dropped["Roman numeral"] += 1
         else:
             words.add(form)
 
@@ -334,15 +342,20 @@ def clean_english(forms, keep, supplement):
     # typed, so "NOW" or "NeWS" next to "now" or "news" ("MIA" next to "Mia") is
     # never shown and only takes candidate slots. A twin with just its first letter
     # capitalised stays, ranked well below (EN_CAPITAL_TWIN_PENALTY), because it is
-    # often a proper noun ("English", "God").
+    # often a proper noun ("English", "God"). A capitalised form with an apostrophe
+    # that taps the same letters as a lowercase word ("OD'd" and "odd", "Ch'in" and
+    # "chin") takes that word's count, so it goes too ("I'll" stays).
     other_case = {f.lower() for f in words | supplement
                   if f == f.lower() or (f[0].isupper() and f[1:] == f[1:].lower())}
+    lowercase_keys = {key_en(f) for f in words | supplement if f == f.lower()}
     kept = set()
     for form in words:
-        first_only = form[0].isupper() and form[1:] == form[1:].lower()
-        if form != form.lower() and not first_only and form not in keep and form.lower() in other_case:
-            dropped["capital twin"] += 1
-            continue
+        if form != form.lower() and form not in keep and form not in supplement:
+            first_only = form[0].isupper() and form[1:] == form[1:].lower()
+            if (not first_only and form.lower() in other_case) or (
+                    "'" in form and not form.startswith("I'") and key_en(form) in lowercase_keys):
+                dropped["capital twin"] += 1
+                continue
         kept.add(form)
     return kept, dropped
 
@@ -416,10 +429,12 @@ def build_english(cache, data):
     for form in keep:
         if not english_display_ok(form):
             raise SystemExit(f"en-NZ-keep.txt: {form!r} is not a valid entry")
+    # A capitalised form keeps its twin penalty when the clean-up drops its
+    # lowercase twin ("Blvd" after "blvd"): the count is still the lowercase word's.
+    lower_set = {f for f in kept if f == f.lower()}
     kept, dropped = clean_english(kept | set(keep), keep, {d for d, _ in supplement})
     print("  dropped: " + ", ".join(f"{rule} {number}" for rule, number in dropped.items()))
-
-    lower_set = {f for f in kept if f == f.lower()}
+    lower_set |= {f for f in kept if f == f.lower()}
     entries = {}
     for display in kept:
         count = count_of(display)
@@ -430,7 +445,10 @@ def build_english(cache, data):
         if display != display.lower():
             flags |= FLAG_CAPITAL
             if display.lower() in lower_set and count:
-                frequency = max(1, frequency - EN_CAPITAL_TWIN_PENALTY)
+                # A listed form whose lowercase twin was dropped ("Dr", "St") has no
+                # rival left, so it only pays for sharing the count, as before.
+                alone = display in keep and display.lower() not in kept
+                frequency = max(1, frequency - (CAPITAL_TWIN_PENALTY if alone else EN_CAPITAL_TWIN_PENALTY))
         entries[display] = [display, key_en(display), frequency, flags]
 
     # NZ supplement.

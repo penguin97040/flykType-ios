@@ -6,18 +6,21 @@
 #     abbreviations, symbols and letter names ("dd", "th", "Lt", "In") that the
 #     subtitle counts rank as highly as real words;
 #   - a lowercase entry with no vowel (a, e, i, o, u or y) is dropped unless it is
-#     listed here ("ltd", "mph", "std");
+#     listed here ("ltd", "mph", "std"), and so is a lowercase Roman numeral
+#     ("iii", "xvi");
 #   - an all-capitals or mixed-case entry is dropped when the same word exists in
 #     lowercase or with only its first letter capitalised ("NOW" next to "now",
 #     "MIA" next to "Mia"), unless it is listed here. The keyboard already
 #     capitalises a word the way it was typed, so these twins only crowd out other
-#     suggestions. First-letter capitals ("Will", "English") stay, ranked well
-#     below their lowercase twin.
+#     suggestions. So is a capitalised form with an apostrophe that taps the same
+#     letters as a lowercase word ("OD'd" next to "odd"). First-letter capitals
+#     ("Will", "English") stay, ranked well below their lowercase twin.
 #
 # Every form listed here is in the dictionary: one the word lists lack is added and
 # ranked by its corpus count. An optional number after the form (0-255, the
 # dictionary's frequency scale) is a floor for its frequency. Exact display forms,
-# one per line. The NZ supplement (en-NZ-extra.txt) is never touched by the rules.
+# one per line, each listed once. Forms in the NZ supplement (en-NZ-extra.txt)
+# are never dropped by the rules.
 
 # --- Two-letter words ---
 ad
@@ -38,12 +41,16 @@ go
 ha
 he
 hi
+# Boyfriend, in texting.
+bf
 # A short "hmm"; well used in the corpus (about 21,000 times).
 hm
 if
 in
 is
 it
+# Te reo Māori "to, towards" ("ki te"); not in the NZ supplement.
+ki
 km
 kg
 cm
@@ -101,6 +108,8 @@ ID
 IQ
 MP
 NZ
+# Overseas experience: the NZ working holiday abroad.
+OE
 OK
 PC
 PE
@@ -118,6 +127,8 @@ shh
 brr
 psst
 nth
+# Hours, beside the kept units km, kg, cm and ml.
+hrs
 xxx
 
 # --- All-capitals forms kept next to a twin ---
