@@ -679,11 +679,14 @@ import Testing
         #expect(i.text == "so do I. ")
     }
 
-    @Test func swipeLeftAfterTheFullStopDeletesTheWordAndItsUse() throws {
+    @Test func swipeLeftAfterTheFullStopDeletesTheMarkFirstThenTheWordAndItsUse() throws {
         let h = EngineHarness(text: "so ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
         h.type("tge.")
         #expect(h.text == "so the. ")
+        #expect(user.info(for: "the")?.uses == 1)
+        h.engine.swipe(.left)
+        #expect(h.text == "so the")
         #expect(user.info(for: "the")?.uses == 1)
         h.engine.swipe(.left)
         #expect(h.text == "so ")
@@ -692,6 +695,9 @@ import Testing
         // After backspace took the space away, too.
         h.type("tge.")
         h.engine.backspace()
+        #expect(h.text == "so the.")
+        h.engine.swipe(.left)
+        #expect(h.text == "so the")
         h.engine.swipe(.left)
         #expect(h.text == "so ")
         #expect(user.info(for: "the") == nil)
@@ -700,9 +706,24 @@ import Testing
         h.type("thisis.")
         #expect(h.text == "so this is. ")
         h.engine.swipe(.left)
+        #expect(h.text == "so this is")
+        h.engine.swipe(.left)
         #expect(h.text == "so ")
         #expect(user.info(for: "this") == nil)
         #expect(user.info(for: "is") == nil)
+    }
+
+    @Test func typingAfterTheMarkSwipeMakesTheNextSwipeAnOrdinaryWordDelete() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("tge.")
+        h.engine.swipe(.left)
+        #expect(h.text == "so the")
+        h.type("x")
+        h.engine.swipe(.left)
+        // Only the typed letter goes, as for any word in progress, and the word's use stays.
+        #expect(h.text == "so the")
+        #expect(user.info(for: "the")?.uses == 1)
     }
 
     @Test func aSpaceRightAfterAutomaticPunctuationIsSwallowedOnce() {
@@ -760,11 +781,14 @@ import Testing
         #expect(replaced.text == "Other.  ")
     }
 
-    @Test func swipeLeftAfterAnyAutomaticPunctuationDeletesTheWordAndItsUse() throws {
+    @Test func swipeLeftAfterAnyAutomaticPunctuationDeletesTheMarkFirstThenTheWordAndItsUse() throws {
         let h = EngineHarness(text: "so ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
         h.type("hello,")
         #expect(h.text == "so hello, ")
+        h.engine.swipe(.left)
+        #expect(h.text == "so hello")
+        #expect(user.info(for: "hello")?.uses == 1)
         h.engine.swipe(.left)
         #expect(h.text == "so ")
         #expect(user.info(for: "hello") == nil)
@@ -774,12 +798,16 @@ import Testing
         h.engine.swipe(.down)
         #expect(h.text == "so hello, ")
         h.engine.swipe(.left)
+        #expect(h.text == "so hello")
+        h.engine.swipe(.left)
         #expect(h.text == "so ")
         #expect(user.info(for: "hello") == nil)
 
         // After a swallowed space, and with a split.
         h.type("thisis? ")
         #expect(h.text == "so this is? ")
+        h.engine.swipe(.left)
+        #expect(h.text == "so this is")
         h.engine.swipe(.left)
         #expect(h.text == "so ")
         #expect(user.info(for: "this") == nil)
@@ -789,6 +817,8 @@ import Testing
         h.type("hello ")
         h.engine.insertCharacter("!")
         #expect(h.text == "so hello! ")
+        h.engine.swipe(.left)
+        #expect(h.text == "so hello")
         h.engine.swipe(.left)
         #expect(h.text == "so ")
         #expect(user.info(for: "hello") == nil)

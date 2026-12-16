@@ -52,6 +52,8 @@ public final class TypingEngine {
     /// The word that an automatic ". " just ended, so backspace can take the space away and
     /// letters typed then can turn the word into an address.
     private var fullStop: FullStop?
+    /// A word whose punctuation a swipe left just deleted, so the next swipe left deletes the word.
+    private var wordAwaitingDelete: AwaitingDelete?
     /// The word `commitWord` last put in the text, if it wasn't kept as typed.
     private var lastCommitted: LiveWord?
     /// The text ends with a space the engine added after a word or punctuation.
@@ -137,6 +139,14 @@ public final class TypingEngine {
         /// The text before the cursor after the engine's last edit. A space is only swallowed
         /// while it is unchanged, so not after the user has moved the cursor or the app has
         /// changed the text.
+        var context: String?
+    }
+
+    /// A word left at the end of the text after swipe left took its punctuation away.
+    struct AwaitingDelete {
+        var word: LiveWord
+        /// The text before the cursor just after that swipe. The word is only deleted while it is
+        /// unchanged, so not after typing, a tap, a cursor move or an app changing the text.
         var context: String?
     }
 
@@ -573,10 +583,13 @@ public final class TypingEngine {
         lastSpaceTap = nil
         let stop = fullStop
         fullStop = nil
+        let awaiting = wordAwaitingDelete
+        wordAwaitingDelete = nil
         onFeedback?(.gesture)
         switch direction {
         case .right: acceptWord()
-        case .left: if !deleteWordBeforePunctuation() && !deleteWordBeforeFullStop(stop) { deleteWord() }
+        case .left:
+            if !deleteAwaitingWord(awaiting) && !deleteWordBeforePunctuation() && !deleteWordBeforeFullStop(stop) { deleteWord() }
         case .down: cycle(by: 1)
         case .up: cycle(by: -1)
         }
@@ -695,7 +708,7 @@ public final class TypingEngine {
     /// the word in progress if the text no longer matches what the engine last did.
     public func documentDidChange() {
         guard let document else { return }
-        let hasState = word != nil || live != nil || livePunctuation != nil || autoSpace || fullStop != nil
+        let hasState = word != nil || live != nil || livePunctuation != nil || autoSpace || fullStop != nil || wordAwaitingDelete != nil
         if hasState {
             var consistent = true
             if let selected = document.selectedText, !selected.isEmpty { consistent = false }
@@ -726,6 +739,7 @@ public final class TypingEngine {
         live = nil
         livePunctuation = nil
         fullStop = nil
+        wordAwaitingDelete = nil
         lastCommitted = nil
         autoSpace = false
     }
@@ -942,30 +956,45 @@ public final class TypingEngine {
     }
 
     /// Swipe left straight after a word and the punctuation the keyboard typed after it ("word, ",
-    /// "word. ", also after swipe-down changed the mark): deletes the word as committed (both
-    /// words of a split) with the punctuation, and takes back its use. False if that isn't the case.
+    /// "word. ", also after swipe-down changed the mark): deletes just the punctuation and its
+    /// space, leaving the word for the next swipe (see `deleteAwaitingWord`). False if that isn't
+    /// the case.
     private func deleteWordBeforePunctuation() -> Bool {
         guard word == nil, autoSpace, let punctuation = livePunctuation, let committed = punctuation.word else { return false }
         let tail = punctuation.mark + " "
         guard contextEnds(with: committed.committed + tail) else { return false }
-        for _ in 0..<(committed.committed.count + tail.count) { document?.deleteBackward() }
-        if let used = committed.word.recordedUse { undoUses(used) }
+        for _ in 0..<tail.count { document?.deleteBackward() }
         live = nil
         livePunctuation = nil
         autoSpace = false
         afterEdit()
+        wordAwaitingDelete = AwaitingDelete(word: committed, context: document?.documentContextBeforeInput)
         return true
     }
 
-    /// Swipe left straight after "word." (backspace took the automatic space away): deletes the
-    /// word as committed (both words of a split) with its full stop, and takes back its use.
-    /// False if that isn't the case.
+    /// Swipe left straight after "word." (backspace took the automatic space away): deletes just
+    /// the full stop, leaving the word for the next swipe (see `deleteAwaitingWord`). False if
+    /// that isn't the case.
     private func deleteWordBeforeFullStop(_ stop: FullStop?) -> Bool {
         guard word == nil, let stop, stop.spaceRemoved else { return false }
-        let tail = "."
-        guard contextEnds(with: stop.committed + tail) else { return false }
-        for _ in 0..<(stop.committed.count + tail.count) { document?.deleteBackward() }
-        if let used = stop.word.recordedUse { undoUses(used) }
+        guard contextEnds(with: stop.committed + ".") else { return false }
+        document?.deleteBackward()
+        live = nil
+        livePunctuation = nil
+        autoSpace = false
+        afterEdit()
+        wordAwaitingDelete = AwaitingDelete(word: LiveWord(word: stop.word, committed: stop.committed), context: document?.documentContextBeforeInput)
+        return true
+    }
+
+    /// Swipe left straight after an earlier swipe took a word's punctuation away: deletes the word
+    /// as committed (both words of a split) and takes back its use. False if the text has changed
+    /// since, so an ordinary word delete happens instead.
+    private func deleteAwaitingWord(_ awaiting: AwaitingDelete?) -> Bool {
+        guard word == nil, let awaiting, let context = document?.documentContextBeforeInput, context == awaiting.context,
+              contextEnds(with: awaiting.word.committed) else { return false }
+        for _ in 0..<awaiting.word.committed.count { document?.deleteBackward() }
+        if let used = awaiting.word.word.recordedUse { undoUses(used) }
         live = nil
         livePunctuation = nil
         autoSpace = false
