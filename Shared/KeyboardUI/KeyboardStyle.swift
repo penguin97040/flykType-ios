@@ -160,8 +160,8 @@ enum KeyboardMetrics {
         if style == .joined {
             return LayoutMetrics(horizontalGap: 0, verticalGap: 0, edgeInsets: 0, topInset: 0, bottomInset: 0)
         }
-        // Separate key caps start below the corrections row that hangs over the first row of
-        // keys, so its words don't sit on the caps' top edges.
+        // Separate key caps start a little lower, so the corrections row that hangs over the
+        // first row of keys sits mostly in the gap above the caps rather than across them.
         let clearsCorrections = style == .separate
         return landscape
             ? LayoutMetrics(horizontalGap: 6, verticalGap: 7, edgeInsets: 3, topInset: clearsCorrections ? 11 : 4, bottomInset: 3)

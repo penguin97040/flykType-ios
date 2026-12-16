@@ -747,7 +747,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         searchIcon.frame = CGRect(x: 4, y: 0, width: 24, height: pillHeight)
         searchLabel.frame = CGRect(x: 28, y: 0, width: textWidth, height: pillHeight)
         let caretX = searchLabel.alpha < 1 ? 28 : 28 + textWidth + 1
-        searchCaret.frame = CGRect(x: caretX, y: 8, width: 2, height: pillHeight - 16)
+        searchCaret.frame = CGRect(x: caretX, y: 6, width: 2, height: max(0, pillHeight - 12))
 
         let resultsX = searchPill.frame.maxX + 4
         resultsView.frame = CGRect(x: resultsX, y: 0, width: bounds.width - resultsX, height: height)

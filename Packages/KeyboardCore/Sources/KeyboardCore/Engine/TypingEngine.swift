@@ -132,7 +132,8 @@ public final class TypingEngine {
     /// Punctuation just typed with a space after it, which swipe-down can change.
     struct LivePunctuation {
         var mark: String
-        /// The word committed just before the mark, which swipe left deletes with it.
+        /// The word committed just before the mark, which a second swipe left deletes after the
+        /// first has taken the mark away.
         var word: LiveWord?
         /// A space tapped straight after was swallowed, since the space was already there.
         var spaceSwallowed = false
