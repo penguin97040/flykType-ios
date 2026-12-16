@@ -1,0 +1,74 @@
+# Words never counted as a predicted next word in the en-NZ word-pair model
+# (Assets/Bigrams/en-NZ.fkb). Tatoeba's example sentences reuse a handful of stock
+# names and places so often ("Tom", "Mary", "Boston") that they would crowd out
+# ordinary words. They still count as the previous word ("Tom is").
+# One word per line, matched case-sensitively against the word as written in the
+# sentence, so lowercase words ("tom", "ken") are unaffected. A trailing * matches
+# any word that starts with the stem. Names are listed with their possessive.
+Tom
+Tom's
+Mary
+Mary's
+Rima
+Rima's
+Layla
+Layla's
+John
+John's
+Skura
+Skura's
+Ziri
+Ziri's
+Sami
+Sami's
+Yanni
+Yanni's
+Baya
+Baya's
+Mennad
+Mennad's
+Linda
+Linda's
+Alice
+Alice's
+Martha
+Martha's
+Jackson
+Jackson's
+Muiriel
+Muiriel's
+Taninna
+Taninna's
+Nuja
+Nuja's
+Fadil
+Fadil's
+Dania
+Dania's
+Salima
+Salima's
+Ken
+Ken's
+Jim
+Jim's
+Mike
+Mike's
+Bill
+Bill's
+Dan
+Dan's
+Rami
+Rami's
+Mohamed
+Mohamed's
+Nouhad
+Nouhad's
+Ted
+Ted's
+Boston*
+Algeria*
+Algiers*
+Berber*
+Kabyle*
+Kabylie*
+Tatoeba*

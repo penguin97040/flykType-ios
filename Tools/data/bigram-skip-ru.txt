@@ -1,0 +1,42 @@
+# Words never counted as a predicted next word in the ru-RU word-pair model
+# (Assets/Bigrams/ru-RU.fkb). Tatoeba's example sentences reuse a handful of stock
+# names and places so often ("Том", "Мэри", "Бостон") that they would crowd out
+# ordinary words. They still count as the previous word ("Том сказал").
+# One word per line, matched case-sensitively against the word as written in the
+# sentence, so lowercase words ("тома", "мария") are unaffected. A trailing *
+# matches any word that starts with the stem. Names are listed in every case form.
+Том
+Тома
+Тому
+Томом
+Томе
+Мэри
+Мария
+Марии
+Марию
+Марией
+Джон
+Джона
+Джону
+Джоном
+Джоне
+Сами
+Лейла
+Лейлы
+Лейле
+Лейлу
+Лейлой
+Зири
+Скура
+Янни
+Меннад
+Меннада
+Меннаду
+Меннадом
+Меннаде
+Джексон*
+Бостон*
+Алжир*
+Кабили*
+Кабил*
+Татоэб*

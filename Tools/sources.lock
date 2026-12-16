@@ -1,6 +1,9 @@
 # Pinned download sources. One line per file: URL, SHA-256, local path under Tools/.cache/.
 # Fields are separated by single spaces. Edit by hand; Tools/fetch.sh refuses any mismatch.
 # The creativecommons.org legal code has no versioned URL, so it is pinned by checksum only.
+# The Tatoeba exports are replaced every week at the same URL (no older copies are kept), so
+# they are pinned by checksum only: after the next weekly export the checksums stop matching
+# and must be reviewed and updated before rebuilding (see Tools/SOURCES.md).
 https://github.com/en-wl/wordlist/releases/download/rel-2026.02.25/hunspell-en_GB-ise-2026.02.25.zip d6fbb91ae7824c52fb02f74d7bc2cd9092f130faec60f42326a59437fa7247a3 scowl-en_GB-ise/hunspell-en_GB-ise-2026.02.25.zip
 https://github.com/en-wl/wordlist/releases/download/rel-2026.02.25/hunspell-en_AU-2026.02.25.zip f85471593b9744f64298c02d07fb62d58926bf81fb5e4552e2bac645bfa401e0 scowl-en_AU/hunspell-en_AU-2026.02.25.zip
 https://github.com/en-wl/wordlist/releases/download/rel-2026.02.25/hunspell-en_AU-large-2026.02.25.zip 46a265883d1d01c889b7173ba1cabae0ca915aa403d6a2f93cee4cc661087db4 scowl-en_AU-large/hunspell-en_AU-large-2026.02.25.zip
@@ -15,3 +18,6 @@ https://unicode.org/Public/18.0.0/emoji/emoji-test.txt 8f3735cda1f92a779d78af67c
 https://unicode.org/Public/cldr/49/cldr-common-49.zip 78403d8d6fb1fed6e208bf9001bf5be00bb5abfd9f8110dae062bf49309d6a89 cldr/cldr-common-49.zip
 https://creativecommons.org/licenses/by-sa/4.0/legalcode.txt 28a9529c7d0bb4dc51f4bf5c116a3d16ef247a052f7591466768ddf563fd1cf5 cc-by-sa/legalcode.txt
 https://github.com/vercel/geist-font/releases/download/v1.10.0/geist-font-v1.10.0.zip d1d0044f445342e257e83689207d38c0ebb027906b37f353d31ffb773af13232 geist/geist-font-v1.10.0.zip
+https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences.tsv.bz2 95f3a21d112ecd4a90f5169120054607165fc3c8444f3247a92e6e4a3eb67272 tatoeba/eng_sentences.tsv.bz2
+https://downloads.tatoeba.org/exports/per_language/rus/rus_sentences.tsv.bz2 a800dab81765a6f7ce74331daa1dddfc22003830e0f2dfdc92890709bd9f2c7d tatoeba/rus_sentences.tsv.bz2
+https://raw.githubusercontent.com/creativecommons/cc-legal-tools-data/826555da0ca72638982991429a9c2a48de3ddb65/docs/licenses/by/2.0/fr/legalcode.fr.html 04d1d9bf07a36af78e79305e6a9eddb5356b111f97878732c22a3c9e13493091 cc-by-2.0-fr/legalcode.fr.html

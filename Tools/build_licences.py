@@ -10,7 +10,10 @@ written by hand. Only the Python standard library is used.
 """
 
 import argparse
+import re
 import sys
+import textwrap
+from html.parser import HTMLParser
 from pathlib import Path
 
 
@@ -60,8 +63,71 @@ def main():
         + "=" * 70 + "\n\n" + read("cc-by-sa", "legalcode.txt").strip() + "\n\n" + "=" * 70 + "\n"
         "The repository code licence (not applied to the data):\n\n" + read("freq-en", "LICENSE").strip() + "\n",
         encoding="utf-8")
+    # Tatoeba sentences (word-pair models).
+    (out / "Tatoeba-CC-BY-2.0-FR.txt").write_text(
+        "Tatoeba (https://tatoeba.org), sentences contributed by the Tatoeba community\n"
+        "English and Russian sentence exports from https://downloads.tatoeba.org/exports/per_language/\n"
+        "(export of 12/12/2026). Contributors are listed with each sentence on tatoeba.org.\n\n"
+        "Tatoeba releases its sentences under Creative Commons Attribution 2.0 France (CC BY 2.0 FR);\n"
+        "some are also available under CC0 1.0. The flykType word-pair models (en-NZ.fkb, ru-RU.fkb)\n"
+        "contain word-pair counts derived from these sentences (no sentences are included).\n"
+        "Licence: https://creativecommons.org/licenses/by/2.0/fr/\n\n"
+        "The full licence text (in French, the official version) follows.\n\n"
+        + "=" * 70 + "\n\n" + legal_code_text(read("cc-by-2.0-fr", "legalcode.fr.html")) + "\n",
+        encoding="utf-8")
     print(f"wrote licence texts to {out}")
     return 0
+
+
+class _LegalCodeText(HTMLParser):
+    """Collects the text of the legal code (the element with id "plain-text-marker")."""
+
+    BLOCKS = {"p", "div", "h1", "h2", "h3", "h4", "li", "ol", "ul", "br", "blockquote"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.depth = 0          # nesting depth inside the legal code, 0 when outside
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if self.depth:
+            if tag not in ("br",):
+                self.depth += 1
+            if tag in self.BLOCKS:
+                self.parts.append("\n\n" if tag != "br" else "\n")
+        elif tag == "div" and ("id", "plain-text-marker") in attrs:
+            self.depth = 1
+
+    def handle_startendtag(self, tag, attrs):
+        if self.depth and tag == "br":
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if self.depth and tag not in ("br",):
+            self.depth -= 1
+            if tag in self.BLOCKS:
+                self.parts.append("\n\n")
+
+    def handle_data(self, data):
+        if self.depth:
+            self.parts.append(re.sub(r"\s+", " ", data))
+
+
+def legal_code_text(page):
+    """Plain text of a Creative Commons legal code page, wrapped at 90 columns."""
+    parser = _LegalCodeText()
+    parser.feed(page)
+    parser.close()
+    text = "".join(parser.parts)
+    paragraphs = []
+    for block in re.split(r"\n\s*\n", text):
+        lines = [line.strip() for line in block.split("\n")]
+        lines = [line for line in lines if line]
+        if lines:
+            paragraphs.append("\n".join(textwrap.fill(line, 90) for line in lines))
+    if not paragraphs:
+        raise SystemExit("legal code text not found in the licence page")
+    return "\n\n".join(paragraphs)
 
 
 if __name__ == "__main__":

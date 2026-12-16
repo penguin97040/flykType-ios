@@ -28,6 +28,13 @@
     "file": "FrequencyWords-CC-BY-SA-4.0.txt"
   },
   {
+    "name": "Tatoeba sentences, by the contributors to tatoeba.org",
+    "use": "Word-pair counts for next-word predictions in English and Russian",
+    "licence": "Creative Commons Attribution 2.0 France",
+    "url": "https://tatoeba.org",
+    "file": "Tatoeba-CC-BY-2.0-FR.txt"
+  },
+  {
     "name": "Unicode emoji data and CLDR annotations",
     "use": "Emoji list, names and search keywords in English and Russian",
     "licence": "Unicode License v3",
