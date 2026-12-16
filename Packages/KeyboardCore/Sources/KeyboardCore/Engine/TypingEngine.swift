@@ -856,7 +856,9 @@ public final class TypingEngine {
         fullStop = nil
         guard contextEnds(with: stop.committed + ".") else { return }
         var w = stop.word
-        let typed = w.literal + "."
+        // A word the user chose by swiping or tapping stays; otherwise the letters as typed come
+        // back, since an autocorrected word is unlikely to be part of an address.
+        let typed = (w.selectionLocked ? w.documentText : w.literal) + "."
         guard replaceBeforeCursor(stop.committed + ".", with: typed) else { return }
         if let used = w.recordedUse { undoUses(used) }
         w.recordedUse = nil
@@ -904,6 +906,9 @@ public final class TypingEngine {
         // Swipes down and up read the word before the cursor, so they wait for the host to show
         // a cursor move; the others edit the text, after which the engine's own checks apply.
         if direction == .left || direction == .right { forgetCursorMove() }
+        // A swipe that changes the word before "word. " keeps the full stop's state, moved to
+        // the new word (see `replaceLiveWord`).
+        if direction == .down || direction == .up, wordBeforePunctuation() != nil { fullStop = stop }
         switch direction {
         case .right: acceptWord()
         case .left:
@@ -919,6 +924,7 @@ public final class TypingEngine {
         pendingAdd = nil
         pendingPickUp = nil
         lastSpaceTap = nil
+        let stop = fullStop
         fullStop = nil
         onFeedback?(.keyTap)
         defer { publish() }
@@ -945,6 +951,7 @@ public final class TypingEngine {
         } else if case let (punctuation, previous)? = wordBeforePunctuation() {
             guard previous.word.suggestions.indices.contains(index), hostAllowsEditAfterCursorMove() else { return }
             forgetCursorMove()
+            fullStop = stop
             replaceLiveWord(previous, with: index, punctuation: punctuation)
         } else if livePunctuation != nil, Self.punctuationCycle.indices.contains(index) {
             forgetCursorMove()

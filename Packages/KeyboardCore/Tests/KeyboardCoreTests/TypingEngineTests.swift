@@ -1221,6 +1221,32 @@ import Testing
         #expect(h.text == "go to hello.com ")
     }
 
+    @Test func theFullStopStillWorksAfterTheWordBeforeItChanges() throws {
+        let h = EngineHarness(text: "go to ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("wprd.")
+        let next = h.state.suggestions[(h.state.selectedIndex ?? 0) + 1]
+        h.engine.swipe(.down)
+        h.engine.backspace()
+        #expect(h.text == "go to \(next).")
+        // Swipe left takes the full stop, then the word and its use.
+        h.engine.swipe(.left)
+        #expect(h.text == "go to \(next)")
+        h.engine.swipe(.left)
+        #expect(h.text == "go to ")
+        #expect(user.info(for: next) == nil)
+
+        // A tapped correction keeps it too.
+        let t = EngineHarness(text: "go to ")
+        t.type("wprd.")
+        let index = (t.state.selectedIndex ?? 0) + 1
+        let tapped = t.state.suggestions[index]
+        t.engine.selectSuggestion(at: index)
+        t.engine.backspace()
+        t.engine.swipe(.left)
+        #expect(t.text == "go to \(tapped)")
+    }
+
     @Test func swipeDownChangesTheWordBeforeTheFullStop() {
         let h = EngineHarness(text: "go to ")
         h.type("wprd.")
@@ -1228,7 +1254,8 @@ import Testing
         let next = h.state.suggestions[(h.state.selectedIndex ?? 0) + 1]
         h.engine.swipe(.down)
         #expect(h.text == "go to \(next). ")
-        // Backspace still takes only the space, so an address can be typed on.
+        // Backspace still takes only the space, so an address can be typed on; the word chosen
+        // by the swipe stays.
         h.engine.backspace()
         #expect(h.text == "go to \(next).")
         h.type("com ")
