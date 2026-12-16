@@ -53,8 +53,8 @@ public struct GestureThresholds: Hashable, Sendable {
     /// A swipe up or down covers at least this distance, so a tap that drifts upward isn't
     /// read as a swipe up.
     public var swipeMinDistanceVertical: CGFloat = 40
-    /// A quick touch off the space bar that drifts further than `tapMaxMovement` but ends short
-    /// of a swipe is still a tap if it lasts less than this.
+    /// A quick touch on a key that types (see `TouchTracker.typesOnDrift`) that drifts further
+    /// than `tapMaxMovement` but ends short of a swipe is still a tap if it lasts less than this.
     public var driftTapMaxDuration: TimeInterval = 0.3
     /// The largest angle from the nearest axis for a swipe to count, in degrees.
     public var swipeMaxAngle: Double = 35
@@ -79,6 +79,11 @@ public struct TouchTracker: Sendable {
     public let startedOnSpaceBar: Bool
     /// The touched key has alternates to show on a long-press.
     public let keyHasAlternates: Bool
+    /// The touched key only types a character (a letter or the full stop, say), so a quick touch
+    /// that drifts short of a swipe still types it rather than being lost. Not for keys that act
+    /// (return, shift, the page keys, backspace, the space bar): a flick that starts on return
+    /// must never send a message.
+    public let typesOnDrift: Bool
     public private(set) var touchCount: Int
     public private(set) var start: TouchSample
     public private(set) var last: TouchSample
@@ -95,12 +100,14 @@ public struct TouchTracker: Sendable {
         start: TouchSample,
         startedOnSpaceBar: Bool,
         keyHasAlternates: Bool = false,
+        typesOnDrift: Bool = false,
         touchCount: Int = 1,
         thresholds: GestureThresholds = .standard
     ) {
         self.thresholds = thresholds
         self.startedOnSpaceBar = startedOnSpaceBar
         self.keyHasAlternates = keyHasAlternates && !startedOnSpaceBar
+        self.typesOnDrift = typesOnDrift && !startedOnSpaceBar
         self.touchCount = max(1, touchCount)
         self.start = start
         self.last = start
@@ -181,9 +188,9 @@ public struct TouchTracker: Sendable {
             ? thresholds.swipeMinDistanceVertical : thresholds.swipeMinDistance
         guard distance >= swipeDistance, let direction else {
             // A quick touch that drifted but never went as far as a swipe is a tap where it went
-            // down, so fast typing doesn't lose letters. Not on the space bar, which keeps its
-            // own rules.
-            if !startedOnSpaceBar && touchCount == 1 && maxDistance < swipeDistance
+            // down, so fast typing doesn't lose letters. Only on keys that type; any other key
+            // ignores it.
+            if typesOnDrift && touchCount == 1 && maxDistance < swipeDistance
                 && duration < thresholds.driftTapMaxDuration {
                 return .tap(start.point)
             }
@@ -193,6 +200,15 @@ public struct TouchTracker: Sendable {
             return .spaceQuickSwipe(direction)
         }
         return .swipe(direction, fingers: touchCount)
+    }
+
+    /// The touch so far is a quick drift that would type its key if it lifted at `time`: on a key
+    /// that types on a drift, under `driftTapMaxDuration`, and never as far from where it started
+    /// as the shorter swipe distance, so a swipe under way is never taken for one.
+    public func isDriftTap(at time: TimeInterval) -> Bool {
+        typesOnDrift && touchCount == 1 && !isLongPress && !isInCursorMode
+            && maxDistance < min(thresholds.swipeMinDistance, thresholds.swipeMinDistanceVertical)
+            && time - start.time < thresholds.driftTapMaxDuration
     }
 
     /// The swipe direction for a movement, or nil if it is too diagonal. Doesn't check the
@@ -223,13 +239,14 @@ public enum GestureClassifier {
         _ samples: [TouchSample],
         startedOnSpaceBar: Bool,
         keyHasAlternates: Bool = false,
+        typesOnDrift: Bool = false,
         touchCount: Int = 1,
         thresholds: GestureThresholds = .standard
     ) -> GestureEvent {
         guard let first = samples.first else { return .none }
         var tracker = TouchTracker(
             start: first, startedOnSpaceBar: startedOnSpaceBar, keyHasAlternates: keyHasAlternates,
-            touchCount: touchCount, thresholds: thresholds
+            typesOnDrift: typesOnDrift, touchCount: touchCount, thresholds: thresholds
         )
         guard samples.count > 1 else { return tracker.end(at: first) }
         var cursorTotal = 0

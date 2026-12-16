@@ -131,6 +131,21 @@ final class KeyAreaView: UIView {
         var isStillTapLike: Bool {
             tracker.maxDistance < tracker.thresholds.tapMaxMovement && !tracker.isLongPress && !tracker.isInCursorMode
         }
+
+        /// Lifting the finger at `time` would type the key: it is still, or a quick drift short
+        /// of a swipe on a key that types (`TouchTracker.isDriftTap`).
+        func wouldTap(at time: TimeInterval) -> Bool {
+            isStillTapLike || tracker.isDriftTap(at: time)
+        }
+    }
+
+    /// Keys that only type a character, so a quick touch that drifts still types it. Keys that
+    /// act (return, shift, the page keys) ignore a drift, so a flick never sends a message.
+    static func typesOnDrift(_ key: KeyFrame) -> Bool {
+        switch key.key.kind {
+        case .character, .period: true
+        default: false
+        }
     }
 
     override init(frame: CGRect) {
@@ -339,13 +354,14 @@ final class KeyAreaView: UIView {
             let point = touch.location(in: self)
             guard let key = LayoutGeometry.key(at: point, in: frames) else { continue }
             // A new finger finishes earlier taps straight away, so fast typing stays in order.
-            finishPendingTaps()
+            finishPendingTaps(at: touch.timestamp)
             // Only keys with alternates turn a pause into a long-press; on any other key a
             // pause followed by a swipe is still a swipe.
             let tracker = TouchTracker(
                 start: TouchSample(point, touch.timestamp),
                 startedOnSpaceBar: key.key.kind == .space,
-                keyHasAlternates: !key.key.alternates.isEmpty
+                keyHasAlternates: !key.key.alternates.isEmpty,
+                typesOnDrift: Self.typesOnDrift(key)
             )
             let record = TouchRecord(tracker: tracker, key: key)
             records[ObjectIdentifier(touch)] = record
@@ -382,12 +398,19 @@ final class KeyAreaView: UIView {
             }
             if record.showsAlternates {
                 alternatesView.track(x: touch.location(in: overlay ?? self).x)
-            } else if !record.isStillTapLike && !record.tracker.isInCursorMode {
-                // The finger is swiping: let go of the key.
-                keyView(for: record.key)?.isPressed = false
-                releasePopup(of: record, quickly: true)
+            } else {
+                letGoIfSwiping(record, at: touch.timestamp)
             }
         }
+    }
+
+    /// Lets go of the key and its popup once the finger can no longer type it: it has moved
+    /// further than a tap, and isn't a quick drift that would still type the key (which keeps
+    /// its popup, as any typed letter does).
+    private func letGoIfSwiping(_ record: TouchRecord, at time: TimeInterval) {
+        guard !record.showsAlternates, !record.tracker.isInCursorMode, !record.wouldTap(at: time) else { return }
+        keyView(for: record.key)?.isPressed = false
+        releasePopup(of: record, quickly: true)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -435,17 +458,15 @@ final class KeyAreaView: UIView {
         stopDisplayLink()
     }
 
-    private func finishPendingTaps() {
-        for record in records.values where !record.isFinished && record.isStillTapLike {
-            switch record.key.key.kind {
-            case .character, .period:
-                record.isFinished = true
-                keyView(for: record.key)?.isPressed = false
-                releasePopup(of: record, quickly: false)
-                delegate?.keyArea(self, tapped: record.key, at: record.tracker.start.point)
-            default:
-                break
-            }
+    /// Types the keys of fingers still down that would be taps if they lifted now (`time`, when
+    /// the new finger landed): still, or a quick drift short of a swipe. A finger already as far
+    /// as a swipe is left to finish its swipe.
+    private func finishPendingTaps(at time: TimeInterval) {
+        for record in records.values where !record.isFinished && Self.typesOnDrift(record.key) && record.wouldTap(at: time) {
+            record.isFinished = true
+            keyView(for: record.key)?.isPressed = false
+            releasePopup(of: record, quickly: false)
+            delegate?.keyArea(self, tapped: record.key, at: record.tracker.start.point)
         }
     }
 
@@ -525,6 +546,10 @@ final class KeyAreaView: UIView {
         for record in records.values where !record.isFinished {
             if let event = record.tracker.tick(at: now) {
                 handle([event], for: record)
+            }
+            // A drift held too long to be a tap no longer shows the key pressed.
+            if record.popup != nil || keyView(for: record.key)?.isPressed == true {
+                letGoIfSwiping(record, at: now)
             }
             if record.key.key.kind == .backspace, now >= record.nextBackspace {
                 let wholeWord = now - record.tracker.start.time >= Self.backspaceWordDelay

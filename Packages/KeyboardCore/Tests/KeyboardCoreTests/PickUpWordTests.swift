@@ -111,9 +111,9 @@ import Testing
         #expect(Array(h.state.suggestions.prefix(2)) == ["browns", "brown"])
         #expect(h.state.selectedIndex == 1)
         // A word read from the text keeps its capital.
-        let capital = EngineHarness(text: "Browns ", resources: Self.resources())
+        let capital = EngineHarness(text: "Hi. Browns ", resources: Self.resources())
         capital.engine.swipe(.down)
-        #expect(capital.text == "Brown ")
+        #expect(capital.text == "Hi. Brown ")
     }
 
     @Test func swipeUpOnlyShowsTheCorrections() {
@@ -229,8 +229,9 @@ import Testing
         #expect(h.document.after == " fox")
         #expect(h.state.selectedIndex == 1)
 
-        // A host that shows the move only when it next reports a change.
+        // A host that shows the move only when it next reports a change, soon after.
         let lagging = EngineHarness(text: "The quick browns fox", resources: Self.resources())
+        lagging.clock.step = 0.05
         let document = LaggingCursorDocument(lagging.document)
         lagging.engine.setDocument(document)
         lagging.document.setCursor(characterIndex: 13)
@@ -311,7 +312,7 @@ import Testing
     }
 
     @Test func nothingFromASensitiveFieldIsRemembered() {
-        let h = EngineHarness(text: "", traits: TextFieldTraits(isSecureEntry: true), resources: Self.resources())
+        let h = EngineHarness(text: "so ", traits: TextFieldTraits(isSecureEntry: true), resources: Self.resources())
         h.type("brownfx ")
         // The same document, no longer secure: the word is read from the text, not remembered.
         h.document.traits = TextFieldTraits()
@@ -397,5 +398,166 @@ extension PickUpWordTests {
                 #expect(h.text == text)
             }
         }
+    }
+}
+
+/// Hosts that share only part of the text, or lag behind the cursor, never get a word picked
+/// up from a fragment or from text that is no longer before the cursor.
+@MainActor
+@Suite struct PickUpSafetyTests {
+    @Test func aContextCutInTheMiddleOfAWordIsntPickedUp() {
+        let h = EngineHarness(text: "I like browns", resources: PickUpWordTests.resources())
+        h.document.contextLimit = 4
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        h.engine.swipe(.up)
+        h.engine.documentDidChange()
+        #expect(h.text == "I like browns")
+        #expect(h.state.suggestionKind != .committedWord)
+
+        // Nor with the cursor inside the word: it stays where it is.
+        let inside = EngineHarness(text: "I like browns fox", resources: PickUpWordTests.resources())
+        inside.document.contextLimit = 4
+        inside.document.setCursor(characterIndex: 11)
+        inside.engine.documentDidChange()
+        inside.engine.swipe(.down)
+        inside.engine.documentDidChange()
+        #expect(inside.text == "I like browns fox")
+        #expect(inside.document.before == "I like brow")
+    }
+
+    @Test func aWordAtTheStartOfTheContextIsPickedUpWhenItIsKnownToStartThere() {
+        // The host has shared more before, so this shorter context is the whole text.
+        let h = EngineHarness(text: "browns fox jumps", resources: PickUpWordTests.resources())
+        h.engine.documentDidChange()
+        h.document.setCursor(characterIndex: 6)
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        #expect(h.text == "brown fox jumps")
+
+        // A word the keyboard committed lately, exactly as the context shows it.
+        let recent = EngineHarness(text: "I like ", resources: PickUpWordTests.resources())
+        recent.document.contextLimit = 7
+        recent.typeNotifying("browns ")
+        #expect(recent.text == "I like browns ")
+        recent.document.setCursor(characterIndex: 0)
+        recent.engine.documentDidChange()
+        recent.document.setCursor(characterIndex: recent.text.count)
+        recent.engine.swipe(.down)
+        #expect(recent.text == "I like brown ")
+    }
+
+    @Test func aLaggingHostAfterTheSpaceBarMovesTheCursorChangesNothing() {
+        // The reviewer's case: "cat dog", the cursor dragged to after "cat" and on by one.
+        let inner = InMemoryTextDocument("cat dog")
+        let h = EngineHarness(text: "", resources: PickUpWordTests.resources())
+        let lagging = LaggingCursorDocument(inner)
+        h.engine.setDocument(lagging)
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: -4)
+        lagging.catchUp()
+        h.engine.documentDidChange()
+        h.engine.moveCursor(by: 1)
+        h.engine.endCursorMovement()
+        // The host still shows the cursor after "cat": nothing is shown or changed.
+        #expect(h.state.suggestionKind != .committedWord)
+        h.engine.swipe(.down)
+        h.engine.swipe(.up)
+        #expect(inner.text == "cat dog")
+        #expect(inner.before == "cat ")
+    }
+
+    @Test func theWordIsShownOnceTheHostCatchesUp() {
+        let h = EngineHarness(text: "", resources: PickUpWordTests.resources())
+        let inner = InMemoryTextDocument("browns fox")
+        let lagging = LaggingCursorDocument(inner)
+        h.engine.setDocument(lagging)
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: -3)
+        lagging.catchUp()
+        h.engine.documentDidChange()
+        h.engine.moveCursor(by: -1)
+        h.engine.endCursorMovement()
+        #expect(h.state.suggestionKind != .committedWord)
+        h.engine.swipe(.down)
+        #expect(inner.text == "browns fox")
+        lagging.catchUp()
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .committedWord)
+        #expect(h.state.suggestions.first == "browns")
+        h.engine.swipe(.down)
+        #expect(inner.text == "brown fox")
+    }
+
+    @Test func aSwipeInsideAWordGivesUpIfTheHostIsSlow() {
+        let h = EngineHarness(text: "The quick browns fox", resources: PickUpWordTests.resources())
+        h.clock.step = 0
+        let lagging = LaggingCursorDocument(h.document)
+        h.engine.setDocument(lagging)
+        h.document.setCursor(characterIndex: 13)
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        h.clock.now += 0.6
+        lagging.catchUp()
+        h.engine.documentDidChange()
+        // Too late to change the word; it is only shown.
+        #expect(h.text == "The quick browns fox")
+        #expect(h.document.before == "The quick browns")
+        #expect(h.state.selectedIndex == 0)
+    }
+
+    @Test func aSwipeInsideAWordIsForgottenWhenTheHostShowsAnotherMove() {
+        let h = EngineHarness(text: "The quick browns fox", resources: PickUpWordTests.resources())
+        h.clock.step = 0
+        let lagging = LaggingCursorDocument(h.document)
+        h.engine.setDocument(lagging)
+        h.document.setCursor(characterIndex: 13)
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        // The user taps somewhere else before the host shows the move.
+        lagging.catchUp()
+        h.document.setCursor(characterIndex: 3)
+        h.engine.documentDidChange()
+        h.document.setCursor(characterIndex: 16)
+        h.engine.documentDidChange()
+        #expect(h.text == "The quick browns fox")
+        #expect(h.state.selectedIndex == 0)
+    }
+}
+
+/// Swiping through a word picked up from the text and back to it learns nothing.
+@MainActor
+@Suite struct PickUpLearningTests {
+    @Test func lookingAtAWordReadFromTheTextLearnsNothing() throws {
+        let h = EngineHarness(text: "The quick brownfx ", resources: PickUpWordTests.resources())
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        let chosen = try #require(h.state.selectedIndex.map { h.state.suggestions[$0] })
+        #expect(chosen != "brownfx")
+        #expect(user.info(for: chosen.lowercased())?.uses == 1)
+        h.engine.swipe(.up)
+        h.engine.documentDidChange()
+        #expect(h.text == "The quick brownfx ")
+        #expect(user.info(for: "brownfx") == nil)
+        #expect(user.info(for: chosen.lowercased()) == nil)
+        #expect(user.items().isEmpty)
+    }
+
+    @Test func lookingAtAWordCommittedLatelyKeepsItsUse() throws {
+        let h = EngineHarness(text: "so ", resources: PickUpWordTests.resources())
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.typeNotifying("browns ")
+        #expect(user.info(for: "browns")?.uses == 1)
+        h.document.setCursor(characterIndex: 0)
+        h.engine.documentDidChange()
+        h.document.setCursor(characterIndex: h.text.count)
+        h.engine.swipe(.down)
+        #expect(h.text == "so brown ")
+        #expect(user.info(for: "browns") == nil)
+        h.engine.swipe(.up)
+        #expect(h.text == "so browns ")
+        #expect(user.info(for: "browns")?.uses == 1)
+        #expect(user.info(for: "brown") == nil)
     }
 }

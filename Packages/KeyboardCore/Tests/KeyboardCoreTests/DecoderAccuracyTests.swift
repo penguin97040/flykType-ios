@@ -304,7 +304,7 @@ import Testing
         func check(_ report: Report, _ name: String, top1: Double, top3: Double = 0) {
             #expect(report.rate1 >= top1, "\(name): top-1 \(report.rate1) is below \(top1)")
             #expect(report.rate3 >= top3, "\(name): top-3 \(report.rate3) is below \(top3)")
-            #expect(report.rateChosen >= top1 - 0.01, "\(name): chosen \(report.rateChosen) is below \(top1 - 0.01)")
+            #expect(report.rateChosen >= report.rate1 - 0.01, "\(name): chosen \(report.rateChosen) is more than a point below top-1 \(report.rate1)")
         }
         for (name, report) in suite.all {
             #expect(report.caseDuplicates == 0, "\(name): \(report.caseDuplicates) suggestions differ only in capitals")

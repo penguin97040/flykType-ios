@@ -51,44 +51,79 @@ import Testing
     @Test func quickDriftShortOfASwipeIsATapWhereItWentDown() {
         // 24 pt sideways in 0.1 s.
         let sideways = Self.path(from: origin, to: CGPoint(x: 224, y: 100), duration: 0.1)
-        #expect(GestureClassifier.classify(sideways, startedOnSpaceBar: false) == .tap(origin))
+        #expect(GestureClassifier.classify(sideways, startedOnSpaceBar: false, typesOnDrift: true) == .tap(origin))
         // 20 pt over 0.15 s.
         let drift = Self.path(from: origin, to: CGPoint(x: 212, y: 116), duration: 0.15)
-        #expect(GestureClassifier.classify(drift, startedOnSpaceBar: false) == .tap(origin))
+        #expect(GestureClassifier.classify(drift, startedOnSpaceBar: false, typesOnDrift: true) == .tap(origin))
         // Short and diagonal is a tap too.
         let diagonal = Self.path(from: origin, to: CGPoint(x: 218, y: 118), duration: 0.12)
-        #expect(GestureClassifier.classify(diagonal, startedOnSpaceBar: false) == .tap(origin))
+        #expect(GestureClassifier.classify(diagonal, startedOnSpaceBar: false, typesOnDrift: true) == .tap(origin))
+    }
+
+    @Test func aDriftOnAKeyThatActsIsIgnored() {
+        // Return, shift, 123 and the like: a quick drift or a short flick does nothing, so a flick
+        // that starts on return never sends a message.
+        let sideways = Self.path(from: origin, to: CGPoint(x: 224, y: 100), duration: 0.1)
+        #expect(GestureClassifier.classify(sideways, startedOnSpaceBar: false) == .none)
+        let flickUp = Self.path(from: origin, to: CGPoint(x: 200, y: 65), duration: 0.12)
+        #expect(GestureClassifier.classify(flickUp, startedOnSpaceBar: false) == .none)
+        let flickDown = Self.path(from: origin, to: CGPoint(x: 200, y: 138), duration: 0.1)
+        #expect(GestureClassifier.classify(flickDown, startedOnSpaceBar: false) == .none)
+        // A still touch is still a tap.
+        let still = Self.path(from: origin, to: CGPoint(x: 205, y: 104), duration: 0.12)
+        #expect(GestureClassifier.classify(still, startedOnSpaceBar: false) == .tap(origin))
+    }
+
+    @Test func aDriftTapIsKnownBeforeTheFingerLifts() {
+        var tracker = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: false, typesOnDrift: true)
+        _ = tracker.move(to: TouchSample(CGPoint(x: 222, y: 100), 0.1))
+        #expect(tracker.isDriftTap(at: 0.12))
+        // Too late.
+        #expect(!tracker.isDriftTap(at: 0.31))
+        // A swipe under way (past the shorter swipe distance) is never one, even back nearer.
+        _ = tracker.move(to: TouchSample(CGPoint(x: 232, y: 100), 0.12))
+        _ = tracker.move(to: TouchSample(CGPoint(x: 210, y: 100), 0.14))
+        #expect(!tracker.isDriftTap(at: 0.15))
+        // Not on a key that acts.
+        var other = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: false)
+        _ = other.move(to: TouchSample(CGPoint(x: 222, y: 100), 0.1))
+        #expect(!other.isDriftTap(at: 0.12))
+        // Nor on the space bar.
+        var space = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: true, typesOnDrift: true)
+        _ = space.move(to: TouchSample(CGPoint(x: 222, y: 100), 0.1))
+        #expect(!space.isDriftTap(at: 0.12))
     }
 
     @Test func slowDriftShortOfASwipeIsIgnored() {
         let samples = Self.path(from: origin, to: CGPoint(x: 224, y: 100), duration: 0.4)
-        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .none)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false, typesOnDrift: true) == .none)
     }
 
     @Test func driftThatWentAsFarAsASwipeIsNotATap() {
         // Out 36 pt to the right and back to 20 pt, quickly.
         var samples = Self.path(from: origin, to: CGPoint(x: 236, y: 100), duration: 0.1)
         samples += Self.path(from: CGPoint(x: 236, y: 100), to: CGPoint(x: 220, y: 100), duration: 0.05, start: 0.11)
-        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false) == .none)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: false, typesOnDrift: true) == .none)
     }
 
     @Test func driftOnTheSpaceBarIsUnchanged() {
         let samples = Self.path(from: origin, to: CGPoint(x: 220, y: 100), duration: 0.15)
         #expect(GestureClassifier.classify(samples, startedOnSpaceBar: true) == .none)
+        #expect(GestureClassifier.classify(samples, startedOnSpaceBar: true, typesOnDrift: true) == .none)
     }
 
     @Test func verticalSwipesNeedFortyPoints() {
-        // 35 pt up, quickly: a tap that drifted, not a swipe up.
+        // 35 pt up, quickly, on a letter: a tap that drifted, not a swipe up.
         let short = Self.path(from: origin, to: CGPoint(x: 200, y: 65), duration: 0.12)
-        #expect(GestureClassifier.classify(short, startedOnSpaceBar: false) == .tap(origin))
+        #expect(GestureClassifier.classify(short, startedOnSpaceBar: false, typesOnDrift: true) == .tap(origin))
         let shortDown = Self.path(from: origin, to: CGPoint(x: 200, y: 135), duration: 0.12)
-        #expect(GestureClassifier.classify(shortDown, startedOnSpaceBar: false) == .tap(origin))
+        #expect(GestureClassifier.classify(shortDown, startedOnSpaceBar: false, typesOnDrift: true) == .tap(origin))
         // 45 pt up is a swipe up.
         let long = Self.path(from: origin, to: CGPoint(x: 200, y: 55), duration: 0.12)
         #expect(GestureClassifier.classify(long, startedOnSpaceBar: false) == .swipe(.up, fingers: 1))
         // 35 pt up but slow is nothing.
         let slow = Self.path(from: origin, to: CGPoint(x: 200, y: 65), duration: 0.4)
-        #expect(GestureClassifier.classify(slow, startedOnSpaceBar: false) == .none)
+        #expect(GestureClassifier.classify(slow, startedOnSpaceBar: false, typesOnDrift: true) == .none)
     }
 
     @Test func horizontalSwipesStillNeedThirtyPoints() {

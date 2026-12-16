@@ -1677,3 +1677,75 @@ import Testing
         #expect(live.text == "kia ora ponga ")
     }
 }
+
+/// A correction undone with backspace is only remembered as turned down once the letters are
+/// committed as typed, and only for that correction.
+@MainActor
+@Suite struct RejectedCorrectionTests {
+    /// With learning off, so letters kept on purpose aren't learned as a word, and only the
+    /// memory of turned-down corrections keeps them.
+    private func withoutLearning() -> EngineHarness {
+        var settings = KeyboardSettings()
+        settings.learnNewWords = false
+        return EngineHarness(text: "", settings: settings)
+    }
+
+    @Test func undoingOnTheWayToDeletingTheWordRemembersNothing() {
+        let h = EngineHarness(text: "")
+        h.typeNotifying("I said teh ")
+        #expect(h.text == "I said the ")
+        // The first backspace puts "teh" back; the rest delete it.
+        for _ in 0..<4 { h.backspaceNotifying() }
+        #expect(h.text == "I said ")
+        h.typeNotifying("teh ")
+        #expect(h.text == "I said the ")
+        // Nor for letters one different.
+        let near = EngineHarness(text: "")
+        near.typeNotifying("I said teh ")
+        for _ in 0..<4 { near.backspaceNotifying() }
+        near.typeNotifying("tej ")
+        #expect(near.text == "I said the ")
+    }
+
+    @Test func undoingThenKeepingTheLettersRemembersIt() {
+        let h = withoutLearning()
+        h.typeNotifying("I said teh ")
+        h.backspaceNotifying()
+        #expect(h.text == "I said teh")
+        h.typeNotifying(" and teh ")
+        #expect(h.text == "I said teh and teh ")
+    }
+
+    @Test func undoingACorrectionTheUserChoseRemembersNothing() {
+        let h = withoutLearning()
+        h.typeNotifying("I said teh ")
+        // A swipe down and back up chooses "the" on purpose.
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(h.text != "I said the ")
+        h.engine.swipe(.up)
+        h.engine.documentDidChange()
+        #expect(h.text == "I said the ")
+        h.backspaceNotifying()
+        #expect(h.text == "I said teh")
+        h.typeNotifying(" and teh ")
+        #expect(h.text == "I said teh and the ")
+    }
+
+    @Test func onlyTheCorrectionTurnedDownIsBlocked() {
+        let h = EngineHarness(text: "")
+        h.engine.rememberRejection(typed: "Fleksy", correction: "Flesh")
+        #expect(h.engine.correctionWasRejected(typed: "fleksy", best: "flesh"))
+        // One letter different, with the same best guess.
+        #expect(h.engine.correctionWasRejected(typed: "flekst", best: "flesh"))
+        // Another correction for the same letters is still allowed.
+        #expect(!h.engine.correctionWasRejected(typed: "fleksy", best: "flash"))
+        #expect(!h.engine.correctionWasRejected(typed: "fleksy", best: nil))
+        // Two letters different is not covered.
+        #expect(!h.engine.correctionWasRejected(typed: "flekxt", best: "flesh"))
+        // Both corrections can be turned down for the same letters.
+        h.engine.rememberRejection(typed: "fleksy", correction: "flash")
+        #expect(h.engine.correctionWasRejected(typed: "fleksy", best: "flash"))
+        #expect(h.engine.correctionWasRejected(typed: "fleksy", best: "flesh"))
+    }
+}
