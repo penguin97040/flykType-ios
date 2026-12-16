@@ -139,6 +139,9 @@ public protocol TextDocument: AnyObject {
     var documentContextAfterInput: String? { get }
     var selectedText: String? { get }
     var traits: TextFieldTraits { get }
+    /// The host's identifier for the document (the field) being edited, if it gives one. It
+    /// changes when the host moves to another field.
+    var documentIdentifier: UUID? { get }
     /// Whether the field has any text at all, even where the host shares no context.
     var hasText: Bool { get }
     func insertText(_ text: String)
@@ -155,6 +158,8 @@ public final class InMemoryTextDocument: TextDocument {
     /// Text after the cursor.
     public private(set) var after: String
     public var traits: TextFieldTraits
+    /// Stays the same unless a test sets another, as a host moving to another field would.
+    public var documentIdentifier: UUID? = UUID()
     /// Simulates a host that only shares this many characters of context. Nil shares everything.
     public var contextLimit: Int?
     /// Simulates a host that shares no context at all.

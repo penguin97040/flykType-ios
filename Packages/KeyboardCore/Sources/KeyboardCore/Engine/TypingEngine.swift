@@ -103,12 +103,30 @@ public final class TypingEngine {
     /// in UTF-16 units (a host may cut at either). A context shorter in both wasn't cut at a host
     /// limit, so it starts where the text (or a sentence the host stops at) starts.
     private var longestContext = (characters: 0, utf16: 0)
-    /// The traits of the field the engine last saw. A host may move to another field without
-    /// the keyboard being set up again (`setDocument`); a change of traits shows it did.
-    private var contextTraits: TextFieldTraits?
+    /// The field the engine last saw. A host may move to another field without the keyboard
+    /// being set up again (`setDocument`); a change of field shows it did.
+    private var contextField: FieldKey?
     /// Where the space bar last moved the cursor, until the host's context shows it. No word is
     /// read from the text meanwhile (`hostShowsCursorMove`).
     private var cursorMove: CursorMove?
+
+    /// Tells fields apart: by the host's identifier for the document, or, where it gives none, by
+    /// the traits that set what kind of text the field takes. Never by the return key or
+    /// auto-capitals, which an app may change while the user types (a send button that turns on
+    /// once there is text).
+    enum FieldKey: Equatable {
+        case identifier(UUID)
+        case traits(FieldKeyboardType, FieldContentType?, isSecureEntry: Bool)
+
+        @MainActor init(_ document: any TextDocument) {
+            if let identifier = document.documentIdentifier {
+                self = .identifier(identifier)
+            } else {
+                let traits = document.traits
+                self = .traits(traits.keyboardType, traits.contentType, isSecureEntry: traits.isSecureEntry)
+            }
+        }
+    }
 
     struct PendingAdd {
         var word: String
@@ -309,7 +327,7 @@ public final class TypingEngine {
         isMovingCursor = false
         lastEditContext = nil
         longestContext = (0, 0)
-        contextTraits = document.traits
+        contextField = FieldKey(document)
         cursorMove = nil
         shift = .off
         shiftIsAuto = false
@@ -976,22 +994,25 @@ public final class TypingEngine {
     }
 
     /// Moves the cursor by `characters` (negative is left), leaving the word in progress as typed.
-    /// The move starts from where the engine expects the cursor to be after the moves before it
-    /// (`CursorMove`), since the host may not have shown those yet.
+    /// While the host may still be catching up with the moves before it (`CursorMove`), the move
+    /// starts from where the engine expects them to have left the cursor (not known, if a move
+    /// went past what the host shared), and otherwise from what the host shows.
     public func moveCursor(by characters: Int) {
         guard characters != 0, let document else { return }
         resetWordState()
-        let start: (before: String?, after: String)
-        if let exact = cursorMove?.exact {
-            start = (exact.before, exact.after)
-        } else {
-            let before = document.documentContextBeforeInput
-            // Hosts often give no after-context at the end of the text, so nil counts as empty.
-            start = (before, before == nil ? "" : document.documentContextAfterInput ?? "")
+        let shown = CursorMove.Context(before: document.documentContextBeforeInput, after: document.documentContextAfterInput)
+        var start = CursorMove.start(from: shown)
+        var trail = start.before.map { [CursorMove.Expected(before: $0, after: start.after)] } ?? []
+        if let move = cursorMove, !move.isShown(in: shown), move.isOnTheWay(shown) {
+            start = move.exact.map { ($0.before, $0.after) } ?? (nil, "")
+            trail = move.trail
         }
         let plan = CursorMove.plan(characters: characters, before: start.before, after: start.after)
-        cursorMove = CursorMove(expected: plan.expected, until: clock() + Self.pickUpWaitInterval)
         document.adjustTextPosition(byCharacterOffset: plan.units)
+        cursorMove = CursorMove(
+            expected: plan.expected, trail: trail, until: clock() + Self.pickUpWaitInterval,
+            lastSeen: CursorMove.Context(before: document.documentContextBeforeInput, after: document.documentContextAfterInput)
+        )
         afterEdit()
         publish()
     }
@@ -999,16 +1020,17 @@ public final class TypingEngine {
     /// Whether the host's context shows where the space bar last moved the cursor, so a word may
     /// be read from it. Until it does, the host is taken to still share the text from before the
     /// move, or from part way through it, and nothing is read. If it hasn't shown the move after
-    /// `pickUpWaitInterval`, what it shows then is never read; only a later, different report
-    /// (the user moving the cursor, or the host at last catching up) is.
+    /// `pickUpWaitInterval`, the last thing it showed until then is never read; anything else it
+    /// shows later (the user moving the cursor, or the host at last catching up) is.
     private func hostShowsCursorMove() -> Bool {
         guard let move = cursorMove, let document else { return true }
         let shown = CursorMove.Context(before: document.documentContextBeforeInput, after: document.documentContextAfterInput)
-        if let refused = move.refused {
-            guard shown != refused else { return false }
-        } else if !move.isShown(in: shown) {
-            if clock() > move.until { cursorMove?.refused = shown }
-            return false
+        if !move.isShown(in: shown) {
+            if clock() <= move.until {
+                cursorMove?.lastSeen = shown
+                return false
+            }
+            if shown == move.lastSeen { return false }
         }
         cursorMove = nil
         return true
@@ -1019,12 +1041,12 @@ public final class TypingEngine {
     /// user has moved the cursor to just after a word, shows that word's corrections.
     public func documentDidChange() {
         guard let document else { return }
-        if document.traits != contextTraits {
+        if FieldKey(document) != contextField {
             // Another field, which a host may move to without the keyboard being set up again
             // (`setDocument`): nothing about the word, the cursor or how much context the host
             // shares carries over, and words committed there can't vouch for where a word
             // starts here.
-            contextTraits = document.traits
+            contextField = FieldKey(document)
             resetWordState()
             cursorMove = nil
             longestContext = (0, 0)

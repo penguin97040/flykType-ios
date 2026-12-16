@@ -97,6 +97,23 @@ enum Fixtures {
     var selectedText: String? { nil }
     var hasText: Bool { inner.hasText }
     var traits: TextFieldTraits { inner.traits }
+    var documentIdentifier: UUID? { inner.documentIdentifier }
+    func insertText(_ text: String) { inner.insertText(text) }
+    func deleteBackward() { inner.deleteBackward() }
+    func adjustTextPosition(byCharacterOffset offset: Int) { inner.adjustTextPosition(byCharacterOffset: offset) }
+}
+
+/// Like the text document proxy in some hosts: no before-context (nil) at the start of the text,
+/// and no after-context (nil) at the end.
+@MainActor final class NilAtStartDocument: TextDocument {
+    let inner: any TextDocument
+    init(_ inner: any TextDocument) { self.inner = inner }
+    var documentContextBeforeInput: String? { inner.documentContextBeforeInput.flatMap { $0.isEmpty ? nil : $0 } }
+    var documentContextAfterInput: String? { inner.documentContextAfterInput.flatMap { $0.isEmpty ? nil : $0 } }
+    var selectedText: String? { nil }
+    var hasText: Bool { inner.hasText }
+    var traits: TextFieldTraits { inner.traits }
+    var documentIdentifier: UUID? { inner.documentIdentifier }
     func insertText(_ text: String) { inner.insertText(text) }
     func deleteBackward() { inner.deleteBackward() }
     func adjustTextPosition(byCharacterOffset offset: Int) { inner.adjustTextPosition(byCharacterOffset: offset) }
@@ -121,6 +138,7 @@ enum Fixtures {
     var selectedText: String? { nil }
     var hasText: Bool { inner.hasText }
     var traits: TextFieldTraits { inner.traits }
+    var documentIdentifier: UUID? { inner.documentIdentifier }
     func insertText(_ text: String) { inner.insertText(text) }
     func deleteBackward() { inner.deleteBackward() }
     func adjustTextPosition(byCharacterOffset offset: Int) { inner.adjustTextPosition(byCharacterOffset: offset) }

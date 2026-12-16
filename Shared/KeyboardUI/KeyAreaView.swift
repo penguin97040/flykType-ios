@@ -80,6 +80,9 @@ final class KeyAreaView: UIView {
     /// What fingers do, waiting behind an earlier finger whose meaning is still open, so taps and
     /// swipes reach the delegate in the order the fingers touched down.
     private var actions = TouchActionQueue<ObjectIdentifier, TouchAction>()
+    /// Waiting actions are being done (`performWaitingActions`). One of them may change the
+    /// layout and so cancel every touch; the loop already under way then does the rest, in order.
+    private var isPerforming = false
     private var displayLink: CADisplayLink?
     private var isInCursorMode = false {
         didSet { if isInCursorMode != oldValue { refreshKeys() } }
@@ -482,21 +485,22 @@ final class KeyAreaView: UIView {
     }
 
     /// Ends every touch without acting on it further (the layout changed under the fingers, or
-    /// the keyboard is going away). What fingers already did and is still waiting goes ahead
-    /// first, in order, so nothing typed is lost.
+    /// the keyboard is going away). What fingers already did and is still waiting goes ahead,
+    /// in order, so nothing typed is lost, and a cursor movement under way ends in its place.
     func cancelAllTouches() {
-        while let action = actions.next(undecided: []) { perform(action) }
         for record in records.values {
             keyView(for: record.key)?.isPressed = false
+            if record.tracker.isInCursorMode { actions.add(.endedCursorMovement, by: record.id) }
             actions.touchEnded(record.id)
         }
         // Before the records go: the popups of fingers still down are found through them.
         hideAllPopups()
         records.removeAll()
-        if isInCursorMode { delegate?.keyAreaEndedCursorMovement(self) }
         isInCursorMode = false
         alternatesView.isHidden = true
         stopDisplayLink()
+        // With no finger down, nothing holds the waiting actions back.
+        performWaitingActions()
     }
 
     /// Types the keys of fingers still down that would be taps if they lifted now, when a new
@@ -516,6 +520,9 @@ final class KeyAreaView: UIView {
     /// undecided (a drift that may yet type its key or become a swipe). Such a finger holds the
     /// others back for at most `GestureThresholds.driftTapMaxDuration`.
     private func performWaitingActions() {
+        guard !isPerforming else { return }
+        isPerforming = true
+        defer { isPerforming = false }
         while true {
             let now = ProcessInfo.processInfo.systemUptime
             let undecided = Set(records.values.filter { $0.isUndecided(at: now) }.map(\.id))

@@ -197,6 +197,65 @@ import Testing
         #expect(h.text == "so they ")
     }
 
+    @Test func backspaceAfterTheUserMovesTheCursorDeletesAtOnce() {
+        // The simulator case: the cursor put after a lone "e" by tapping in the text.
+        for reported in [true, false] {
+            let h = EngineHarness(text: "so ")
+            h.engine.setDocument(NilAtEndDocument(h.document))
+            h.typeNotifying("e fox ")
+            h.document.setCursor(characterIndex: 4)
+            if reported { h.engine.documentDidChange() }
+            h.backspaceNotifying()
+            #expect(h.text == "so  fox ", "reported \(reported)")
+            h.backspaceNotifying()
+            #expect(h.text == "so fox ")
+        }
+        // Tapped after the space that follows it: that space is the character before the
+        // cursor, so it goes first, and the word is picked up again.
+        let h = EngineHarness(text: "so ")
+        h.engine.setDocument(NilAtEndDocument(h.document))
+        h.typeNotifying("e ")
+        h.document.setCursor(characterIndex: 0)
+        h.engine.documentDidChange()
+        h.document.setCursor(characterIndex: h.text.count)
+        h.engine.documentDidChange()
+        h.backspaceNotifying()
+        #expect(h.text == "so e")
+        h.backspaceNotifying()
+        #expect(h.text == "so ")
+    }
+
+    @Test func aReturnKeyThatChangesWhileTypingKeepsTheWord() {
+        for identifier in [UUID(), nil] {
+            let h = EngineHarness(text: "so ")
+            h.document.documentIdentifier = identifier
+            h.engine.setDocument(h.document)
+            h.typeNotifying("te")
+            // A send button that turns on once there is text, and capitals turned off.
+            h.document.traits = TextFieldTraits(autocapitalisation: .none, returnKey: .send)
+            h.engine.documentDidChange()
+            #expect(h.state.suggestionKind == .word)
+            h.typeNotifying("h ")
+            #expect(h.text == "so the ")
+        }
+    }
+
+    @Test func anotherFieldForgetsTheWordInProgress() {
+        // Told by the host's identifier, or without one by the kind of text the field takes.
+        let h = EngineHarness(text: "so ")
+        h.typeNotifying("te")
+        h.document.documentIdentifier = UUID()
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .none)
+        let plain = EngineHarness(text: "so ")
+        plain.document.documentIdentifier = nil
+        plain.engine.setDocument(plain.document)
+        plain.typeNotifying("te")
+        plain.document.traits = TextFieldTraits(keyboardType: .twitter)
+        plain.engine.documentDidChange()
+        #expect(plain.state.suggestionKind == .none)
+    }
+
     @Test func swipeLeftDeletesWords() {
         let h = EngineHarness(text: "Hello there ")
         h.type("tge")

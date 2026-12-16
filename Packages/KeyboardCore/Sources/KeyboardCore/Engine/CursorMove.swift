@@ -4,8 +4,10 @@ import Foundation
 /// shared, so nothing is read from the text until the host's context shows the cursor there.
 ///
 /// A host may share the text from before a move for a while after it, and while catching up it
-/// may report states in between. Each move starts from where the engine expects the cursor to
-/// be, not from what the host shows, so a host several moves behind never matches.
+/// may report states in between. While the host shows one of those (`isOnTheWay`), each move
+/// starts from where the engine expects the cursor to be, not from what the host shows, so a
+/// host several moves behind never matches. Anything else the host shows is the user moving
+/// the cursor, and the next move starts from that.
 struct CursorMove {
     /// The text either side of the cursor, as the host shares it.
     struct Context: Equatable {
@@ -27,10 +29,12 @@ struct CursorMove {
         var after: String?
         var afterExtra = 0
 
+        /// A host that shares no before-context at the start of the text counts as an empty one.
         func matches(_ shown: Context) -> Bool {
             guard before != nil || after != nil else { return false }
             if let before {
-                guard let host = shown.before, host.count >= beforeExtra else { return false }
+                let host = shown.before ?? ""
+                guard host.count >= beforeExtra else { return false }
                 let text = host.dropLast(beforeExtra)
                 guard text.hasSuffix(before) || before.hasSuffix(text) else { return false }
             }
@@ -46,10 +50,21 @@ struct CursorMove {
 
     /// Any of these shows the move. None: it couldn't be worked out, so nothing shows it.
     var expected: [Expected]
+    /// What the host may show while it catches up with this run of moves: where the first one
+    /// started from, and where each one (this one too) was expected to leave the cursor.
+    var trail: [Expected]
     /// The host is waited for until then (engine clock).
     var until: TimeInterval
-    /// The host still hadn't shown the move by `until`: what it showed then, which is never read.
-    var refused: Context?
+    /// The last thing the host showed up to `until`, without showing the move. After `until`
+    /// it is never read; anything else the host shows then is a fresh report.
+    var lastSeen: Context?
+
+    init(expected: [Expected], trail: [Expected] = [], until: TimeInterval, lastSeen: Context? = nil) {
+        self.expected = expected
+        self.trail = trail + expected
+        self.until = until
+        self.lastSeen = lastSeen
+    }
 
     /// The context expected, if the move could be worked out exactly; the next move starts
     /// from it.
@@ -63,14 +78,29 @@ struct CursorMove {
         expected.contains { $0.matches(shown) }
     }
 
+    /// Whether `shown` may be the host still catching up with this run of moves (see `trail`).
+    func isOnTheWay(_ shown: Context) -> Bool {
+        trail.contains { $0.matches(shown) }
+    }
+
+    /// Where a move from what the host shows starts: the text either side of the cursor (nil
+    /// before: not known). Hosts often give no after-context at the end of the text, and some no
+    /// before-context at the start, so either counts as empty when the other side has text.
+    static func start(from shown: Context) -> (before: String?, after: String) {
+        let after = shown.after ?? ""
+        guard let before = shown.before else { return (after.isEmpty ? nil : "", after) }
+        return (before, after)
+    }
+
     /// A move of `characters` (negative is left) from a cursor with `before` and `after` either
     /// side of it (nil before: not known): the UTF-16 offset to move by, and how the context may
     /// look after it.
     ///
     /// A move past what the context shows still goes ahead, a character a unit, since the host
-    /// may have cut its context short. Two things can then happen: the cursor stops at the end
-    /// of the text (so a move at the end, which changes nothing, expects nothing to change), or
-    /// it goes on past text the engine hasn't seen, which is expected only by its count.
+    /// may have cut its context short. The cursor then either stops at the end of the text or
+    /// goes on past text the engine hasn't seen, and only the second is expected, by its count.
+    /// The first can't be told from a host still showing where the cursor was before (or part
+    /// way), so a move past the end of the text, or the start, shows nothing.
     static func plan(characters: Int, before: String?, after: String) -> (units: Int, expected: [Expected]) {
         let count = abs(characters)
         guard let before else { return (characters < 0 ? -count : count, []) }
@@ -79,20 +109,16 @@ struct CursorMove {
             let taken = chars.suffix(count)
             let beyond = count - taken.count
             let units = -(taken.reduce(0) { $0 + $1.utf16.count } + beyond)
-            let kept = String(chars.dropLast(taken.count))
             let moved = String(taken) + after
-            var expected = [Expected(before: kept, after: moved)]
-            if beyond > 0 { expected.append(Expected(before: nil, after: moved, afterExtra: beyond)) }
-            return (units, expected)
+            if beyond > 0 { return (units, [Expected(before: nil, after: moved, afterExtra: beyond)]) }
+            return (units, [Expected(before: String(chars.dropLast(taken.count)), after: moved)])
         }
         let chars = Array(after)
         let taken = chars.prefix(count)
         let beyond = count - taken.count
         let units = taken.reduce(0) { $0 + $1.utf16.count } + beyond
         let moved = before + String(taken)
-        let rest = String(chars.dropFirst(taken.count))
-        var expected = [Expected(before: moved, after: rest)]
-        if beyond > 0 { expected.append(Expected(before: moved, beforeExtra: beyond, after: nil)) }
-        return (units, expected)
+        if beyond > 0 { return (units, [Expected(before: moved, beforeExtra: beyond, after: nil)]) }
+        return (units, [Expected(before: moved, after: String(chars.dropFirst(taken.count)))])
     }
 }

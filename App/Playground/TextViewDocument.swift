@@ -14,6 +14,9 @@ final class TextViewDocument: TextDocument {
         self.textView = textView
     }
 
+    /// One field for as long as this document lasts.
+    let documentIdentifier: UUID? = UUID()
+
     private var text: NSString { (textView?.text ?? "") as NSString }
     var hasText: Bool { text.length > 0 }
     private var selection: NSRange { textView?.selectedRange ?? NSRange(location: 0, length: 0) }

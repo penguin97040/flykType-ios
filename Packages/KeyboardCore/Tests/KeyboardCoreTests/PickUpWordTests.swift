@@ -12,6 +12,7 @@ import Testing
     var selectedText: String? { "browns" }
     var hasText: Bool { inner.hasText }
     var traits: TextFieldTraits { inner.traits }
+    var documentIdentifier: UUID? { inner.documentIdentifier }
     func insertText(_ text: String) { inner.insertText(text) }
     func deleteBackward() { inner.deleteBackward() }
     func adjustTextPosition(byCharacterOffset offset: Int) { inner.adjustTextPosition(byCharacterOffset: offset) }
@@ -31,6 +32,30 @@ import Testing
     var selectedText: String? { nil }
     var hasText: Bool { inner.hasText }
     var traits: TextFieldTraits { inner.traits }
+    var documentIdentifier: UUID? { inner.documentIdentifier }
+    func insertText(_ text: String) { inner.insertText(text) }
+    func deleteBackward() { inner.deleteBackward() }
+    func adjustTextPosition(byCharacterOffset offset: Int) {
+        if shown == nil { shown = (inner.before, inner.after) }
+        inner.adjustTextPosition(byCharacterOffset: offset)
+    }
+    func catchUp() { shown = nil }
+}
+
+/// Lags like `LaggingCursorDocument`, and shares the after-context only up to the next newline.
+@MainActor final class LaggingLineDocument: TextDocument {
+    let inner: InMemoryTextDocument
+    private var shown: (before: String, after: String)?
+    init(_ inner: InMemoryTextDocument) { self.inner = inner }
+    var documentContextBeforeInput: String? { shown?.before ?? inner.before }
+    var documentContextAfterInput: String? {
+        let line = (shown?.after ?? inner.after).prefix { !$0.isNewline }
+        return line.isEmpty ? nil : String(line)
+    }
+    var selectedText: String? { nil }
+    var hasText: Bool { inner.hasText }
+    var traits: TextFieldTraits { inner.traits }
+    var documentIdentifier: UUID? { inner.documentIdentifier }
     func insertText(_ text: String) { inner.insertText(text) }
     func deleteBackward() { inner.deleteBackward() }
     func adjustTextPosition(byCharacterOffset offset: Int) {
@@ -61,6 +86,7 @@ import Testing
     var selectedText: String? { nil }
     var hasText: Bool { inner.hasText }
     var traits: TextFieldTraits { inner.traits }
+    var documentIdentifier: UUID? { inner.documentIdentifier }
     func insertText(_ text: String) { inner.insertText(text) }
     func deleteBackward() { inner.deleteBackward() }
     func adjustTextPosition(byCharacterOffset offset: Int) {
@@ -475,7 +501,7 @@ extension PickUpWordTests {
         h.engine.documentDidChange()
         // The host moves to another field without the keyboard being set up again; it shares
         // only six characters there.
-        h.document.traits = TextFieldTraits(returnKey: .send)
+        h.document.documentIdentifier = UUID()
         h.document.replaceAll(with: "thebrowns")
         h.document.contextLimit = 6
         h.engine.documentDidChange()
@@ -571,9 +597,9 @@ extension PickUpWordTests {
         }
     }
 
-    @Test func aDragPastTheEndStillShowsTheWord() {
-        // The space bar dragged right with the cursor already at the end: nothing moves, so the
-        // word before the cursor is shown and can be changed.
+    @Test func aDragPastTheEndShowsNothing() {
+        // The space bar dragged right with the cursor already at the end: nothing moves, which
+        // can't be told from a host that hasn't shown the move yet, so nothing is read.
         for nilAtEnd in [false, true] {
             let h = EngineHarness(text: "I like browns", resources: PickUpWordTests.resources())
             if nilAtEnd { h.engine.setDocument(NilAtEndDocument(h.document)) }
@@ -582,11 +608,167 @@ extension PickUpWordTests {
             h.engine.moveCursor(by: 2)
             h.engine.endCursorMovement()
             h.engine.documentDidChange()
-            #expect(h.state.suggestionKind == .committedWord)
-            #expect(h.state.suggestions.first == "browns")
+            #expect(h.state.suggestionKind != .committedWord)
             h.engine.swipe(.down)
             h.engine.documentDidChange()
-            #expect(h.text == "I like brown")
+            #expect(h.text == "I like browns")
+        }
+    }
+
+    @Test func aDragPastTheEndOfALineOnALaggingHostChangesNothing() {
+        // The host shares the after-context only to the end of the line, and still shows the
+        // cursor at the end of "browns" when it is really after the "f" of the next line.
+        let h = EngineHarness(text: "", resources: PickUpWordTests.resources())
+        h.clock.step = 0.01
+        let inner = InMemoryTextDocument("I like browns\nfox")
+        inner.setCursor(characterIndex: 13)
+        let lagging = LaggingLineDocument(inner)
+        h.engine.setDocument(lagging)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: 2)
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        #expect(inner.before == "I like browns\nf")
+        #expect(h.state.suggestionKind != .committedWord)
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == "I like browns\nfox")
+        // Dragging back while the host still shows the cursor where it was: where the cursor is
+        // isn't known, so nothing is read either.
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: -2)
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        #expect(inner.before == "I like browns")
+        #expect(h.state.suggestionKind != .committedWord)
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == "I like browns\nfox")
+    }
+
+    @Test func aDragPastTheStartAndBackShowsTheWordOnAHostThatKeepsUp() {
+        // Past the start of the text the host shows something no lagging host could, so the
+        // drag back carries on from what it shows.
+        let h = EngineHarness(text: "browns fox", resources: PickUpWordTests.resources())
+        h.engine.setDocument(NilAtStartDocument(h.document))
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: -12)
+        h.engine.moveCursor(by: 6)
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        #expect(h.document.before == "browns")
+        #expect(h.state.suggestionKind == .committedWord)
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(h.text == "brown fox")
+    }
+
+    @Test func aDragFromTheStartOfTheTextShowsTheWord() {
+        // Hosts that share no before-context at the start of the text (nil, not "").
+        for steps in [[6], [1, 2, 3]] {
+            let h = EngineHarness(text: "browns fox", resources: PickUpWordTests.resources())
+            h.engine.setDocument(NilAtStartDocument(h.document))
+            h.engine.documentDidChange()
+            h.document.setCursor(characterIndex: 0)
+            h.engine.documentDidChange()
+            h.engine.beginCursorMovement()
+            for step in steps {
+                h.engine.moveCursor(by: step)
+                h.engine.documentDidChange()
+            }
+            h.engine.endCursorMovement()
+            h.engine.documentDidChange()
+            #expect(h.document.before == "browns", "steps \(steps)")
+            #expect(h.state.suggestionKind == .committedWord)
+            h.engine.swipe(.down)
+            h.engine.documentDidChange()
+            #expect(h.text == "brown fox")
+        }
+    }
+
+    @Test func aDragFromTheStartOfTheTextMovesTheWholeWayOnALaggingHost() {
+        // The simulator case: "ree" left with the cursor at its start, the space bar dragged
+        // right a character at a time while the host still shows the cursor at the start.
+        let h = EngineHarness(text: "", resources: PickUpWordTests.resources())
+        h.clock.step = 0
+        let inner = InMemoryTextDocument("ree fox")
+        let lagging = LaggingCursorDocument(inner)
+        h.engine.setDocument(NilAtStartDocument(lagging))
+        h.engine.documentDidChange()
+        inner.setCursor(characterIndex: 0)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        for _ in 0..<3 {
+            h.engine.moveCursor(by: 1)
+            h.engine.documentDidChange()
+        }
+        h.engine.endCursorMovement()
+        #expect(inner.before == "ree")
+        #expect(h.state.suggestionKind != .committedWord)
+        lagging.catchUp()
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .committedWord)
+        #expect(h.state.suggestions.first == "ree")
+    }
+
+    @Test func aDragAfterTheUserMovesTheCursorStartsFromWhereTheyPutIt() {
+        // The host catches up, and the user taps into "bro|wns" before it reports it.
+        let h = EngineHarness(text: "", resources: PickUpWordTests.resources())
+        h.clock.step = 0.01
+        let inner = InMemoryTextDocument("browns fox")
+        let lagging = LaggingCursorDocument(inner)
+        h.engine.setDocument(lagging)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: -4)
+        h.engine.endCursorMovement()
+        lagging.catchUp()
+        inner.setCursor(characterIndex: 3)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: 3)
+        h.engine.endCursorMovement()
+        #expect(inner.before == "browns")
+        lagging.catchUp()
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .committedWord)
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == "brown fox")
+    }
+
+    @Test func aReportAfterTheWaitIsReadUnlessItIsTheLastOneBeforeIt() {
+        for userTaps in [false, true] {
+            let h = EngineHarness(text: "", resources: PickUpWordTests.resources())
+            h.clock.step = 0
+            let inner = InMemoryTextDocument("browns fox jumps")
+            let lagging = LaggingCursorDocument(inner)
+            h.engine.setDocument(lagging)
+            h.engine.documentDidChange()
+            h.engine.beginCursorMovement()
+            h.engine.moveCursor(by: -6)
+            h.engine.endCursorMovement()
+            h.engine.documentDidChange()
+            h.clock.now += 0.6
+            if userTaps {
+                // The user taps after "browns" well after the wait, and that is the first report
+                // since: it is read.
+                lagging.catchUp()
+                inner.setCursor(characterIndex: 6)
+                h.engine.documentDidChange()
+                #expect(h.state.suggestionKind == .committedWord)
+                #expect(h.state.suggestions.first == "browns")
+                h.engine.swipe(.down)
+                #expect(inner.text == "brown fox jumps")
+            } else {
+                // Still the text from before the move: never read.
+                h.engine.documentDidChange()
+                #expect(h.state.suggestionKind != .committedWord)
+                h.engine.swipe(.down)
+                #expect(inner.text == "browns fox jumps")
+            }
         }
     }
 
@@ -769,23 +951,35 @@ extension PickUpWordTests {
         #expect(CursorMove.plan(characters: 1, before: "a", after: "🇳🇿 b").units == 4)
     }
 
-    @Test func aMovePastTheEndExpectsNoChangeOrTextNotSeen() {
+    @Test func aMovePastTheContextExpectsOnlyTextNotSeen() {
         let right = CursorMove.plan(characters: 2, before: "I like browns", after: "")
         #expect(right.units == 2)
         let move = CursorMove(expected: right.expected, until: 0)
-        // At the end of the text nothing moves.
-        #expect(move.isShown(in: context("I like browns", nil)))
+        // Stopping at the end of the text looks just like a host that hasn't shown the move yet,
+        // so it isn't taken to show it.
+        #expect(!move.isShown(in: context("I like browns", nil)))
         #expect(move.exact == nil)
-        // Or the host had cut its after-context short and the cursor went on.
+        // The host had cut its after-context short and the cursor went on.
         #expect(move.isShown(in: context("I like brownsab", "c")))
         #expect(!move.isShown(in: context("I like brownsa", "bc")))
 
         let left = CursorMove.plan(characters: -3, before: "ab", after: " cd")
         #expect(left.units == -3)
         let back = CursorMove(expected: left.expected, until: 0)
-        #expect(back.isShown(in: context("", "ab cd")))
+        #expect(!back.isShown(in: context("", "ab cd")))
         #expect(back.isShown(in: context("Hi.", " ab cd")))
         #expect(!back.isShown(in: context("ab", " cd")))
+    }
+
+    @Test func noBeforeContextCountsAsTheStartOfTheText() {
+        // Some hosts share no before-context at the start of the text.
+        let start = CursorMove.start(from: context(nil, "browns fox"))
+        #expect(start.before == "")
+        #expect(start.after == "browns fox")
+        // With nothing shared on either side, where the cursor is isn't known.
+        #expect(CursorMove.start(from: context(nil, nil)).before == nil)
+        let left = CursorMove.plan(characters: -3, before: "bro", after: "wns")
+        #expect(CursorMove(expected: left.expected, until: 0).isShown(in: context(nil, "browns")))
     }
 
     @Test func aMoveWithNoContextIsNeverShown() {
