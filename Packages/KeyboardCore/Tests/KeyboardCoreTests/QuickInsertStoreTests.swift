@@ -88,9 +88,9 @@ final class FakeKeychainItem: KeychainItemAccess, @unchecked Sendable {
         try store.save([Self.email])
         try store.delete()
         #expect(try store.load() == nil)
-        // A damaged item reads as an empty list rather than failing.
+        // A damaged item is an error, not an empty list, so nothing writes over it.
         try fake.write(Data("not json".utf8))
-        #expect(try store.load() == [])
+        #expect(throws: KeychainError(status: QuickInsertStore.undecodableStatus)) { try store.load() }
     }
 
     @Test func quickInsertsMoveFromTheSettingsToTheKeychain() throws {
@@ -389,6 +389,75 @@ final class FakeKeychainItem: KeychainItemAccess, @unchecked Sendable {
         #expect(reader.load().quickInserts == [Self.email, Self.work])
     }
 
+    // MARK: Damaged items, fresh installs that can't finish, and changes meanwhile
+
+    @Test func aDamagedKeychainItemIsLeftAlone() throws {
+        let defaults = Self.freshDefaults()
+        defaults.set(try Self.oldBlob([Self.work]), forKey: SettingsStore.settingsKey)
+        let fake = FakeKeychainItem(data: Data("not json".utf8))
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults)
+        var settings = store.load()
+        #expect(settings.quickInserts == [Self.work])
+        #expect(store.quickInsertsInSettingsFile)
+        settings.quickInserts.append(Self.mobile)
+        store.save(settings)
+        #expect(fake.data == Data("not json".utf8))
+        #expect(fake.writeAttempts == 0)
+        #expect(Self.blobText(defaults).contains("021 000 0000"))
+    }
+
+    @Test func aFreshInstallWipeThatFailsIsFinishedLater() throws {
+        let defaults = Self.freshDefaults()
+        let fake = FakeKeychainItem()
+        // Left in the Keychain by the previous install.
+        try QuickInsertStore(keychain: fake).save([Self.email, Self.mobile])
+        fake.failure = KeychainError(status: -25308)
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults,
+                                  checksForFreshInstall: true)
+        var settings = store.load()
+        #expect(settings.quickInserts.isEmpty)
+        #expect(defaults.bool(forKey: SettingsStore.wipePendingKey))
+        #expect(!defaults.bool(forKey: SettingsStore.installMarkerKey))
+
+        // The user adds one and changes a setting, so there are settings now.
+        settings.quickInserts = [Self.work]
+        settings.keyStyle = .joined
+        store.save(settings)
+        #expect(defaults.data(forKey: SettingsStore.settingsKey) != nil)
+
+        // Another copy, even with the Keychain working, leaves it alone while the wipe waits.
+        fake.failure = nil
+        let other = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults)
+        #expect(other.load().quickInserts == [Self.work])
+        #expect(try QuickInsertStore(keychain: fake).load() == [Self.email, Self.mobile])
+
+        store.retryKeychain()
+        #expect(store.load().quickInserts == [Self.work])
+        #expect(try QuickInsertStore(keychain: fake).load() == [Self.work])
+        #expect(defaults.bool(forKey: SettingsStore.installMarkerKey))
+        #expect(!defaults.bool(forKey: SettingsStore.wipePendingKey))
+        #expect(!Self.blobText(defaults).contains("quickInserts"))
+    }
+
+    @Test func quickInsertsChangedDuringTheMoveAreLeftForTheNextLoad() throws {
+        let defaults = Self.freshDefaults()
+        defaults.set(try Self.oldBlob([Self.email]), forKey: SettingsStore.settingsKey)
+        let fake = FakeKeychainItem()
+        // While this copy writes the Keychain, the other one (in fallback) adds a quick insert.
+        nonisolated(unsafe) let shared = defaults
+        fake.onWrite = {
+            shared.set(try! Self.oldBlob([Self.email, Self.work]), forKey: SettingsStore.settingsKey)
+        }
+        let store = SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: fake), defaults: defaults)
+        #expect(store.load().quickInserts == [Self.email])
+        fake.onWrite = nil
+        // Not removed, because it changed since it was merged.
+        #expect(Self.blobText(defaults).contains("work@example"))
+        #expect(store.load().quickInserts == [Self.email, Self.work])
+        #expect(!Self.blobText(defaults).contains("quickInserts"))
+        #expect(try QuickInsertStore(keychain: fake).load() == [Self.email, Self.work])
+    }
+
     // MARK: Retrying and the settings file
 
     @Test func aFailedWriteIsNotRetriedUntilTheAppComesBack() throws {
@@ -501,23 +570,32 @@ final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
     let defaultGroup: String
     /// Groups that may be named.
     let allowedGroups: Set<String>
+    /// Like iOS can: reads and deletes in a group the build may not use find nothing instead of
+    /// failing. Writes there always fail.
+    let unallowedReadsFindNothing: Bool
     private var items: [String: Data] = [:]
     private(set) var probes = 0
+    private(set) var probeWrites = 0
+    private(set) var writes = 0
 
-    init(defaultGroup: String, allowedGroups: Set<String>) {
+    init(defaultGroup: String, allowedGroups: Set<String>, unallowedReadsFindNothing: Bool = false) {
         self.defaultGroup = defaultGroup
         self.allowedGroups = allowedGroups
+        self.unallowedReadsFindNothing = unallowedReadsFindNothing
     }
 
-    func contents(of group: String) -> Data? { lock.withLock { items[group] } }
+    private static func key(_ group: String, _ service: String, _ account: String) -> String { "\(group)|\(service)|\(account)" }
 
-    private func check(_ group: String?) throws -> String {
-        guard let group else { return defaultGroup }
-        guard group == defaultGroup || allowedGroups.contains(group) else {
-            throw KeychainError(status: KeychainError.missingEntitlementStatus)
-        }
-        return group
+    func contents(of group: String, service: String = "s", account: String = "a") -> Data? {
+        lock.withLock { items[Self.key(group, service, account)] }
     }
+
+    func put(_ data: Data, in group: String, service: String = "s", account: String = "a") {
+        lock.withLock { items[Self.key(group, service, account)] = data }
+    }
+
+    private func isAllowed(_ group: String) -> Bool { group == defaultGroup || allowedGroups.contains(group) }
+    private var denied: KeychainError { KeychainError(status: KeychainError.missingEntitlementStatus) }
 
     func defaultAccessGroup() throws -> String? {
         lock.withLock { probes += 1 }
@@ -526,35 +604,54 @@ final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
 
     func read(service: String, account: String, group: String?) throws -> (data: Data, group: String?)? {
         if let group {
-            let named = try check(group)
-            return lock.withLock { items[named].map { ($0, named) } }
+            guard isAllowed(group) else {
+                if unallowedReadsFindNothing { return nil }
+                throw denied
+            }
+            return lock.withLock { items[Self.key(group, service, account)].map { ($0, group) } }
         }
         // Without a group, every allowed group is searched.
         return lock.withLock {
             for candidate in [defaultGroup] + allowedGroups.sorted() {
-                if let data = items[candidate] { return (data, candidate) }
+                if let data = items[Self.key(candidate, service, account)] { return (data, candidate) }
             }
             return nil
         }
     }
 
     func write(_ data: Data, service: String, account: String, group: String?) throws -> String? {
-        let target = try check(group)
-        lock.withLock { items[target] = data }
+        let target = group ?? defaultGroup
+        guard isAllowed(target) else { throw denied }
+        lock.withLock {
+            items[Self.key(target, service, account)] = data
+            if service == SharedKeychainItem.probeService { probeWrites += 1 } else { writes += 1 }
+        }
         return target
     }
 
     func delete(service: String, account: String, group: String?) throws {
-        let target = try check(group)
-        lock.withLock { items[target] = nil }
+        let target = group ?? defaultGroup
+        guard isAllowed(target) else {
+            if unallowedReadsFindNothing { return }
+            throw denied
+        }
+        lock.withLock { items[Self.key(target, service, account)] = nil }
     }
 }
 
 @Suite struct SharedKeychainGroupTests {
     static let name = "app.flyktype.ios.shared"
+    static let team = "ABCDE12345"
+    static var shared: String { "\(team).\(name)" }
 
     static func item(_ backend: FakeKeychainBackend, accessGroup: String? = nil) -> SharedKeychainItem {
         SharedKeychainItem(backend: backend, service: "s", account: "a", accessGroup: accessGroup, sharedGroupName: name)
+    }
+
+    static func store(_ backend: FakeKeychainBackend, defaults: UserDefaults) -> SettingsStore {
+        let keychain = SharedKeychainItem(backend: backend, service: QuickInsertStore.service, account: QuickInsertStore.account,
+                                          accessGroup: nil, sharedGroupName: name)
+        return SettingsStore(appGroupID: nil, quickInsertStore: QuickInsertStore(keychain: keychain), defaults: defaults)
     }
 
     @Test func prefixParsing() {
@@ -570,27 +667,48 @@ final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
     @Test func aResignedBuildFindsItsPrefixAndNamesTheSharedGroup() throws {
         // A sideloaded build: each target's default group is its own app ID, but the team's
         // groups may be named.
-        let app = FakeKeychainBackend(defaultGroup: "ABCDE12345.app.flyktype.ios", allowedGroups: ["ABCDE12345.\(Self.name)"])
-        let item = Self.item(app)
-        #expect(try item.mode == .named("ABCDE12345.\(Self.name)", canFallBack: true))
-        try item.write(Data("x".utf8))
-        #expect(app.contents(of: "ABCDE12345.\(Self.name)") == Data("x".utf8))
-        #expect(app.contents(of: "ABCDE12345.app.flyktype.ios") == nil)
-        #expect(try item.read() == Data("x".utf8))
-        // The group is worked out once, until reset.
-        #expect(app.probes == 1)
-        item.reset()
-        _ = try item.read()
-        #expect(app.probes == 2)
+        for findsNothing in [false, true] {
+            let app = FakeKeychainBackend(defaultGroup: "\(Self.team).app.flyktype.ios", allowedGroups: [Self.shared],
+                                          unallowedReadsFindNothing: findsNothing)
+            let item = Self.item(app)
+            #expect(try item.mode == .named(Self.shared))
+            try item.write(Data("x".utf8))
+            #expect(app.contents(of: Self.shared) == Data("x".utf8))
+            #expect(app.contents(of: "\(Self.team).app.flyktype.ios") == nil)
+            #expect(try item.read() == Data("x".utf8))
+            // The throwaway item is gone, and the group is worked out once, even after a reset.
+            #expect(app.contents(of: Self.shared, service: SharedKeychainItem.probeService, account: SharedKeychainItem.probeAccount) == nil)
+            item.reset()
+            _ = try item.read()
+            #expect(app.probes == 1)
+            #expect(app.probeWrites == 1)
+        }
     }
 
-    @Test func withoutTheSharedGroupTheDefaultGroupIsCheckedAndRefused() throws {
-        // Re-signed without any Keychain sharing: only the target's own group.
-        let backend = FakeKeychainBackend(defaultGroup: "ABCDE12345.app.flyktype.ios", allowedGroups: [])
-        let item = Self.item(backend)
-        #expect(throws: KeychainError(status: KeychainError.missingEntitlementStatus)) { try item.write(Data("x".utf8)) }
-        #expect(try item.mode == .defaultGroup)
-        #expect(backend.contents(of: "ABCDE12345.app.flyktype.ios") == nil)
+    @Test func withoutTheSharedGroupTheKeychainIsUnavailableBeforeAnyWrite() throws {
+        // Re-signed without any Keychain sharing: only the target's own group. On iOS, reading
+        // the shared group may just find nothing; that must not look like an empty Keychain.
+        for findsNothing in [false, true] {
+            let backend = FakeKeychainBackend(defaultGroup: "\(Self.team).app.flyktype.ios", allowedGroups: [],
+                                              unallowedReadsFindNothing: findsNothing)
+            let item = Self.item(backend)
+            #expect(try item.mode == .unavailable)
+            #expect(throws: KeychainError(status: KeychainError.missingEntitlementStatus)) { try item.read() }
+            #expect(throws: KeychainError(status: KeychainError.missingEntitlementStatus)) { try item.write(Data("x".utf8)) }
+            #expect(backend.writes == 0)
+
+            // Through the settings store: shown as kept in the settings file straight away, and
+            // quick inserts already there are kept.
+            let defaults = QuickInsertStoreTests.freshDefaults()
+            defaults.set(try QuickInsertStoreTests.oldBlob([QuickInsertStoreTests.email]), forKey: SettingsStore.settingsKey)
+            let store = Self.store(backend, defaults: defaults)
+            #expect(store.load().quickInserts == [QuickInsertStoreTests.email])
+            #expect(store.quickInsertsInSettingsFile)
+            let empty = Self.store(backend, defaults: QuickInsertStoreTests.freshDefaults())
+            #expect(empty.load().quickInserts.isEmpty)
+            #expect(empty.quickInsertsInSettingsFile)
+            #expect(QuickInsertStoreTests.blobText(defaults).contains("someone@example"))
+        }
     }
 
     @Test func anUnsignedSimulatorBuildUsesTheDefaultGroupWhenItIsTheSharedOne() throws {
@@ -604,10 +722,23 @@ final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
     }
 
     @Test func aSignedBuildUsesTheGroupItWasGiven() throws {
-        let backend = FakeKeychainBackend(defaultGroup: "ABCDE12345.\(Self.name)", allowedGroups: [])
-        let item = Self.item(backend, accessGroup: "ABCDE12345.\(Self.name)")
+        let backend = FakeKeychainBackend(defaultGroup: Self.shared, allowedGroups: [])
+        let item = Self.item(backend, accessGroup: Self.shared)
         try item.write(Data("x".utf8))
         #expect(backend.probes == 0)
-        #expect(try item.mode == .named("ABCDE12345.\(Self.name)", canFallBack: false))
+        #expect(backend.probeWrites == 0)
+        #expect(try item.mode == .named(Self.shared))
+    }
+
+    @Test func comingBackToTheFrontDoesntProbeAgain() throws {
+        let backend = FakeKeychainBackend(defaultGroup: "\(Self.team).app.flyktype.ios", allowedGroups: [Self.shared])
+        let store = Self.store(backend, defaults: QuickInsertStoreTests.freshDefaults())
+        for _ in 0..<5 {
+            store.retryKeychain()
+            _ = store.load()
+        }
+        #expect(backend.probes == 1)
+        #expect(backend.probeWrites == 1)
+        #expect(!store.quickInsertsInSettingsFile)
     }
 }

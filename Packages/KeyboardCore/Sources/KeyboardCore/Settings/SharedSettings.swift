@@ -194,6 +194,9 @@ public final class SettingsStore: @unchecked Sendable {
     public static let settingsKey = "keyboardSettings.v1"
     /// Set in the App Group defaults once the fresh-install check has been done.
     public static let installMarkerKey = "installChecked.v1"
+    /// Set in the App Group defaults when a fresh install was found but the old quick inserts
+    /// couldn't be deleted yet. Cleared once they are.
+    public static let wipePendingKey = "quickInsertWipePending.v1"
     /// Posted after settings change (including quick inserts).
     public static let changeNotification = "app.flyktype.settingsChanged"
     /// Posted after the app changes, deletes or erases words or recent emojis.
@@ -294,11 +297,14 @@ public final class SettingsStore: @unchecked Sendable {
     /// Lets the next load or save try the Keychain again after a failure. Call when the app or
     /// keyboard comes back to the front.
     public func retryKeychain() {
-        lock.withLock {
+        let hadFailure: Bool = lock.withLock {
+            let failed = keychainFailed
             keychainFailed = false
             if !defaults.bool(forKey: Self.installMarkerKey) { installChecked = false }
+            return failed
         }
-        quickInsertStore?.reset()
+        // A Keychain group that was found is kept; only after a failure is it looked for again.
+        if hadFailure { quickInsertStore?.reset() }
     }
 
     /// Quick inserts from the Keychain and from the settings together: the Keychain's order,
@@ -318,6 +324,8 @@ public final class SettingsStore: @unchecked Sendable {
 
     /// On the first run after a fresh install, deletes the quick inserts a previous install left
     /// in the Keychain. Not fresh if there are settings already (an upgrade) or the marker is set.
+    /// A fresh install is noted (`wipePendingKey`) before the delete is tried, so if the delete
+    /// fails, settings saved meanwhile can't make a later check mistake it for an upgrade.
     private func checkForFreshInstall() {
         guard checksForFreshInstall, let quickInsertStore else { return }
         let needed: Bool = lock.withLock {
@@ -326,29 +334,40 @@ public final class SettingsStore: @unchecked Sendable {
             return !keychainFailed
         }
         guard needed, !defaults.bool(forKey: Self.installMarkerKey) else { return }
-        if defaults.data(forKey: Self.settingsKey) == nil {
-            do {
-                try quickInsertStore.delete()
-            } catch {
-                // Tried again after `retryKeychain()`.
-                lock.withLock { keychainFailed = true }
+        if !defaults.bool(forKey: Self.wipePendingKey) {
+            if defaults.data(forKey: Self.settingsKey) != nil {
+                // An upgrade: keep what the Keychain has.
+                defaults.set(true, forKey: Self.installMarkerKey)
                 return
             }
+            defaults.set(true, forKey: Self.wipePendingKey)
+        }
+        do {
+            try quickInsertStore.delete()
+        } catch {
+            // Tried again after `retryKeychain()`; until then the Keychain is left alone.
+            lock.withLock { keychainFailed = true }
+            return
         }
         defaults.set(true, forKey: Self.installMarkerKey)
+        defaults.removeObject(forKey: Self.wipePendingKey)
     }
 
     public func load() -> KeyboardSettings {
         checkForFreshInstall()
+        // Read once: everything below works from this copy.
+        let data = defaults.data(forKey: Self.settingsKey)
         var settings = KeyboardSettings()
-        if let data = defaults.data(forKey: Self.settingsKey),
-           let decoded = try? JSONDecoder().decode(KeyboardSettings.self, from: data) {
+        if let data, let decoded = try? JSONDecoder().decode(KeyboardSettings.self, from: data) {
             settings = decoded
         }
         let fromBlob = settings.quickInserts
-        let deleted = deletedQuickInsertIDs()
+        let deleted = Self.deletedQuickInsertIDs(in: data)
         var inBlob = true
-        if let quickInsertStore, !lock.withLock({ keychainFailed }) {
+        // While an old install's quick inserts wait to be deleted, the Keychain item is neither
+        // read nor merged into.
+        let wipePending = defaults.bool(forKey: Self.wipePendingKey)
+        if let quickInsertStore, !wipePending, !lock.withLock({ keychainFailed }) {
             do {
                 let stored = try quickInsertStore.load() ?? []
                 if fromBlob.isEmpty && deleted.isEmpty {
@@ -360,7 +379,7 @@ public final class SettingsStore: @unchecked Sendable {
                     let merged = Self.mergeQuickInserts(keychain: stored, settings: fromBlob, deleted: deleted)
                     settings.quickInserts = merged
                     if merged != stored { try quickInsertStore.save(merged) }
-                    removeQuickInsertsFromBlob()
+                    removeQuickInsertsFromBlob(ifStill: fromBlob, deleted: deleted)
                     inBlob = false
                 }
             } catch {
@@ -380,7 +399,7 @@ public final class SettingsStore: @unchecked Sendable {
         let (last, wasInBlob, failed) = lock.withLock { (lastQuickInserts, quickInsertsInBlob, keychainFailed) }
         var inBlob = wasInBlob
         if let quickInsertStore {
-            if failed || wasInBlob {
+            if failed || wasInBlob || defaults.bool(forKey: Self.wipePendingKey) {
                 // The list may have been built without the Keychain's copy: keep it in the
                 // settings, to be merged in once the Keychain can be used.
                 inBlob = true
@@ -401,7 +420,8 @@ public final class SettingsStore: @unchecked Sendable {
             // Remember quick inserts deleted here, so the merge doesn't bring back the
             // Keychain's copy of them.
             let kept = Set(settings.quickInserts.map(\.id))
-            deleted = deletedQuickInsertIDs().union((last ?? []).map(\.id)).subtracting(kept)
+            deleted = Self.deletedQuickInsertIDs(in: defaults.data(forKey: Self.settingsKey))
+                .union((last ?? []).map(\.id)).subtracting(kept)
         }
         writeBlob(settings, quickInserts: inBlob ? settings.quickInserts : nil, deleted: deleted)
         lock.withLock {
@@ -415,22 +435,25 @@ public final class SettingsStore: @unchecked Sendable {
     /// Older versions ignore it.
     static let deletedQuickInsertIDsKey = "deletedQuickInsertIDs"
 
-    /// The ids recorded as deleted in the latest settings. Anything unreadable is ignored.
-    private func deletedQuickInsertIDs() -> Set<UUID> {
-        guard let data = defaults.data(forKey: Self.settingsKey),
+    /// The ids recorded as deleted in settings data. Anything unreadable is ignored.
+    private static func deletedQuickInsertIDs(in data: Data?) -> Set<UUID> {
+        guard let data,
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let ids = object[Self.deletedQuickInsertIDsKey] as? [Any]
+              let ids = object[deletedQuickInsertIDsKey] as? [Any]
         else { return [] }
         return Set(ids.compactMap { ($0 as? String).flatMap(UUID.init(uuidString:)) })
     }
 
     /// Removes the quick inserts and the deletion record from the latest settings in the App
     /// Group, leaving every other setting as it is now (another process may have changed one
-    /// since this one read them).
-    private func removeQuickInsertsFromBlob() {
+    /// since this one read them). Only if both are still what was merged: if the other process
+    /// changed them meanwhile, they are left for the next load to merge.
+    private func removeQuickInsertsFromBlob(ifStill merged: [QuickInsert], deleted: Set<UUID>) {
         guard let data = defaults.data(forKey: Self.settingsKey),
               var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return }
+        let latestInserts = (try? JSONDecoder().decode(KeyboardSettings.self, from: data))?.quickInserts ?? []
+        guard latestInserts == merged, Self.deletedQuickInsertIDs(in: data) == deleted else { return }
         let removedInserts = object.removeValue(forKey: "quickInserts") != nil
         let removedRecord = object.removeValue(forKey: Self.deletedQuickInsertIDsKey) != nil
         guard removedInserts || removedRecord,

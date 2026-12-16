@@ -54,11 +54,18 @@ public final class QuickInsertStore: Sendable {
         ))
     }
 
+    /// `errSecDecode`: the item is there but isn't a list of quick inserts.
+    public static let undecodableStatus: Int32 = -26275
+
     /// The saved quick inserts, or nil if none were ever saved here. Throws `KeychainError` if
-    /// the Keychain can't be read. An item that can't be decoded reads as an empty list.
+    /// the Keychain can't be read, or if the item can't be decoded: the Keychain then counts as
+    /// unavailable and the item is left alone, rather than read as empty and written over.
     public func load() throws -> [QuickInsert]? {
         guard let data = try keychain.read() else { return nil }
-        return (try? JSONDecoder().decode([QuickInsert].self, from: data)) ?? []
+        guard let items = try? JSONDecoder().decode([QuickInsert].self, from: data) else {
+            throw KeychainError(status: Self.undecodableStatus)
+        }
+        return items
     }
 
     /// Saves the list; an empty list removes the item. Throws `KeychainError` on failure.
@@ -99,19 +106,30 @@ public protocol KeychainBackend: Sendable {
 /// The group is `<app identifier prefix>.<sharedGroupName>`. A signed build has the prefix in
 /// its Info.plist and passes the whole group as `accessGroup`. An unsigned build (such as the
 /// release IPA, re-signed by whoever installs it) doesn't know its prefix, so it finds it: the
-/// default group's name starts with it. That group is then named explicitly. If the build isn't
-/// entitled to it, or no prefix can be found (an unsigned simulator build), the default group is
-/// used, but only if it is the shared group: an item that ends up anywhere else (such as each
-/// target's own group) is removed again and the Keychain counts as unavailable
-/// (`KeychainError.isMissingEntitlement`), so the caller keeps its data elsewhere.
+/// default group's name starts with it. It then writes and removes a throwaway item in
+/// `<prefix>.<sharedGroupName>` to check the build may use that group, and names it from then on.
+/// (Reading or deleting in a group the build may not use can simply find nothing, so only a
+/// write shows whether the group is usable.) Otherwise, if the default group is itself the
+/// shared group (an unsigned simulator build), no group is named. If neither works (such as a
+/// build re-signed without Keychain sharing, where each target's default group is its own), the
+/// Keychain counts as unavailable (`KeychainError.isMissingEntitlement`), so the caller keeps its
+/// data elsewhere.
+///
+/// A usable group, once found, is kept for the life of the process.
 public final class SharedKeychainItem: KeychainItemAccess, @unchecked Sendable {
     /// How the item is looked up.
     enum Mode: Equatable {
-        /// This group is named in every call. `canFallBack` if it was worked out rather than given.
-        case named(String, canFallBack: Bool)
+        /// This group is named in every call.
+        case named(String)
         /// No group is named; the item must turn out to be in the shared group.
         case defaultGroup
+        /// No shared group can be used.
+        case unavailable
     }
+
+    /// The throwaway item used to find and check the group.
+    static let probeService = "app.flyktype.groupProbe"
+    static let probeAccount = "probe"
 
     public let service: String
     public let account: String
@@ -144,76 +162,75 @@ public final class SharedKeychainItem: KeychainItemAccess, @unchecked Sendable {
         return group == name || group.hasSuffix("." + name)
     }
 
-    /// The way the item is being looked up, worked out on first use.
+    /// The way the item is being looked up, worked out on first use. A failure to find out
+    /// (other than the group being unusable) is thrown and not remembered.
     var mode: Mode {
         get throws {
             if let resolved = lock.withLock({ resolved }) { return resolved }
-            let found: Mode
-            if let accessGroup {
-                found = .named(accessGroup, canFallBack: false)
-            } else if let sharedGroupName, let prefix = Self.appIdentifierPrefix(of: try backend.defaultAccessGroup()) {
-                found = .named("\(prefix).\(sharedGroupName)", canFallBack: true)
-            } else {
-                found = .defaultGroup
-            }
+            let found = try resolve()
             lock.withLock { resolved = found }
             return found
         }
     }
 
-    public func reset() {
-        lock.withLock { resolved = nil }
+    private func resolve() throws -> Mode {
+        if let accessGroup { return .named(accessGroup) }
+        guard let sharedGroupName else { return .defaultGroup }
+        let defaultGroup = try backend.defaultAccessGroup()
+        if let prefix = Self.appIdentifierPrefix(of: defaultGroup) {
+            let candidate = "\(prefix).\(sharedGroupName)"
+            do {
+                try backend.write(Data(), service: Self.probeService, account: Self.probeAccount, group: candidate)
+                try backend.delete(service: Self.probeService, account: Self.probeAccount, group: candidate)
+                return .named(candidate)
+            } catch let error as KeychainError where error.isMissingEntitlement {
+                // Not allowed to use it: see whether the default group will do.
+            }
+        }
+        return Self.isShared(defaultGroup, name: sharedGroupName) ? .defaultGroup : .unavailable
     }
 
-    /// Runs `body` in the current mode. If a worked-out group turns out not to be allowed,
-    /// switches to the default group and tries once more.
-    private func run<T>(_ body: (Mode) throws -> T) throws -> T {
-        let current = try mode
-        do {
-            return try body(current)
-        } catch let error as KeychainError where error.isMissingEntitlement {
-            guard case .named(_, canFallBack: true) = current else { throw error }
-            lock.withLock { resolved = .defaultGroup }
-            return try body(.defaultGroup)
-        }
+    /// Lets the next call look for a usable group again, if none was found. A group that was
+    /// found is kept.
+    public func reset() {
+        lock.withLock { if resolved == .unavailable { resolved = nil } }
     }
 
     private var missingEntitlement: KeychainError { KeychainError(status: KeychainError.missingEntitlementStatus) }
 
     public func read() throws -> Data? {
-        try run { mode in
-            switch mode {
-            case .named(let group, _):
-                return try backend.read(service: service, account: account, group: group)?.data
-            case .defaultGroup:
-                guard let found = try backend.read(service: service, account: account, group: nil) else { return nil }
-                if let sharedGroupName, !Self.isShared(found.group, name: sharedGroupName) { throw missingEntitlement }
-                return found.data
-            }
+        switch try mode {
+        case .named(let group):
+            return try backend.read(service: service, account: account, group: group)?.data
+        case .defaultGroup:
+            guard let found = try backend.read(service: service, account: account, group: nil) else { return nil }
+            if let sharedGroupName, !Self.isShared(found.group, name: sharedGroupName) { throw missingEntitlement }
+            return found.data
+        case .unavailable:
+            throw missingEntitlement
         }
     }
 
     public func write(_ data: Data) throws {
-        try run { mode in
-            switch mode {
-            case .named(let group, _):
-                try backend.write(data, service: service, account: account, group: group)
-            case .defaultGroup:
-                let group = try backend.write(data, service: service, account: account, group: nil)
-                if let sharedGroupName, !Self.isShared(group, name: sharedGroupName) {
-                    try? backend.delete(service: service, account: account, group: nil)
-                    throw missingEntitlement
-                }
+        switch try mode {
+        case .named(let group):
+            try backend.write(data, service: service, account: account, group: group)
+        case .defaultGroup:
+            let group = try backend.write(data, service: service, account: account, group: nil)
+            if let sharedGroupName, !Self.isShared(group, name: sharedGroupName) {
+                try? backend.delete(service: service, account: account, group: nil)
+                throw missingEntitlement
             }
+        case .unavailable:
+            throw missingEntitlement
         }
     }
 
     public func delete() throws {
-        try run { mode in
-            switch mode {
-            case .named(let group, _): try backend.delete(service: service, account: account, group: group)
-            case .defaultGroup: try backend.delete(service: service, account: account, group: nil)
-            }
+        switch try mode {
+        case .named(let group): try backend.delete(service: service, account: account, group: group)
+        case .defaultGroup: try backend.delete(service: service, account: account, group: nil)
+        case .unavailable: throw missingEntitlement
         }
     }
 }
@@ -235,9 +252,11 @@ public struct SystemKeychainBackend: KeychainBackend {
         return query
     }
 
-    /// Adds a throwaway item without naming a group, reads which group it went in, and removes it.
+    /// Adds a throwaway item without naming a group, reads which group it went in, and removes
+    /// it. The item has a fixed name, so one left behind by an earlier run is removed first.
     public func defaultAccessGroup() throws -> String? {
-        let probe = query(service: "app.flyktype.groupProbe", account: UUID().uuidString, group: nil)
+        let probe = query(service: SharedKeychainItem.probeService, account: SharedKeychainItem.probeAccount, group: nil)
+        try Self.check(SecItemDelete(probe as CFDictionary))
         var add = probe
         add[kSecValueData as String] = Data()
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
@@ -245,8 +264,13 @@ public struct SystemKeychainBackend: KeychainBackend {
         var result: CFTypeRef?
         let status = SecItemAdd(add as CFDictionary, &result)
         guard status == errSecSuccess else { throw KeychainError(status: status) }
-        SecItemDelete(probe as CFDictionary)
+        try Self.check(SecItemDelete(probe as CFDictionary))
         return (result as? [String: Any])?[kSecAttrAccessGroup as String] as? String
+    }
+
+    /// Throws unless a delete removed something or found nothing to remove.
+    private static func check(_ deleteStatus: OSStatus) throws {
+        guard deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound else { throw KeychainError(status: deleteStatus) }
     }
 
     public func read(service: String, account: String, group: String?) throws -> (data: Data, group: String?)? {
@@ -282,8 +306,7 @@ public struct SystemKeychainBackend: KeychainBackend {
     }
 
     public func delete(service: String, account: String, group: String?) throws {
-        let status = SecItemDelete(query(service: service, account: account, group: group) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError(status: status) }
+        try Self.check(SecItemDelete(query(service: service, account: account, group: group) as CFDictionary))
     }
     #else
     public func defaultAccessGroup() throws -> String? { throw KeychainError(status: -4) }

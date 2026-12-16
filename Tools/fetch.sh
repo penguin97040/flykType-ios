@@ -11,7 +11,9 @@
 set -eu
 
 # Largest download allowed. The biggest source is about 36 MB; this leaves plenty of room
-# while stopping a misbehaving server from filling the disk.
+# while stopping a misbehaving server from filling the disk. curl's --max-filesize only stops
+# a download whose size isn't announced up front on curl 8.4 or later, so the size is also
+# checked after each download, before hashing.
 MAX_BYTES=268435456  # 256 MB
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -51,6 +53,12 @@ while read -r url hash name || [ -n "$url" ]; do
   wanted "$folder" "$@" || continue
   tmp="$CACHE/$folder/.download.$$"
   curl --fail --location --proto '=https' --max-filesize "$MAX_BYTES" --silent --show-error -o "$tmp" "$url"
+  size=$(wc -c < "$tmp" | tr -d ' ')
+  if [ "$size" -gt "$MAX_BYTES" ]; then
+    rm -f "$tmp"
+    echo "TOO LARGE: $name is $size bytes (limit $MAX_BYTES)" >&2
+    exit 1
+  fi
   actual="$(sha256 "$tmp")"
   if [ "$actual" != "$hash" ]; then
     rm -f "$tmp"

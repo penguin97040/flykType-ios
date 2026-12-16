@@ -34,7 +34,9 @@ final class AppModel {
     var quickInsertsStorageNote: String {
         quickInsertsInSettingsFile
             ? "Quick inserts are saved in the settings file because the Keychain isn't available."
-            : "They're kept in this iPhone's Keychain and removed if you delete flykType."
+            : store.checksForFreshInstall
+                ? "They're kept in this iPhone's Keychain and removed if you delete flykType."
+                : "They're kept in this iPhone's Keychain."
     }
 
     @ObservationIgnored private var isReloading = false

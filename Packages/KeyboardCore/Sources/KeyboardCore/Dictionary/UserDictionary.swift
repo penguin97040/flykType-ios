@@ -189,6 +189,11 @@ public final class UserDictionary: @unchecked Sendable {
         /// would drop everything after a clear stamped by a clock that was ahead. A "delete
         /// learned words" voids only uses of words it deleted: those neither added nor blocked
         /// in `words`, the words this change would apply to.
+        ///
+        /// `words` is the state when the change is replayed, not when it was made. So an unsaved
+        /// use followed by an unsaved add of the same word, both before a "delete learned words"
+        /// made elsewhere, loses that one use: when the use is replayed the word isn't added yet.
+        /// That is one count on a word the user then added, so it is left as it is.
         func isVoided(by markers: ClearMarkers, in words: [String: WordInfo]) -> Bool {
             guard generation < markers.generation else { return false }
             if let erasedAt = markers.erasedAt, time <= erasedAt { return true }
