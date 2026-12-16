@@ -53,6 +53,32 @@ import Testing
         #expect(reused.bestSplit(SpatialDecoderTests.taps("helloqorld", frames: wide), keyFrames: wide, mustBeat: -.infinity)?.word == "hello world")
     }
 
+    @Test func aSplitNeedsOneWordCloseToTheTaps() {
+        let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        func split(_ typed: String) -> String? {
+            decoder.bestSplit(SpatialDecoderTests.taps(typed, frames: frames), keyFrames: frames, mustBeat: -.infinity)?.word
+        }
+        // Both words a key off: a typo, not a forgotten space.
+        #expect(split("thwwui") != "the who")
+        // A short word a key off doesn't take part either.
+        #expect(split("tgequick") != "the quick")
+        // One long word a key off, the other spelt exactly: a split.
+        #expect(split("helloqorld") == "hello world")
+        // Its typing cost is the one key off: about 2 (the key rows differ a little in pitch).
+        let cost = decoder.bestSplit(SpatialDecoderTests.taps("helloqorld", frames: frames), keyFrames: frames, mustBeat: -.infinity)?.typingCost
+        #expect(cost.map { (1.0...3.0).contains($0) } == true, "\(String(describing: cost))")
+    }
+
+    @Test func aOneLetterWordNeedsAKnownPair() {
+        let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        let inputs = SpatialDecoderTests.taps("ause", frames: frames)
+        #expect(decoder.bestSplit(inputs, keyFrames: frames, mustBeat: -.infinity, pairScore: { _, _ in nil })?.word != "a use")
+        // A pair the model knows, even with no bonus, may split.
+        #expect(decoder.bestSplit(inputs, keyFrames: frames, mustBeat: -.infinity, pairScore: { $0 == "a" && $1 == "use" ? 0 : nil })?.word == "a use")
+    }
+
     @Test func shortTapsAreNeverSplit() {
         let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
         let frames = Fixtures.frames(.enNZ)
@@ -227,6 +253,25 @@ import Testing
         let h = EngineHarness(text: "so ", resources: resources)
         for (typed, expected) in [("thisis", "this is"), ("helloworld", "hello world"), ("thsiis", "this is"),
                                   ("helloqorld", "hello world"), ("seeyou", "see you"), ("thankyou", "thank you")] {
+            h.type(typed + " ")
+            #expect(h.text.hasSuffix(" \(expected) "), "\(typed) → \(h.text)")
+        }
+    }
+
+    /// Typos that once came out as two words: a split must look like a forgotten space, with
+    /// one word close to the taps and the other close too or long and nearly right.
+    @Test(.enabled(if: hasRealDictionaries)) func realDictionaryTyposAreNotSplit() {
+        guard let resources = Self.realResources else { return }
+        let h = EngineHarness(text: "so ", resources: resources)
+        for (typed, wrong) in [("intentioakcks", "intentions cos"), ("humosvsr", "bumps get"), ("thwwui", "the who"), ("ause", "a use")] {
+            let before = h.text.count
+            h.type(typed + " ")
+            let committed = String(h.text.dropFirst(before).dropLast())
+            #expect(committed != wrong, "\(typed) → \(committed)")
+            #expect(!committed.contains(" "), "\(typed) → \(committed)")
+        }
+        // Run-together words still split.
+        for (typed, expected) in [("helloworld", "hello world"), ("thequick", "the quick"), ("thisis", "this is"), ("helloqorld", "hello world")] {
             h.type(typed + " ")
             #expect(h.text.hasSuffix(" \(expected) "), "\(typed) → \(h.text)")
         }

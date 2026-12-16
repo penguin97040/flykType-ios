@@ -130,14 +130,19 @@ import Testing
         var trials = 0
         var top1 = 0
         var top3 = 0
+        /// Trials where the word the typing engine would choose is the word meant: the best
+        /// candidate within the correction budget, or the letters as typed if none is.
+        var chosen = 0
         /// Candidate slots (of six) taken by another capitalisation of a word already listed.
         var caseDuplicates = 0
         var failures: [Failure] = []
         var rate1: Double { Double(top1) / Double(max(trials, 1)) }
         var rate3: Double { Double(top3) / Double(max(trials, 1)) }
+        var rateChosen: Double { Double(chosen) / Double(max(trials, 1)) }
 
-        mutating func record(_ word: String, typed: String, result: [String]) {
+        mutating func record(_ word: String, typed: String, result: [String], chosen choice: String? = nil) {
             trials += 1
+            if (choice ?? result.first) == word { chosen += 1 }
             if result.first == word { top1 += 1 } else { failures.append(Failure(word: word, typed: typed, got: Array(result.prefix(4)))) }
             if result.prefix(3).contains(word) { top3 += 1 }
             caseDuplicates += result.count - Set(result.map { $0.lowercased() }).count
@@ -210,15 +215,18 @@ import Testing
         for word in words {
             for _ in 0..<trialsPerWord {
                 let points = taps(for: word, noise: noise, slip: slip, random: &random)
-                let result = decoder.decode(points.map(DecoderInput.point), keyFrames: frames).map(\.word)
-                report.record(word, typed: typedLetters(points), result: result)
+                let candidates = decoder.decode(points.map(DecoderInput.point), keyFrames: frames)
+                let typed = typedLetters(points)
+                let budget = TypingEngine.correctionBudget(forTaps: points.count)
+                let choice = candidates.first { $0.typingCost <= budget }?.word ?? typed
+                report.record(word, typed: typed, result: candidates.map(\.word), chosen: choice)
             }
         }
         return report
     }
 
     static func describe(_ name: String, _ report: Report, limit: Int = 12) {
-        print("\(name): top-1 \(String(format: "%.3f", report.rate1)), top-3 \(String(format: "%.3f", report.rate3)) over \(report.trials) trials; \(report.caseDuplicates) case-duplicate slots")
+        print("\(name): top-1 \(String(format: "%.3f", report.rate1)), top-3 \(String(format: "%.3f", report.rate3)), chosen \(String(format: "%.3f", report.rateChosen)) over \(report.trials) trials; \(report.caseDuplicates) case-duplicate slots")
         for f in report.failures.prefix(verbose ? report.failures.count : limit) {
             print("   \(f.word) typed \(f.typed) → \(f.got.joined(separator: ", "))")
         }
@@ -291,9 +299,12 @@ import Testing
 
         // Floors sit a little below what the decoder scored when they were set (15/12/2026,
         // thorough run in brackets), so a change that makes it noticeably worse fails here.
+        // The word the typing engine would choose may be the letters as typed where the best
+        // guess is too far from the taps; that should cost at most about a point.
         func check(_ report: Report, _ name: String, top1: Double, top3: Double = 0) {
             #expect(report.rate1 >= top1, "\(name): top-1 \(report.rate1) is below \(top1)")
             #expect(report.rate3 >= top3, "\(name): top-3 \(report.rate3) is below \(top3)")
+            #expect(report.rateChosen >= top1 - 0.01, "\(name): chosen \(report.rateChosen) is below \(top1 - 0.01)")
         }
         for (name, report) in suite.all {
             #expect(report.caseDuplicates == 0, "\(name): \(report.caseDuplicates) suggestions differ only in capitals")
@@ -316,6 +327,7 @@ import Testing
                 reports.reduce(into: Report()) { total, r in
                     total.trials += r.trials
                     total.top1 += r.top1
+                    total.chosen += r.chosen
                     total.top3 += r.top3
                 }
             }
@@ -332,9 +344,9 @@ import Testing
     static func pairScorer(_ model: BigramModel?) -> ((String, String) -> Double?)? {
         guard let model else { return nil }
         return { first, second in
-            guard let p = model.score(of: second, after: first.lowercased()), p > 0 else { return nil }
-            let bonus = TypingEngine.contextWeight * log(p / TypingEngine.contextBaseline)
-            return bonus > 0 ? min(bonus, TypingEngine.maxContextBonus) : nil
+            guard let p = model.score(of: second, after: first.lowercased()) else { return nil }
+            guard p > 0 else { return 0 }
+            return min(max(0, TypingEngine.contextWeight * log(p / TypingEngine.contextBaseline)), TypingEngine.maxContextBonus)
         }
     }
 
@@ -379,12 +391,12 @@ import Testing
         #if DEBUG
         let step = 16
         let singleStep = 200
-        let floors = (pairs: 0.75, slipped: 0.6)
+        let floors = (pairs: 0.72, slipped: 0.4)
         let compoundFrequency: UInt8 = 150
         #else
         let step = 1
         let singleStep = 1
-        let floors = (pairs: 0.85, slipped: 0.75)
+        let floors = (pairs: 0.8, slipped: 0.38)
         let compoundFrequency: UInt8 = 90
         #endif
         var random = SeededRandom(seed: 7)
@@ -435,8 +447,10 @@ import Testing
         print("Single words split in two (real en-NZ): \(wrongSplits.count) of \(singleTrials) (\(compounds.count) compounds)")
         for line in wrongSplits.prefix(Self.verbose ? wrongSplits.count : 12) { print("   \(line)") }
 
-        // Floors a little below what this scored when they were set (15/12/2026, release build:
-        // 0.901, 0.861, and 3 wrong splits of 12,330, each after a slip: "mybe" → "my be").
+        // Floors a little below what this scored when they were set (16/12/2026, release build:
+        // 0.842, 0.412, and 2 wrong splits of 12,330). Splits now need one word close to the taps
+        // and the other close or long and near, so a swap in a three-letter first word ("cna"
+        // in "cnayou") and two sloppy words no longer split; before that it was 0.895 and 0.861.
         #expect(split.rate1 >= floors.pairs, "run-together pairs: \(split.rate1)")
         #expect(splitWithSlip.rate1 >= floors.slipped, "run-together pairs with a slip: \(splitWithSlip.rate1)")
         #expect(Double(wrongSplits.count) <= Double(singleTrials) * 0.002 + 1, "\(wrongSplits.count) single words split")

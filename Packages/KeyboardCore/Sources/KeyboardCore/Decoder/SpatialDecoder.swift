@@ -17,6 +17,11 @@ public struct DecoderCandidate: Hashable, Sendable {
     public var isUserWord: Bool
     /// The word's letters are exactly the nearest keys to the taps.
     public var isExactMatch: Bool
+    /// How far the taps are from the word, in the score's natural-log units: what the nearest
+    /// keys score on these taps less what the word's letters score, including any extra-tap,
+    /// missing-letter or swap cost. 0 when the word is exactly the nearest keys. Frequency,
+    /// context and the user's boosts play no part, so corrections can be gated on it alone.
+    public var typingCost: Double
 
     /// Two words typed without the space between them ("this is" for "thisis"). Words never
     /// contain spaces, so a space always marks a split.
@@ -69,6 +74,20 @@ public struct DecoderTuning: Hashable, Sendable {
     public var splitOneLetterFrequency: UInt8 = 200
     /// Most candidates kept for each side of each split point.
     public var splitCandidatesPerSide: Int = 3
+    /// A word in a split whose typing cost (see `DecoderCandidate.typingCost`) is at most this
+    /// counts as spelt by the taps, as an exact one does. 1.0 is a tap a quarter of a key into
+    /// the neighbouring key; 0 would let only words exactly the nearest keys count.
+    public var splitCloseCost: Double = 1.0
+    /// A word in a split that isn't close (`splitCloseCost`) must have at least this many
+    /// letters, and the other word must be close.
+    public var splitInexactMinimumLength: Int = 4
+    /// The most typing cost a word in a split that isn't close may have: one neighbouring key
+    /// or one pair of letters swapped.
+    public var splitInexactMaximumCost: Double = 3.0
+    /// Words this short in a split ("a", "I") must be close, and the pair must be one the
+    /// word-pair model knows, so "ause" isn't "a use". Two-letter words are left out because the
+    /// model keeps only a few likely words after each word, and lacks "to work" and "my phone".
+    public var splitShortWordLength: Int = 1
 
     public init() {}
 }
@@ -345,6 +364,13 @@ public final class SpatialDecoder {
         guard n > 0, maxResults > 0 else { return [] }
         let a = alphabet.count
         let (table, nearest) = taps(inputs, keyFrames: keyFrames)
+        // What the nearest keys score: no word can do better, and the gap is its typing cost.
+        var bestTotal: Float = 0
+        for t in 0..<n {
+            var best = -Float.infinity
+            for k in 0..<a { best = max(best, table[t * a + k]) }
+            bestTotal += best
+        }
 
         var top = TopK(capacity: contextScore == nil ? maxResults * 2 + 4 : maxResults * 4 + 12)
 
@@ -407,7 +433,7 @@ public final class SpatialDecoder {
             }
             let exact = m == n && user.keys == nearest
             let bonus = exact ? Float(tuning.exactMatchBonus) : 0
-            top.insert(Scored(score: s + user.base + bonus, entry: -1, userWord: user.word, exact: exact))
+            top.insert(Scored(score: s + user.base + bonus, spatial: s, entry: -1, userWord: user.word, exact: exact))
         }
 
         // Resolve to words. Forms that differ only in capitals ("in", "In", "IN") are one word to
@@ -419,7 +445,13 @@ public final class SpatialDecoder {
             guard seen.insert(word.lowercased()).inserted else { continue }
             var score = Double(item.score)
             if let bonus = contextScore?(word) { score += bonus }
-            result.append(DecoderCandidate(word: word, score: score, isUserWord: item.entry < 0 || boostedEntries[item.entry] != nil, isExactMatch: item.exact))
+            result.append(DecoderCandidate(
+                word: word,
+                score: score,
+                isUserWord: item.entry < 0 || boostedEntries[item.entry] != nil,
+                isExactMatch: item.exact,
+                typingCost: item.exact ? 0 : max(0, Double(bestTotal - item.spatial))
+            ))
             if contextScore == nil && result.count == maxResults { break }
         }
         if contextScore != nil {
@@ -475,11 +507,21 @@ public final class SpatialDecoder {
     /// `exactMatchBonus` if both are exact, the context scores and less `splitPenalty`, so it is
     /// directly comparable with the scores `decode` gives for the same taps.
     ///
+    /// A split must also look like a forgotten space rather than a typo, or it isn't returned:
+    /// - at least one word is close to the taps (`splitCloseCost`), and the other is too or has
+    ///   at least `splitInexactMinimumLength` letters and costs at most `splitInexactMaximumCost`
+    ///   to type ("helloqorld" → "hello world", but not "humosvsr" → "bumps get" or
+    ///   "intentioakcks" → "intentions cos"); shorter words must be close;
+    /// - for a word of `splitShortWordLength` letters or fewer, the pair must be one the
+    ///   word-pair model knows (`pairScore` isn't nil for it). Without a `pairScore` there is
+    ///   nothing to check the pair against, and only closeness applies.
+    ///
     /// - Parameters:
     ///   - mustBeat: only a split scoring above this is returned. Pass the best single word's
     ///     score less a margin; the higher it is, the less work is done.
     ///   - contextScore: as for `decode`, applied to the first word.
-    ///   - pairScore: extra score for the second word after the first (both as stored).
+    ///   - pairScore: extra score for the second word after the first (both as stored): nil for
+    ///     a pair the word-pair model doesn't know, 0 or more for one it does.
     ///   - contextCeiling: the most `contextScore` and `pairScore` can add together, used to
     ///     rule out split points early. Pass 0 without them.
     public func bestSplit(
@@ -518,26 +560,32 @@ public final class SpatialDecoder {
                         let m = n - k
                         // The right side can add at most this, so the left must make up the rest.
                         let leftFloor = needed - (bestFrom[k] + maxBase)
-                        let left = scoreSegment(start: 0, length: k, floor: leftFloor, L: L, keys: keys, base: base, a: a, nearest: nearest)
+                        let left = scoreSegment(start: 0, length: k, floor: leftFloor, best: bestFrom[0] - bestFrom[k], L: L, keys: keys, base: base, a: a, nearest: nearest)
                         guard let topLeft = left.first else { continue }
                         let rightFloor = needed - topLeft.score
-                        let right = scoreSegment(start: k, length: m, floor: rightFloor, L: L, keys: keys, base: base, a: a, nearest: nearest)
+                        let right = scoreSegment(start: k, length: m, floor: rightFloor, best: bestFrom[k], L: L, keys: keys, base: base, a: a, nearest: nearest)
                         guard !right.isEmpty else { continue }
+                        let short = min(k, m) <= tuning.splitShortWordLength
                         for l in left {
                             let first = dictionary.display(at: l.entry)
                             let firstContext = Float(contextScore?(first) ?? 0)
                             for r in right {
+                                // One side at least must be close.
+                                guard l.close || r.close else { continue }
                                 let second = dictionary.display(at: r.entry)
+                                let pair = pairScore?(first, second)
+                                if short && pairScore != nil && pair == nil { continue }
                                 var score = l.score + r.score - Float(tuning.splitPenalty) + firstContext
                                 if l.exact && r.exact { score += bonus }
-                                if let pair = pairScore?(first, second) { score += Float(pair) }
+                                if let pair { score += Float(pair) }
                                 guard score > bestScore else { continue }
                                 bestScore = score
                                 best = DecoderCandidate(
                                     word: first + " " + second,
                                     score: Double(score),
                                     isUserWord: boostedEntries[l.entry] != nil && boostedEntries[r.entry] != nil,
-                                    isExactMatch: l.exact && r.exact
+                                    isExactMatch: l.exact && r.exact,
+                                    typingCost: max(0, Double(bestFrom[0] - l.spatial - r.spatial))
                                 )
                             }
                         }
@@ -549,11 +597,14 @@ public final class SpatialDecoder {
     }
 
     /// The best few common words for taps `start..<start + length`, scoring above `floor`
-    /// (spatial score plus frequency term, without the exact-match bonus), best first.
+    /// (spatial score plus frequency term, without the exact-match bonus), best first. `best`
+    /// is what the nearest keys score on these taps. Only words close to the taps, and longer
+    /// ones within `splitInexactMaximumCost` of them, are returned (see `bestSplit`).
     private func scoreSegment(
         start t0: Int,
         length m: Int,
         floor: Float,
+        best: Float,
         L: UnsafeBufferPointer<Float>,
         keys: UnsafeBufferPointer<UInt8>,
         base: UnsafeBufferPointer<Float>,
@@ -564,6 +615,11 @@ public final class SpatialDecoder {
         let minimum = m == 1 ? max(tuning.splitMinimumFrequency, tuning.splitOneLetterFrequency) : tuning.splitMinimumFrequency
         let segment = UnsafeBufferPointer(rebasing: L[(t0 * a)...])
         let swap = Float(tuning.transpositionPenalty)
+        // An exact word scores `best`. A close one falls short of it by at most `splitCloseCost`,
+        // and a long one that isn't close by at most `splitInexactMaximumCost`.
+        let closeCost = Float(tuning.splitCloseCost)
+        let inexactAllowed = m >= tuning.splitInexactMinimumLength
+        let lowest = best - (inexactAllowed ? max(closeCost, Float(tuning.splitInexactMaximumCost)) : closeCost) - 0.001
         var top = TopK(capacity: max(1, tuning.splitCandidatesPerSide))
         let first = groupFirst[m]
         let block = blockStart[m]
@@ -573,17 +629,20 @@ public final class SpatialDecoder {
             if dictionary.frequency(at: entry) < minimum { break }
             let b = base[entry]
             if b == -.infinity || capitalisedEntries[entry] { continue }
-            let threshold = max(floor, top.threshold) - b
+            let threshold = max(max(floor, top.threshold) - b, lowest)
             let start = block + i * m
             let s = m >= 2
                 ? Self.bestWithSwap(L: segment, keys: keys, start: start, n: m, a: a, penalty: swap, threshold: threshold)
                 : segment[Int(keys[start])]
-            guard s != -.infinity, s + b > max(floor, top.threshold) else { continue }
+            guard s != -.infinity, s >= lowest, s + b > max(floor, top.threshold) else { continue }
             let flags = dictionary.flags(at: entry)
             if flags.contains(.offensive) || blockedEntries.contains(entry) { continue }
             var exact = true
             for j in 0..<m where keys[start + j] != nearest[t0 + j] { exact = false; break }
-            top.insert(Scored(score: s + b, entry: entry, userWord: nil, exact: exact))
+            let cost = best - s
+            let close = exact || cost <= closeCost
+            if !close && !(inexactAllowed && cost <= Float(tuning.splitInexactMaximumCost)) { continue }
+            top.insert(Scored(score: s + b, spatial: s, entry: entry, userWord: nil, exact: exact, close: close))
         }
         // Forms that differ only in capitals are one word to the user; keep the best.
         var seen = Set<String>()
@@ -616,7 +675,7 @@ public final class SpatialDecoder {
             if blockedEntries.contains(entry) { continue }
             let exact = exactCheck(block + i * m)
             if dictionary.flags(at: entry).contains(.offensive) && !exact { continue }
-            top.insert(Scored(score: exact ? total + Float(tuning.exactMatchBonus) : total, entry: entry, userWord: nil, exact: exact))
+            top.insert(Scored(score: exact ? total + Float(tuning.exactMatchBonus) : total, spatial: s, entry: entry, userWord: nil, exact: exact))
         }
     }
 
@@ -687,9 +746,13 @@ public final class SpatialDecoder {
 
 private struct Scored {
     var score: Float
+    /// The spatial part of `score`, less any extra-tap, missing-letter or swap cost.
+    var spatial: Float
     var entry: Int
     var userWord: String?
     var exact: Bool
+    /// Exact, or nearly: see `DecoderTuning.splitCloseCost`. Used only for splits.
+    var close = false
 }
 
 /// Keeps the best few scores seen so far.

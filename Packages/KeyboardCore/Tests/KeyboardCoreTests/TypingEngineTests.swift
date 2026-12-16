@@ -1333,3 +1333,68 @@ import Testing
         #expect(h.text == "Абв ")
     }
 }
+
+/// Corrections are chosen only when the taps nearly spell them; a word with no close match is
+/// kept as typed, with the best guess one swipe down.
+@MainActor
+@Suite struct CorrectionGateTests {
+    nonisolated static var hasRealDictionaries: Bool { DecoderAccuracyTests.hasRealDictionary }
+
+    @Test(.enabled(if: hasRealDictionaries)) func wordsWithNoCloseMatchAreKeptAsTyped() throws {
+        let resources = try #require(SplitTypingTests.realResources)
+        let h = EngineHarness(text: "so ", resources: resources)
+        for typo in ["intwntikalm", "fleksy", "brownfx"] {
+            h.type(typo)
+            #expect(h.state.selectedIndex == 0, "\(typo): \(h.state.suggestions)")
+            h.engine.space()
+            #expect(h.text.hasSuffix(" \(typo) "), "\(typo) → \(h.text)")
+        }
+        // Swipe right and a full stop keep it too.
+        h.type("fleksy")
+        h.engine.swipe(.right)
+        #expect(h.text.hasSuffix(" fleksy "))
+        h.type("fleksy.")
+        #expect(h.text.hasSuffix(" fleksy. "))
+    }
+
+    @Test(.enabled(if: hasRealDictionaries)) func swipeDownStillReachesTheBestGuess() throws {
+        let resources = try #require(SplitTypingTests.realResources)
+        let h = EngineHarness(text: "so ", resources: resources)
+        h.type("fleksy")
+        #expect(h.state.selectedIndex == 0)
+        #expect(h.state.suggestions.count > 1)
+        let guess = h.state.suggestions[1]
+        #expect(guess == "flesh")
+        h.engine.swipe(.down)
+        #expect(h.text == "so \(guess)")
+        h.engine.space()
+        #expect(h.text == "so \(guess) ")
+    }
+
+    @Test(.enabled(if: hasRealDictionaries)) func closeTyposAreStillCorrected() throws {
+        let resources = try #require(SplitTypingTests.realResources)
+        let h = EngineHarness(text: "so ", resources: resources)
+        for (typo, expected) in [("tge", "the"), ("teh", "the"), ("becuase", "because"), ("shoukd", "should"),
+                                 ("qyicj", "quick"), ("hwllp", "hello"), ("jmps", "jumps")] {
+            h.type(typo + " ")
+            #expect(h.text.hasSuffix(" \(expected) "), "\(typo) → \(h.text)")
+        }
+    }
+
+    @Test func theBudgetGrowsWithTheTaps() {
+        #expect(TypingEngine.correctionBudget(forTaps: 1) == 2.5)
+        #expect(TypingEngine.correctionBudget(forTaps: 2) == 4.5)
+        #expect(TypingEngine.correctionBudget(forTaps: 3) == 5.5)
+        #expect(TypingEngine.correctionBudget(forTaps: 4) == 5.5)
+        #expect(abs(TypingEngine.correctionBudget(forTaps: 11) - 11.4) < 0.001)
+    }
+
+    @Test func aWordOnlyOnNeighbouringKeysIsNotChosen() {
+        // Every tap on the centre of a key next to the one meant: too far to correct unasked.
+        let h = EngineHarness(text: "so ")
+        h.type("yjod")
+        #expect(h.state.selectedIndex == 0)
+        h.engine.space()
+        #expect(h.text == "so yjod ")
+    }
+}

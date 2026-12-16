@@ -1347,12 +1347,20 @@ public final class TypingEngine {
                 // Ranked with the single words by score, so it is chosen only when it beats them all.
                 candidates.insert(split, at: candidates.firstIndex { $0.score < split.score } ?? candidates.count)
             }
+            // Only a word the taps nearly spell is chosen for the user; frequency, context and
+            // learned words rank the candidates but can't make a far-off word the choice. Those
+            // close enough come first, in score order; if none is, the letters as typed stay
+            // selected and the best guess is one swipe down.
+            let budget = Self.correctionBudget(forTaps: inputs.count)
+            let withinBudget = candidates.filter { $0.typingCost <= budget }
+            candidates = withinBudget + candidates.filter { $0.typingCost > budget }
             let letterParts = w.parts.filter { $0.input != nil }
             let allCaps = letterParts.count >= 2 && letterParts.allSatisfy { $0.text != $0.text.lowercased() }
             let firstCap = letterParts.first.map { $0.text != $0.text.lowercased() } ?? false
             for (rank, candidate) in candidates.enumerated() {
+                let chosen = rank == 0 && !withinBudget.isEmpty
                 let shown = Self.applyCase(candidate.word, allCaps: allCaps, firstCapital: firstCap) + w.suffix
-                if rank == 0 { bestIndex = shown == literal ? 0 : nil }
+                if chosen { bestIndex = shown == literal ? 0 : nil }
                 if let existing = suggestions.firstIndex(of: shown) {
                     if existing > 0 { continue }
                     bases[0] = candidate.word
@@ -1361,7 +1369,7 @@ public final class TypingEngine {
                 guard suggestions.count < Self.maxSuggestions else { break }
                 suggestions.append(shown)
                 bases.append(candidate.word)
-                if rank == 0 { bestIndex = suggestions.count - 1 }
+                if chosen { bestIndex = suggestions.count - 1 }
             }
         }
 
@@ -1399,13 +1407,27 @@ public final class TypingEngine {
     /// A split scoring within this of the best single word is offered below it.
     nonisolated static let splitShowMargin = 3.0
 
+    /// The most typing cost (`DecoderCandidate.typingCost`) a correction may have to be chosen
+    /// automatically, by the number of taps. One tap on the centre of a neighbouring key costs
+    /// about 2, a swap 3, a missed letter 4 (1.5 for one of a doubled pair) and a stray tap 5;
+    /// longer words allow a little more. Past this, the letters as typed are kept ("fleksy" stays, not "flesh").
+    nonisolated static func correctionBudget(forTaps n: Int) -> Double {
+        switch n {
+        case ...1: 2.5
+        case 2: 4.5
+        default: max(5.5, 1.5 + 0.9 * Double(n))
+        }
+    }
+
     /// The word-pair nudge for the second word of a split after the first.
     private func pairScorer() -> ((String, String) -> Double?)? {
         guard let model = nextWordModel(for: language) else { return nil }
+        // A pair the model knows scores 0 or more, even with no bonus, since `bestSplit` lets a
+        // short word into a split only for a known pair.
         return { first, second in
-            guard let p = model.score(of: second, after: first.lowercased()), p > 0 else { return nil }
-            let bonus = Self.contextWeight * log(p / Self.contextBaseline)
-            return bonus > 0 ? min(bonus, Self.maxContextBonus) : nil
+            guard let p = model.score(of: second, after: first.lowercased()) else { return nil }
+            guard p > 0 else { return 0 }
+            return min(max(0, Self.contextWeight * log(p / Self.contextBaseline)), Self.maxContextBonus)
         }
     }
 

@@ -28,6 +28,27 @@ import Testing
         }
     }
 
+    @Test func typingCostMeasuresHowFarTheTapsAreFromTheWord() throws {
+        let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        func cost(_ typed: String, _ word: String) throws -> Double {
+            let candidates = decoder.decode(Self.taps(typed, frames: frames), keyFrames: frames, maxResults: 20)
+            return try #require(candidates.first { $0.word == word }, "\(typed): \(candidates.map(\.word))").typingCost
+        }
+        #expect(try cost("the", "the") == 0)
+        // One tap on the centre of the next key along costs 2; a swap costs its penalty.
+        #expect(abs(try cost("tge", "the") - 2) < 0.01)
+        #expect(abs(try cost("teh", "the") - 3) < 0.01)
+        // A missed letter or a stray tap costs its penalty.
+        #expect(abs(try cost("helo", "hello") - 1.5) < 0.01)
+        #expect(abs(try cost("thhe", "the") - 5) < 0.01)
+        // Frequency and the user's boosts play no part.
+        let user = UserDictionary(folder: Fixtures.temporaryFolder(), language: .enNZ)
+        user.add("the")
+        decoder.applyUserDictionary(user.snapshot)
+        #expect(abs(try cost("tge", "the") - 2) < 0.01)
+    }
+
     @Test func neighbouringKeyErrorsAreCorrected() {
         let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
         let frames = Fixtures.frames(.enNZ)
