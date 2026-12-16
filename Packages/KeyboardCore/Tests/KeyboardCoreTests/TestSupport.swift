@@ -88,6 +88,19 @@ enum Fixtures {
     }
 }
 
+/// Like a real text document proxy: no after-context (nil) when the cursor is at the end.
+@MainActor final class NilAtEndDocument: TextDocument {
+    let inner: InMemoryTextDocument
+    init(_ inner: InMemoryTextDocument) { self.inner = inner }
+    var documentContextBeforeInput: String? { inner.documentContextBeforeInput }
+    var documentContextAfterInput: String? { inner.after.isEmpty ? nil : inner.after }
+    var selectedText: String? { nil }
+    var traits: TextFieldTraits { inner.traits }
+    func insertText(_ text: String) { inner.insertText(text) }
+    func deleteBackward() { inner.deleteBackward() }
+    func adjustTextPosition(byCharacterOffset offset: Int) { inner.adjustTextPosition(byCharacterOffset: offset) }
+}
+
 extension KeyboardSettings {
     /// The older full stop: kept inside a word, with no space, until the token ends.
     static var noSpaceAfterFullStop: KeyboardSettings {

@@ -130,8 +130,14 @@ public final class TypingEngine {
     /// Punctuation just typed with a space after it, which swipe-down can change.
     struct LivePunctuation {
         var mark: String
+        /// The word committed just before the mark, which swipe left deletes with it.
+        var word: LiveWord?
         /// A space tapped straight after was swallowed, since the space was already there.
         var spaceSwallowed = false
+        /// The text before the cursor after the engine's last edit. A space is only swallowed
+        /// while it is unchanged, so not after the user has moved the cursor or the app has
+        /// changed the text.
+        var context: String?
     }
 
     /// A word ended by a full stop with an automatic space ("word. ").
@@ -386,7 +392,8 @@ public final class TypingEngine {
             afterEdit()
             return
         }
-        if autoSpace, var punctuation = livePunctuation, !punctuation.spaceSwallowed, contextEnds(with: punctuation.mark + " ") {
+        if autoSpace, var punctuation = livePunctuation, !punctuation.spaceSwallowed, contextEnds(with: punctuation.mark + " "),
+           let context = document?.documentContextBeforeInput, context == punctuation.context {
             // The space after punctuation is already there: a space tapped out of habit
             // ("hello" "." space) is swallowed, once. Everything else stays as it was, so
             // swipe-down and backspace still work on the punctuation.
@@ -404,7 +411,7 @@ public final class TypingEngine {
                 document?.deleteBackward()
                 document?.insertText(". ")
                 live = nil
-                livePunctuation = LivePunctuation(mark: ".")
+                livePunctuation = LivePunctuation(mark: ".", word: punctuated(previousWord, by: "."))
                 autoSpace = true
                 lastSpaceTap = nil
                 if settings.spaceAfterFullStop, let previousWord, contextEnds(with: previousWord.committed + ". ") {
@@ -569,7 +576,7 @@ public final class TypingEngine {
         onFeedback?(.gesture)
         switch direction {
         case .right: acceptWord()
-        case .left: if !deleteWordBeforeFullStop(stop) { deleteWord() }
+        case .left: if !deleteWordBeforePunctuation() && !deleteWordBeforeFullStop(stop) { deleteWord() }
         case .down: cycle(by: 1)
         case .up: cycle(by: -1)
         }
@@ -694,7 +701,10 @@ public final class TypingEngine {
             if let selected = document.selectedText, !selected.isEmpty { consistent = false }
             if document.documentContextBeforeInput == nil { consistent = false }
             if let expected = expectedSuffix, !contextEnds(with: expected) { consistent = false }
-            if let expectedAfterContext, let after = document.documentContextAfterInput, after != expectedAfterContext {
+            // Hosts often give no after-context at the end of the text, so nil counts as empty.
+            if (document.documentContextAfterInput ?? "") != (expectedAfterContext ?? "") { consistent = false }
+            // After punctuation, the text before the cursor must be just as the engine left it.
+            if word == nil, live == nil, let punctuation = livePunctuation, document.documentContextBeforeInput != punctuation.context {
                 consistent = false
             }
             if !consistent { resetWordState() }
@@ -826,7 +836,7 @@ public final class TypingEngine {
                 lastCommitted = nil
                 document?.insertText(". ")
                 live = nil
-                livePunctuation = LivePunctuation(mark: ".")
+                livePunctuation = LivePunctuation(mark: ".", word: punctuated(committed, by: "."))
                 autoSpace = true
                 if let committed, contextEnds(with: committed.committed + ". ") {
                     fullStop = FullStop(word: committed.word, committed: committed.committed)
@@ -843,9 +853,11 @@ public final class TypingEngine {
                 refreshSuggestions()
             } else {
                 commitWord(trailingSpace: false)
+                let committed = lastCommitted
+                lastCommitted = nil
                 document?.insertText(mark + " ")
                 live = nil
-                livePunctuation = LivePunctuation(mark: mark)
+                livePunctuation = LivePunctuation(mark: mark, word: punctuated(committed, by: mark))
                 autoSpace = true
             }
             afterEdit()
@@ -856,7 +868,7 @@ public final class TypingEngine {
             document?.deleteBackward()
             document?.insertText(mark + " ")
             live = nil
-            livePunctuation = LivePunctuation(mark: mark)
+            livePunctuation = LivePunctuation(mark: mark, word: punctuated(previous, by: mark))
             autoSpace = true
             if mark == ".", settings.spaceAfterFullStop, let previous, contextEnds(with: previous.committed + ". ") {
                 fullStop = FullStop(word: previous.word, committed: previous.committed)
@@ -866,8 +878,9 @@ public final class TypingEngine {
         }
         let context = document?.documentContextBeforeInput ?? ""
         let token = String(context.reversed().prefix { !$0.isWhitespace }.reversed())
+        // No automatic space after digits for "." ":" and "," either ("3.5", "3,5", "1,000").
         if !token.isEmpty, !looksLikeAddress(token), mark != ".", mark != ":",
-           let last = token.last, last.isLetter || last.isNumber {
+           let last = token.last, last.isLetter || (last.isNumber && mark != ",") {
             document?.insertText(mark + " ")
             live = nil
             livePunctuation = LivePunctuation(mark: mark)
@@ -922,19 +935,34 @@ public final class TypingEngine {
         afterEdit()
     }
 
-    /// Swipe left straight after a word ended by an automatic full stop ("word. ", or "word."
-    /// once backspace took the space away): deletes the word as committed (both words of a
-    /// split) with its full stop, and takes back its use. False if that isn't the case.
+    /// The word just committed, to remember with the punctuation typed after it.
+    private func punctuated(_ committed: LiveWord?, by mark: String) -> LiveWord? {
+        guard let committed, contextEnds(with: committed.committed + mark + " ") else { return nil }
+        return committed
+    }
+
+    /// Swipe left straight after a word and the punctuation the keyboard typed after it ("word, ",
+    /// "word. ", also after swipe-down changed the mark): deletes the word as committed (both
+    /// words of a split) with the punctuation, and takes back its use. False if that isn't the case.
+    private func deleteWordBeforePunctuation() -> Bool {
+        guard word == nil, autoSpace, let punctuation = livePunctuation, let committed = punctuation.word else { return false }
+        let tail = punctuation.mark + " "
+        guard contextEnds(with: committed.committed + tail) else { return false }
+        for _ in 0..<(committed.committed.count + tail.count) { document?.deleteBackward() }
+        if let used = committed.word.recordedUse { undoUses(used) }
+        live = nil
+        livePunctuation = nil
+        autoSpace = false
+        afterEdit()
+        return true
+    }
+
+    /// Swipe left straight after "word." (backspace took the automatic space away): deletes the
+    /// word as committed (both words of a split) with its full stop, and takes back its use.
+    /// False if that isn't the case.
     private func deleteWordBeforeFullStop(_ stop: FullStop?) -> Bool {
-        guard word == nil, let stop else { return false }
-        let tail: String
-        if !stop.spaceRemoved, livePunctuation?.mark == ".", autoSpace {
-            tail = ". "
-        } else if stop.spaceRemoved {
-            tail = "."
-        } else {
-            return false
-        }
+        guard word == nil, let stop, stop.spaceRemoved else { return false }
+        let tail = "."
         guard contextEnds(with: stop.committed + tail) else { return false }
         for _ in 0..<(stop.committed.count + tail.count) { document?.deleteBackward() }
         if let used = stop.word.recordedUse { undoUses(used) }
@@ -1062,7 +1090,7 @@ public final class TypingEngine {
             resetWordState()
             return
         }
-        livePunctuation = LivePunctuation(mark: mark, spaceSwallowed: current.spaceSwallowed)
+        livePunctuation = LivePunctuation(mark: mark, word: current.word, spaceSwallowed: current.spaceSwallowed)
         autoSpace = true
         afterEdit()
     }
@@ -1346,12 +1374,12 @@ public final class TypingEngine {
             && !looksLikeAddress(w.attachedPrefix + w.literal)
     }
 
-    /// A single letter with a full stop after it ("B.", the start of "e.g.") is an initial or
-    /// an abbreviation: it is kept as typed rather than corrected into a longer word. A
-    /// correction to another single letter ("i." → "I.") is still made.
+    /// A single letter with a full stop after it ("S.", the start of "e.g.") is an initial or
+    /// an abbreviation: it is kept as typed rather than corrected into another word or letter.
+    /// Only its case may change ("i." → "I.").
     static func keepsInitial(_ w: ActiveWord, over suggestion: String) -> Bool {
         guard !w.suffix.isEmpty, w.parts.filter({ $0.input != nil }).count == 1 else { return false }
-        return suggestion.dropLast(w.suffix.count).count != 1
+        return suggestion.dropLast(w.suffix.count).lowercased() != w.letters.lowercased()
     }
 
     static func applyCase(_ word: String, allCaps: Bool, firstCapital: Bool) -> String {
@@ -1377,7 +1405,8 @@ public final class TypingEngine {
 
     /// Single letters with full stops between them ("e.g", "U.S.").
     static func isAbbreviation(_ token: String) -> Bool {
-        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        // Brackets and quotes before it don't count: "(e.g.", "“i.e.".
+        let parts = token.drop { openingCharacters.contains($0) }.split(separator: ".", omittingEmptySubsequences: false)
         let letters = parts.last == "" ? parts.dropLast() : parts[...]
         return letters.count >= 2 && letters.allSatisfy { $0.count == 1 && $0.first!.isLetter }
     }
@@ -1425,6 +1454,7 @@ public final class TypingEngine {
     private func afterEdit() {
         updateAutoShift()
         expectedAfterContext = document?.documentContextAfterInput
+        livePunctuation?.context = document?.documentContextBeforeInput
     }
 
     private func updateAutoShift() {

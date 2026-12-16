@@ -732,6 +732,92 @@ import Testing
         #expect(b.text == "go to hello.com ")
     }
 
+    @Test func noSpaceIsSwallowedAfterTheUserMovesTheCursor() {
+        // The host gives no after-context at the end of the text, as real ones do.
+        let h = EngineHarness(text: "One. Two ")
+        h.engine.setDocument(NilAtEndDocument(h.document))
+        h.type("here.")
+        #expect(h.text == "One. Two here. ")
+        h.document.setCursor(characterIndex: 5)
+        h.engine.documentDidChange()
+        h.engine.space()
+        #expect(h.document.before == "One.  ")
+
+        // Even if the keyboard isn't told about the move.
+        let quiet = EngineHarness(text: "One. Two ")
+        quiet.engine.setDocument(NilAtEndDocument(quiet.document))
+        quiet.type("here.")
+        quiet.document.setCursor(characterIndex: 5)
+        quiet.engine.space()
+        #expect(quiet.document.before == "One.  ")
+
+        // Or the app replaced the text with other text that also ends in ". ".
+        let replaced = EngineHarness(text: "")
+        replaced.type("Hi.")
+        replaced.document.replaceAll(with: "Other. ")
+        replaced.engine.documentDidChange()
+        replaced.engine.space()
+        #expect(replaced.text == "Other.  ")
+    }
+
+    @Test func swipeLeftAfterAnyAutomaticPunctuationDeletesTheWordAndItsUse() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("hello,")
+        #expect(h.text == "so hello, ")
+        h.engine.swipe(.left)
+        #expect(h.text == "so ")
+        #expect(user.info(for: "hello") == nil)
+
+        // After swipe-down changed the mark.
+        h.type("hello.")
+        h.engine.swipe(.down)
+        #expect(h.text == "so hello, ")
+        h.engine.swipe(.left)
+        #expect(h.text == "so ")
+        #expect(user.info(for: "hello") == nil)
+
+        // After a swallowed space, and with a split.
+        h.type("thisis? ")
+        #expect(h.text == "so this is? ")
+        h.engine.swipe(.left)
+        #expect(h.text == "so ")
+        #expect(user.info(for: "this") == nil)
+        #expect(user.info(for: "is") == nil)
+
+        // After an accepted word and then punctuation.
+        h.type("hello ")
+        h.engine.insertCharacter("!")
+        #expect(h.text == "so hello! ")
+        h.engine.swipe(.left)
+        #expect(h.text == "so ")
+        #expect(user.info(for: "hello") == nil)
+    }
+
+    @Test func abbreviationsInBracketsOrQuotesDontEndTheSentence() {
+        for opening in ["(", "\u{201C}"] {
+            let h = EngineHarness(text: "fruit ")
+            h.type(opening + "e.g. ")
+            #expect(h.text == "fruit \(opening)e.g. ")
+            #expect(h.engine.shift == .off, "after \(opening)")
+        }
+    }
+
+    @Test func initialsAreKeptAsTyped() {
+        let h = EngineHarness(text: "John ")
+        h.type("S. ")
+        #expect(h.text == "John S. ")
+    }
+
+    @Test func noAutomaticSpaceAfterACommaInANumber() {
+        let h = EngineHarness(text: "it is ")
+        h.type("3,5 and 1,000 ")
+        #expect(h.text == "it is 3,5 and 1,000 ")
+        let ru = EngineHarness(text: "это ", language: .ruRU)
+        ru.type("3,5 ")
+        #expect(ru.text == "это 3,5 ")
+    }
+
     @Test func aWordPickedUpAndDeletedLetterByLetterIsNotLearned() throws {
         let h = EngineHarness(text: "so ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
