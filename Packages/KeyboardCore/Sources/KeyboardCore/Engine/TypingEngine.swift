@@ -1014,11 +1014,16 @@ public final class TypingEngine {
     public func endCursorMovement() {
         isMovingCursor = false
         dragTrail = CursorMove.Trail()
+        // A lost cursor's wait for the host to settle starts no earlier than now, even if the
+        // finger was held still and the host showed the same thing all that time.
+        if cursorMove?.isLost == true {
+            cursorMove?.settledView = nil
+            cursorMove?.settledSince = clock()
+        }
         // What the host shows as the drag ends is the last thing seen before; anything else it
         // reports from now on that isn't on the way is a fresh report (`hostShowsCursorMove`).
         _ = hostShowsCursorMove()
         cursorMove?.dragEnded = true
-        // A lost cursor's wait for the host to settle starts no earlier than now.
         if cursorMove?.isLost == true { cursorMove?.settledSince = clock() }
         // A host that hasn't shown the last move yet still shares the text from before it (or
         // from part way), so nothing is read from that (`wordBeforeCursor`); the word is shown

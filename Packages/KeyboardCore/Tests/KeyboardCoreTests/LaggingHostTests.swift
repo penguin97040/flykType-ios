@@ -970,6 +970,27 @@ import Testing
         #expect(inner.text == "The quick brown fox")
     }
 
+    @Test func aDragHeldStillWaitsFromTheRelease() {
+        // The drag goes past what the host shares and the finger then rests on the space bar
+        // for longer than the settle time while the host never catches up. The wait starts at
+        // the release, so a swipe straight after it changes nothing.
+        let h = harness(step: 0)
+        let inner = InMemoryTextDocument("The quick browns fox jumped")
+        inner.setCursor(characterIndex: 16)
+        let host = CatchingUpDocument(inner, limit: 8)
+        h.engine.setDocument(host)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: 9)
+        h.engine.documentDidChange()
+        h.clock.now += 2
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == "The quick browns fox jumped")
+    }
+
     @Test func aHostThatKeepsChangingWhatItShowsIsNeverRead() {
         // Every report that differs starts the wait again.
         let h = harness(step: 0)

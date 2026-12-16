@@ -787,8 +787,10 @@ extension PickUpWordTests {
 
     @Test func aDragBackIntoTheSentenceBeforeWorksWhereTheHostSharesOneSentence() {
         // Like Apple Notes: the context goes back only to the start of the sentence, so a move
-        // past it goes on past text the keyboard hasn't seen.
+        // past it goes on past text the keyboard hasn't seen. The cursor's place is then lost
+        // until the host has shown the same thing for the settle time after the release.
         let h = EngineHarness(text: "I saw browns. The fox", resources: PickUpWordTests.resources())
+        h.clock.step = 0
         h.engine.setDocument(SentenceContextDocument(h.document))
         h.engine.documentDidChange()
         h.engine.beginCursorMovement()
@@ -798,6 +800,10 @@ extension PickUpWordTests {
         h.engine.moveCursor(by: -1)
         h.engine.documentDidChange()
         h.engine.endCursorMovement()
+        h.engine.swipe(.down)
+        #expect(h.text == "I saw browns. The fox")
+        h.clock.now += TypingEngine.lostSettleInterval + 0.1
+        h.engine.documentDidChange()
         #expect(h.state.suggestionKind == .committedWord)
         h.engine.swipe(.down)
         #expect(h.text == "I saw brown. The fox")
