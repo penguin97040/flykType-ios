@@ -81,6 +81,9 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
         didSet { keyScale = Self.clampedKeyScale(keyScale) }
     }
     public var keyStyle: KeyStyle = .separate
+    /// Shades every other row of keys (dark, lighter, dark) so the rows stand apart even
+    /// without key outlines.
+    public var shadeAlternateRows = false
     public var appearance: AppearanceMode = .system
     public var themeID: String = KeyboardTheme.defaultTheme.id
     /// A theme the user built themselves. Used when `themeID == "custom"`.
@@ -90,6 +93,10 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
     public var autoCapitalise = true
     /// Double-tap the space bar to type ". ".
     public var doubleSpaceFullStop = true
+    /// A full stop typed after a word adds a space straight away; backspace then removes only
+    /// the space, so a web address can still be typed. Off keeps a full stop inside a word
+    /// without a space until the token ends (the older behaviour, made for addresses).
+    public var spaceAfterFullStop = true
     public var haptics: HapticStrength = .normal
     public var keyClickSound = false
     /// Shows the enlarged letter above the finger on key press.
@@ -114,8 +121,8 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabledLanguages, currentLanguage, showNumberRow, keyScale, keyStyle, appearance, themeID, customTheme, font
-        case autocorrect, autoCapitalise, doubleSpaceFullStop, haptics, hapticFeedback, keyClickSound, keyPopups
+        case enabledLanguages, currentLanguage, showNumberRow, keyScale, keyStyle, shadeAlternateRows, appearance, themeID, customTheme, font
+        case autocorrect, autoCapitalise, doubleSpaceFullStop, spaceAfterFullStop, haptics, hapticFeedback, keyClickSound, keyPopups
         case learnNewWords, quickInserts
     }
 
@@ -134,6 +141,7 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
         showNumberRow = value(.showNumberRow, d.showNumberRow)
         keyScale = Self.clampedKeyScale(value(.keyScale, d.keyScale))
         keyStyle = value(.keyStyle, d.keyStyle)
+        shadeAlternateRows = value(.shadeAlternateRows, d.shadeAlternateRows)
         appearance = value(.appearance, d.appearance)
         themeID = value(.themeID, d.themeID)
         customTheme = value(.customTheme, d.customTheme)
@@ -141,6 +149,7 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
         autocorrect = value(.autocorrect, d.autocorrect)
         autoCapitalise = value(.autoCapitalise, d.autoCapitalise)
         doubleSpaceFullStop = value(.doubleSpaceFullStop, d.doubleSpaceFullStop)
+        spaceAfterFullStop = value(.spaceAfterFullStop, d.spaceAfterFullStop)
         // Settings from before the strength choice only have an on/off switch.
         let legacyHaptics: Bool? = try? c.decodeIfPresent(Bool.self, forKey: .hapticFeedback)
         haptics = value(.haptics, legacyHaptics.map { $0 ? HapticStrength.normal : .off } ?? d.haptics)
@@ -158,6 +167,7 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
         try c.encode(showNumberRow, forKey: .showNumberRow)
         try c.encode(keyScale, forKey: .keyScale)
         try c.encode(keyStyle, forKey: .keyStyle)
+        try c.encode(shadeAlternateRows, forKey: .shadeAlternateRows)
         try c.encode(appearance, forKey: .appearance)
         try c.encode(themeID, forKey: .themeID)
         try c.encodeIfPresent(customTheme, forKey: .customTheme)
@@ -165,6 +175,7 @@ public struct KeyboardSettings: Codable, Hashable, Sendable {
         try c.encode(autocorrect, forKey: .autocorrect)
         try c.encode(autoCapitalise, forKey: .autoCapitalise)
         try c.encode(doubleSpaceFullStop, forKey: .doubleSpaceFullStop)
+        try c.encode(spaceAfterFullStop, forKey: .spaceAfterFullStop)
         try c.encode(haptics, forKey: .haptics)
         // Still written for older builds, which read only this.
         try c.encode(haptics != .off, forKey: .hapticFeedback)

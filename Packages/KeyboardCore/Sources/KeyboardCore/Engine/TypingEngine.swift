@@ -49,6 +49,11 @@ public final class TypingEngine {
     private var word: ActiveWord?
     private var live: LiveWord?
     private var livePunctuation: LivePunctuation?
+    /// The word that an automatic ". " just ended, so backspace can take the space away and
+    /// letters typed then can turn the word into an address.
+    private var fullStop: FullStop?
+    /// The word `commitWord` last put in the text, if it wasn't kept as typed.
+    private var lastCommitted: LiveWord?
     /// The text ends with a space the engine added after a word or punctuation.
     private var autoSpace = false
     private var shiftIsAuto = false
@@ -125,6 +130,15 @@ public final class TypingEngine {
     /// Punctuation just typed with a space after it, which swipe-down can change.
     struct LivePunctuation {
         var mark: String
+    }
+
+    /// A word ended by a full stop with an automatic space ("word. ").
+    struct FullStop {
+        var word: ActiveWord
+        /// The word as it is in the text.
+        var committed: String
+        /// Backspace took the space away, leaving "word." before the cursor.
+        var spaceRemoved = false
     }
 
     // MARK: Setup
@@ -275,6 +289,7 @@ public final class TypingEngine {
     /// A character chosen from a long-press (for example "ā" or ".co.nz").
     public func insertAlternate(_ text: String) {
         lastSpaceTap = nil
+        if text.count != 1 { fullStop = nil }
         if text.count == 1, let c = text.first, c.isLetter {
             onFeedback?(.keyTap)
             appendLetter(text, input: .letter(text.lowercased().first ?? c), isAlternate: true)
@@ -294,9 +309,16 @@ public final class TypingEngine {
         onFeedback?(.keyTap)
         defer { publish() }
         guard text.count == 1, let c = text.first else {
+            fullStop = nil
             insertLiteralText(text)
             return
         }
+        // After "word." (backspace took the automatic space away), digits and symbols carry on
+        // the address. Punctuation and closing brackets don't.
+        if word == nil, !Self.punctuationCycle.contains(text), !Self.closingCharacters.contains(c) {
+            continueAddress()
+        }
+        fullStop = nil
         if Self.punctuationCycle.contains(text) {
             insertPunctuation(text)
         } else if c == "@" || c == "/" {
@@ -321,6 +343,7 @@ public final class TypingEngine {
     /// Types an emoji, accepting the word in progress first.
     public func insertEmoji(_ emoji: String) {
         lastSpaceTap = nil
+        fullStop = nil
         onFeedback?(.keyTap)
         if word != nil { commitWord(trailingSpace: true) }
         live = nil
@@ -336,6 +359,7 @@ public final class TypingEngine {
     public func insertQuickInsert(_ text: String) {
         guard !text.isEmpty else { return }
         lastSpaceTap = nil
+        fullStop = nil
         onFeedback?(.gesture)
         if word != nil { commitWord(trailingSpace: true) }
         live = nil
@@ -348,6 +372,8 @@ public final class TypingEngine {
 
     public func space() {
         let now = clock()
+        let previousWord = live
+        fullStop = nil
         onFeedback?(.keyTap)
         defer { publish() }
         if page != .letters { page = .letters }
@@ -367,6 +393,9 @@ public final class TypingEngine {
                 livePunctuation = LivePunctuation(mark: ".")
                 autoSpace = true
                 lastSpaceTap = nil
+                if settings.spaceAfterFullStop, let previousWord, contextEnds(with: previousWord.committed + ". ") {
+                    fullStop = FullStop(word: previousWord.word, committed: previousWord.committed)
+                }
                 afterEdit()
                 return
             }
@@ -381,6 +410,7 @@ public final class TypingEngine {
 
     public func returnKey() {
         lastSpaceTap = nil
+        fullStop = nil
         onFeedback?(.keyTap)
         if word != nil { commitWord(trailingSpace: false) }
         live = nil
@@ -397,6 +427,9 @@ public final class TypingEngine {
         lastSpaceTap = nil
         onFeedback?(.delete)
         defer { publish() }
+        let stop = fullStop
+        fullStop = nil
+        if word == nil, let stop, backspaceAfterFullStop(stop) { return }
         if var w = word {
             if let raw = w.raw {
                 guard !raw.isEmpty else { word = nil; return }
@@ -439,6 +472,58 @@ public final class TypingEngine {
         afterEdit()
     }
 
+    /// Backspace straight after an automatic ". " takes away only the space, so the full stop
+    /// stays and an address can be typed on ("google." then "com"). A second backspace takes the
+    /// full stop away and picks the word up again, as deleting the space after a word does.
+    /// Returns false if the text no longer matches, for the usual backspace to handle.
+    private func backspaceAfterFullStop(_ stop: FullStop) -> Bool {
+        if !stop.spaceRemoved, livePunctuation?.mark == ".", contextEnds(with: stop.committed + ". ") {
+            document?.deleteBackward()
+            live = nil
+            livePunctuation = nil
+            autoSpace = false
+            var kept = stop
+            kept.spaceRemoved = true
+            fullStop = kept
+            afterEdit()
+            return true
+        }
+        if stop.spaceRemoved, contextEnds(with: stop.committed + ".") {
+            document?.deleteBackward()
+            live = nil
+            livePunctuation = nil
+            autoSpace = false
+            word = reactivated(LiveWord(word: stop.word, committed: stop.committed))
+            if word != nil { refreshSuggestions() }
+            afterEdit()
+            return true
+        }
+        return false
+    }
+
+    /// Letters or symbols typed straight after "word." (backspace took the automatic space
+    /// away): the word and its full stop become the start of an address, put back as typed (an
+    /// address is never autocorrected) and no longer counted as a use of the word.
+    private func continueAddress() {
+        guard let stop = fullStop, stop.spaceRemoved, word == nil else { return }
+        fullStop = nil
+        guard contextEnds(with: stop.committed + ".") else { return }
+        var w = stop.word
+        let typed = w.literal + "."
+        guard replaceBeforeCursor(stop.committed + ".", with: typed) else { return }
+        if let used = w.recordedUse { undoUses(used) }
+        w.recordedUse = nil
+        w.raw = typed
+        w.documentText = typed
+        w.suggestions = [typed]
+        w.bases = [nil]
+        w.selected = 0
+        live = nil
+        livePunctuation = nil
+        autoSpace = false
+        word = w
+    }
+
     public func shiftTapped() {
         let now = clock()
         lastSpaceTap = nil
@@ -459,6 +544,7 @@ public final class TypingEngine {
 
     public func swipe(_ direction: SwipeDirection) {
         lastSpaceTap = nil
+        fullStop = nil
         onFeedback?(.gesture)
         switch direction {
         case .right: acceptWord()
@@ -472,6 +558,7 @@ public final class TypingEngine {
     /// Picks a suggestion by tapping it in the suggestion bar.
     public func selectSuggestion(at index: Int) {
         lastSpaceTap = nil
+        fullStop = nil
         onFeedback?(.keyTap)
         defer { publish() }
         if var w = word, !w.isRaw, w.suggestions.indices.contains(index) {
@@ -494,6 +581,7 @@ public final class TypingEngine {
         guard shown.indices.contains(index),
               let prediction = currentPredictions().first(where: { $0.shown == shown[index] }) else { return }
         lastSpaceTap = nil
+        fullStop = nil
         onFeedback?(.keyTap)
         defer { publish() }
         if var w = word {
@@ -579,7 +667,7 @@ public final class TypingEngine {
     /// the word in progress if the text no longer matches what the engine last did.
     public func documentDidChange() {
         guard let document else { return }
-        let hasState = word != nil || live != nil || livePunctuation != nil || autoSpace
+        let hasState = word != nil || live != nil || livePunctuation != nil || autoSpace || fullStop != nil
         if hasState {
             var consistent = true
             if let selected = document.selectedText, !selected.isEmpty { consistent = false }
@@ -606,6 +694,7 @@ public final class TypingEngine {
         word = nil
         live = nil
         livePunctuation = nil
+        fullStop = nil
         autoSpace = false
     }
 
@@ -621,6 +710,8 @@ public final class TypingEngine {
             shiftIsAuto = false
         }
 
+        if word == nil { continueAddress() }
+        fullStop = nil
         if word == nil { word = startWord() }
         guard var w = word else { return }
         if w.isRaw || !w.suffix.isEmpty {
@@ -703,6 +794,18 @@ public final class TypingEngine {
         if var w = word {
             if w.isRaw || !w.suffix.isEmpty && !(mark == "." && w.suffix.allSatisfy { $0 == "." }) {
                 appendRaw(mark)
+            } else if mark == ".", fullStopEndsWord(w) {
+                // A sentence ends here: accept the word and add the space now. Backspace takes the
+                // space away again if this is really an address.
+                commitWord(trailingSpace: false)
+                let committed = lastCommitted
+                document?.insertText(". ")
+                live = nil
+                livePunctuation = LivePunctuation(mark: ".")
+                autoSpace = true
+                if let committed, contextEnds(with: committed.committed + ". ") {
+                    fullStop = FullStop(word: committed.word, committed: committed.committed)
+                }
             } else if mark == "." || mark == ":" {
                 // Inside a token: keep it as typed for now; it may be an address.
                 ensureDocumentShowsLiteral()
@@ -724,11 +827,15 @@ public final class TypingEngine {
             return
         }
         if autoSpace, contextEnds(with: " ") {
+            let previous = live
             document?.deleteBackward()
             document?.insertText(mark + " ")
             live = nil
             livePunctuation = LivePunctuation(mark: mark)
             autoSpace = true
+            if mark == ".", settings.spaceAfterFullStop, let previous, contextEnds(with: previous.committed + ". ") {
+                fullStop = FullStop(word: previous.word, committed: previous.committed)
+            }
             afterEdit()
             return
         }
@@ -744,6 +851,17 @@ public final class TypingEngine {
             insertPlain(mark)
         }
         afterEdit()
+    }
+
+    /// A full stop typed straight after a word ends the sentence (with a space) rather than
+    /// staying inside the token, unless that is turned off or the token already looks like an
+    /// address ("www." included). Literal fields never get here.
+    private func fullStopEndsWord(_ w: ActiveWord) -> Bool {
+        settings.spaceAfterFullStop
+            && !w.isRaw
+            && w.suffix.isEmpty
+            && w.parts.contains { $0.input != nil }
+            && !looksLikeAddress(w.attachedPrefix + w.literal + ".")
     }
 
     private func insertClosing(_ text: String) {
@@ -786,7 +904,7 @@ public final class TypingEngine {
                 for _ in 0..<w.documentText.count { document?.deleteBackward() }
                 // A committed word picked up again (by deleting its space) and now deleted isn't
                 // learned either.
-                if let used = w.recordedUse { resources.userDictionary(for: language)?.undoUse(used) }
+                if let used = w.recordedUse { undoUses(used) }
             }
             word = nil
             autoSpace = false
@@ -794,8 +912,16 @@ public final class TypingEngine {
         }
         // Deleting the word just committed takes back its use, so a wrong correction swiped
         // away isn't learned (and made more likely next time).
-        if let current = live, contextEnds(with: current.committed + " "), let used = current.word.recordedUse {
-            resources.userDictionary(for: language)?.undoUse(used)
+        if let current = live, contextEnds(with: current.committed + " ") {
+            if let used = current.word.recordedUse { undoUses(used) }
+            if current.committed.contains(" ") {
+                // Two words split from one run of taps go together, as they were typed.
+                for _ in 0..<(current.committed.count + 1) { document?.deleteBackward() }
+                live = nil
+                livePunctuation = nil
+                autoSpace = false
+                return
+            }
         }
         live = nil
         livePunctuation = nil
@@ -942,6 +1068,7 @@ public final class TypingEngine {
 
     /// Puts the selected suggestion into the text and ends the word.
     private func commitWord(trailingSpace: Bool) {
+        lastCommitted = nil
         guard var w = word else { return }
         word = nil
         let final = w.selectedText
@@ -963,6 +1090,7 @@ public final class TypingEngine {
         livePunctuation = nil
         w.recordedUse = learn(w)
         live = (trailingSpace && !w.isRaw) ? LiveWord(word: w, committed: final) : nil
+        lastCommitted = w.isRaw ? nil : LiveWord(word: w, committed: final)
     }
 
     /// Records a use of the committed word and returns the form recorded, or nil if nothing was.
@@ -973,11 +1101,14 @@ public final class TypingEngine {
         let base = learnedForm(of: w)
         if let previous = w.recordedUse {
             if previous == base { return previous }
-            userDictionary.undoUse(previous)
+            undoUses(previous)
         }
         guard let base else { return nil }
-        userDictionary.recordUse(base)
-        usesSinceSave += 1
+        // Two words split from one run of taps are counted as two uses, one of each word.
+        for part in base.split(separator: " ") {
+            userDictionary.recordUse(String(part))
+            usesSinceSave += 1
+        }
         if usesSinceSave >= Self.usesPerSave {
             userDictionary.save()
             usesSinceSave = 0
@@ -995,11 +1126,26 @@ public final class TypingEngine {
         } else {
             base = learnableForm(of: w)
         }
-        return KeyForm.make(base, language: language) != nil ? base : nil
+        let parts = base.split(separator: " ")
+        return !parts.isEmpty && parts.allSatisfy({ KeyForm.make(String($0), language: language) != nil }) ? base : nil
+    }
+
+    /// Takes back a use recorded by `learn` (both words of a split).
+    private func undoUses(_ form: String) {
+        guard let userDictionary = resources.userDictionary(for: language) else { return }
+        for part in form.split(separator: " ") { userDictionary.undoUse(String(part)) }
     }
 
     /// Turns a committed word back into a word in progress (after its space is deleted).
     private func reactivated(_ current: LiveWord) -> ActiveWord? {
+        if let space = current.committed.lastIndex(of: " ") {
+            // Two words split from one run of taps: only the second is picked up again. The first
+            // stays in the text and stays counted; the second's use moves to the word picked up.
+            let second = String(current.committed[current.committed.index(after: space)...])
+            var single = ActiveWord()
+            single.recordedUse = current.word.recordedUse?.split(separator: " ").last.map(String.init)
+            return reactivated(LiveWord(word: single, committed: second))
+        }
         var w = current.word
         w.documentText = current.committed
         if current.committed == w.literal {
@@ -1057,7 +1203,12 @@ public final class TypingEngine {
             if let userDictionary = resources.userDictionary(for: language) {
                 decoder.applyUserDictionary(userDictionary.snapshot)
             }
-            let candidates = decoder.decode(inputs, keyFrames: letterFrames, maxResults: Self.maxSuggestions, contextScore: contextScorer(for: w))
+            let context = contextScorer(for: w)
+            var candidates = decoder.decode(inputs, keyFrames: letterFrames, maxResults: Self.maxSuggestions, contextScore: context)
+            if let split = splitCandidate(for: w, inputs: inputs, best: candidates.first, decoder: decoder, context: context) {
+                // Ranked with the single words by score, so it is chosen only when it beats them all.
+                candidates.insert(split, at: candidates.firstIndex { $0.score < split.score } ?? candidates.count)
+            }
             let letterParts = w.parts.filter { $0.input != nil }
             let allCaps = letterParts.count >= 2 && letterParts.allSatisfy { $0.text != $0.text.lowercased() }
             let firstCap = letterParts.first.map { $0.text != $0.text.lowercased() } ?? false
@@ -1090,6 +1241,36 @@ public final class TypingEngine {
         word = w
     }
 
+    /// The taps read as two words with the space between them forgotten ("thisis" → "this is"),
+    /// if that scores nearly as well as the best single word (`splitShowMargin`) or better.
+    ///
+    /// Never for a word the taps spell exactly (so "notebook", "into" and "cannot" stay), a word
+    /// the user added, hyphens or apostrophes typed, or wherever autocorrect doesn't apply
+    /// (autocorrect off, address and other literal fields, raw tokens, long-press letters).
+    private func splitCandidate(for w: ActiveWord, inputs: [DecoderInput], best: DecoderCandidate?, decoder: SpatialDecoder, context: ((String) -> Double?)?) -> DecoderCandidate? {
+        guard inputs.count >= 3, w.parts.allSatisfy({ $0.input != nil }), autocorrectApplies(to: w) else { return nil }
+        if let best, best.isExactMatch { return nil }
+        let user = resources.userDictionary(for: language)
+        if let user, user.isAdded(learnableForm(of: w)) || (best.map { user.isAdded($0.word) } ?? false) { return nil }
+        let pair = pairScorer()
+        let ceiling = (context == nil ? 0 : Self.maxContextBonus) + (pair == nil ? 0 : Self.maxContextBonus)
+        let mustBeat = best.map { $0.score - Self.splitShowMargin } ?? -.infinity
+        return decoder.bestSplit(inputs, keyFrames: letterFrames, mustBeat: mustBeat, contextScore: context, pairScore: pair, contextCeiling: ceiling)
+    }
+
+    /// A split scoring within this of the best single word is offered below it.
+    nonisolated static let splitShowMargin = 3.0
+
+    /// The word-pair nudge for the second word of a split after the first.
+    private func pairScorer() -> ((String, String) -> Double?)? {
+        guard let model = nextWordModel(for: language) else { return nil }
+        return { first, second in
+            guard let p = model.score(of: second, after: first.lowercased()), p > 0 else { return nil }
+            let bonus = Self.contextWeight * log(p / Self.contextBaseline)
+            return bonus > 0 ? min(bonus, Self.maxContextBonus) : nil
+        }
+    }
+
     /// A nudge for words that often follow the previous word, from the word-pair data: none
     /// for pairs it doesn't know, up to `maxContextBonus` (natural-log units) for very likely ones.
     private func contextScorer(for w: ActiveWord) -> ((String) -> Double?)? {
@@ -1104,9 +1285,9 @@ public final class TypingEngine {
     }
 
     /// Pairs likelier than this get a bonus; the bonus grows with the log of how much likelier.
-    static let contextBaseline = 0.01
-    static let contextWeight = 0.6
-    static let maxContextBonus = 2.5
+    nonisolated static let contextBaseline = 0.01
+    nonisolated static let contextWeight = 0.6
+    nonisolated static let maxContextBonus = 2.5
 
     private func autocorrectApplies(to w: ActiveWord) -> Bool {
         settings.autocorrect
@@ -1143,6 +1324,7 @@ public final class TypingEngine {
         if let live { return live.committed + " " }
         if let livePunctuation { return livePunctuation.mark + " " }
         if autoSpace { return " " }
+        if let fullStop, fullStop.spaceRemoved { return fullStop.committed + "." }
         return nil
     }
 

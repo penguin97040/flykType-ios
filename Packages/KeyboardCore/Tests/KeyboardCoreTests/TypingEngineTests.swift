@@ -481,7 +481,7 @@ import Testing
     }
 
     @Test func fullStopStraightAfterAWordAlsoWorks() {
-        let h = EngineHarness(text: "I typed a ")
+        let h = EngineHarness(text: "I typed a ", settings: .noSpaceAfterFullStop)
         h.type("wprd.")
         #expect(h.text == "I typed a wprd.")
         h.engine.space()
@@ -576,6 +576,165 @@ import Testing
 }
 
 @MainActor
+@Suite struct TypingEngineFullStopTests {
+    @Test func fullStopAfterAWordEndsTheSentenceWithASpace() {
+        let h = EngineHarness(text: "I typed a ")
+        h.type("wprd.")
+        #expect(h.text == "I typed a word. ")
+        #expect(h.engine.shift == .on)
+        #expect(h.state.suggestionKind == .punctuation)
+        h.type("next ", matchCase: false)
+        #expect(h.text == "I typed a word. Next ")
+    }
+
+    @Test func backspaceTakesAwayOnlyTheSpace() throws {
+        let h = EngineHarness(text: "see ")
+        h.type("hrllo.")
+        #expect(h.text == "see hello. ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        #expect(user.info(for: "hello")?.uses == 1)
+        h.engine.backspace()
+        #expect(h.text == "see hello.")
+        // The automatic capital for the next sentence goes with the space.
+        #expect(h.engine.shift == .off)
+        #expect(h.state.suggestionKind == SuggestionKind.none)
+        // A second backspace takes the full stop and picks the word up again.
+        h.engine.backspace()
+        #expect(h.text == "see hello")
+        #expect(h.state.suggestionKind == .word)
+        h.engine.space()
+        #expect(h.text == "see hello ")
+        #expect(user.info(for: "hello")?.uses == 1)
+    }
+
+    @Test func lettersAfterTheFullStopMakeAnAddress() throws {
+        let h = EngineHarness(text: "go to ")
+        h.type("google.")
+        #expect(h.text.hasSuffix(". "))
+        h.engine.backspace()
+        h.engine.documentDidChange()
+        h.type("com", matchCase: false)
+        #expect(h.text == "go to google.com")
+        #expect(h.state.suggestions == ["google.com"])
+        h.engine.space()
+        #expect(h.text == "go to google.com ")
+        // The token is an address, typed as is, so nothing in it is learned.
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        #expect(user.items().isEmpty)
+    }
+
+    @Test func anAutocorrectedWordGoesBackToItsLettersInAnAddress() throws {
+        let h = EngineHarness(text: "see ")
+        h.type("hrllo.")
+        #expect(h.text == "see hello. ")
+        h.engine.backspace()
+        h.type("co.nz ")
+        #expect(h.text == "see hrllo.co.nz ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        #expect(user.info(for: "hello") == nil)
+    }
+
+    @Test func anAddressAtTheStartLosesItsAutomaticCapital() {
+        let h = EngineHarness()
+        h.type("google.", matchCase: false)
+        #expect(h.text.hasPrefix("G"))
+        h.engine.backspace()
+        h.type("com/", matchCase: false)
+        #expect(h.text == "google.com/")
+    }
+
+    @Test func digitsAndSymbolsAlsoCarryOnTheAddress() {
+        let h = EngineHarness(text: "see ")
+        h.type("hrllo.")
+        h.engine.backspace()
+        h.type("2")
+        #expect(h.text == "see hrllo.2")
+    }
+
+    @Test func abbreviationsCanBeTypedTheSameWay() {
+        let h = EngineHarness(text: "see ")
+        h.type("e.")
+        h.engine.backspace()
+        h.type("g.")
+        #expect(h.text == "see e.g.")
+        h.engine.space()
+        #expect(h.text == "see e.g. ")
+    }
+
+    @Test func numbersAndAddressesKeepTheirFullStop() {
+        let h = EngineHarness(text: "pi is ")
+        h.type("3.14 ")
+        #expect(h.text == "pi is 3.14 ")
+        h.type("www.")
+        #expect(h.text == "pi is 3.14 www.")
+        h.type("rnz.co.nz ")
+        #expect(h.text == "pi is 3.14 www.rnz.co.nz ")
+        h.type("me@hello.nz ")
+        #expect(h.text == "pi is 3.14 www.rnz.co.nz me@hello.nz ")
+    }
+
+    @Test func colonStaysInsideTheWord() {
+        let h = EngineHarness(text: "time ")
+        h.type("wprd:")
+        #expect(h.text == "time wprd:")
+    }
+
+    @Test func fullStopAfterAnAcceptedWordAlsoKeepsItsFullStopOnBackspace() {
+        let h = EngineHarness(text: "go to ")
+        h.type("hello ")
+        h.engine.insertCharacter(".")
+        #expect(h.text == "go to hello. ")
+        h.engine.backspace()
+        h.type("com ")
+        #expect(h.text == "go to hello.com ")
+    }
+
+    @Test func doubleSpaceFullStopThenBackspace() {
+        let h = EngineHarness(text: "go to ")
+        h.type("hello")
+        h.clock.step = 0.1
+        h.engine.space()
+        h.engine.space()
+        h.clock.step = 1
+        #expect(h.text == "go to hello. ")
+        h.engine.backspace()
+        #expect(h.text == "go to hello.")
+        h.type("com ")
+        #expect(h.text == "go to hello.com ")
+    }
+
+    @Test func swipeDownStillCyclesTheFullStop() {
+        let h = EngineHarness(text: "so ")
+        h.type("hello.")
+        #expect(h.text == "so hello. ")
+        h.engine.swipe(.down)
+        #expect(h.text == "so hello, ")
+        // No longer a full stop: backspace is the usual one.
+        h.engine.backspace()
+        #expect(h.text == "so hello,")
+    }
+
+    @Test func anythingElseAfterTheFullStopIsTypedAsUsual() {
+        let h = EngineHarness(text: "so ")
+        h.type("hello.")
+        h.engine.backspace()
+        h.engine.space()
+        #expect(h.text == "so hello. ")
+        h.type("next ", matchCase: false)
+        #expect(h.text == "so hello. Next ")
+    }
+
+    @Test func literalFieldsAndTheSettingOffKeepTheFullStopInTheWord() {
+        let url = EngineHarness(text: "", traits: TextFieldTraits(keyboardType: .url, autocapitalisation: .none))
+        url.type("hello.")
+        #expect(url.text == "hello.")
+        let off = EngineHarness(text: "so ", settings: .noSpaceAfterFullStop)
+        off.type("hello.")
+        #expect(off.text == "so hello.")
+    }
+}
+
+@MainActor
 @Suite struct TypingEngineAddressTests {
     nonisolated static let addresses = ["google.co.nz", "example@test.co.nz", "https://nzherald.co.nz/", "www.rnz.co.nz", "kia.ora@whanau.nz"]
 
@@ -587,24 +746,30 @@ import Testing
         ("autocorrect off", TextFieldTraits(autocorrection: .no)),
     ]
 
+    /// Without a space after a full stop, addresses are typed straight through. With it (the
+    /// default), the user takes the automatic space away with backspace where it appears.
     @Test(arguments: addresses)
     func addressesAreTypedExactlyMidSentence(_ address: String) {
         for (name, traits) in Self.fields {
-            let h = EngineHarness(text: "see ", traits: traits)
-            h.type(address)
-            #expect(h.text == "see " + address, "\(name) field")
-            h.engine.space()
-            #expect(h.text == "see \(address) ", "\(name) field")
+            for settings in [KeyboardSettings.noSpaceAfterFullStop, KeyboardSettings()] {
+                let h = EngineHarness(text: "see ", traits: traits, settings: settings)
+                h.typeAddress(address)
+                #expect(h.text == "see " + address, "\(name) field, space after full stop \(settings.spaceAfterFullStop)")
+                h.engine.space()
+                #expect(h.text == "see \(address) ", "\(name) field, space after full stop \(settings.spaceAfterFullStop)")
+            }
         }
     }
 
     @Test(arguments: addresses)
     func addressesAreTypedExactlyAtTheStart(_ address: String) {
         for (name, traits) in Self.fields {
-            let h = EngineHarness(traits: traits)
-            // The user doesn't fight the automatic capital; an address loses it by itself.
-            h.type(address, matchCase: false)
-            #expect(h.text == address, "\(name) field")
+            for settings in [KeyboardSettings.noSpaceAfterFullStop, KeyboardSettings()] {
+                let h = EngineHarness(traits: traits, settings: settings)
+                // The user doesn't fight the automatic capital; an address loses it by itself.
+                h.typeAddress(address, matchCase: false)
+                #expect(h.text == address, "\(name) field, space after full stop \(settings.spaceAfterFullStop)")
+            }
         }
     }
 

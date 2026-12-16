@@ -326,6 +326,122 @@ import Testing
         }
     }
 
+    // MARK: Two words run together
+
+    /// The word-pair nudge the typing engine gives the second word of a split.
+    static func pairScorer(_ model: BigramModel?) -> ((String, String) -> Double?)? {
+        guard let model else { return nil }
+        return { first, second in
+            guard let p = model.score(of: second, after: first.lowercased()), p > 0 else { return nil }
+            let bonus = TypingEngine.contextWeight * log(p / TypingEngine.contextBaseline)
+            return bonus > 0 ? min(bonus, TypingEngine.maxContextBonus) : nil
+        }
+    }
+
+    /// The best reading of the taps as the typing engine ranks it: a single word, or two words
+    /// run together when that scores better and the taps don't spell a word exactly.
+    static func bestWithSplits(_ decoder: SpatialDecoder, _ points: [CGPoint], frames: [KeyFrame], pair: ((String, String) -> Double?)?) -> String? {
+        let inputs = points.map(DecoderInput.point)
+        let single = decoder.decode(inputs, keyFrames: frames)
+        if let first = single.first, first.isExactMatch { return first.word }
+        let mustBeat = single.first?.score ?? -.infinity
+        let split = decoder.bestSplit(inputs, keyFrames: frames, mustBeat: mustBeat, pairScore: pair, contextCeiling: pair == nil ? 0 : TypingEngine.maxContextBonus)
+        return split?.word ?? single.first?.word
+    }
+
+    /// Words in the real dictionary made of two other common words ("into", "notebook").
+    static func compounds(_ dictionary: WordDictionary, language: KeyboardLanguage, minimumFrequency: UInt8) -> [String] {
+        var result: [String] = []
+        for length in 4...12 {
+            for entry in dictionary.entries(withKeyLength: length) where entry.flags.isEmpty && entry.display == entry.keyForm && entry.frequency >= minimumFrequency {
+                let letters = Array(entry.keyForm)
+                let isCompound = (1..<letters.count).contains { i in
+                    let parts = [String(letters[..<i]), String(letters[i...])]
+                    return parts.allSatisfy { part in
+                        let common: UInt8 = part.count == 1 ? 200 : 100
+                        return dictionary.entries(forKeyForm: part).contains { $0.flags.isEmpty && $0.frequency >= common }
+                    }
+                }
+                if isCompound { result.append(entry.display) }
+            }
+        }
+        return result
+    }
+
+    /// Run-together pairs from the everyday messages are split, and single words (including
+    /// every common compound such as "into" or "notebook") are not, with the real dictionary
+    /// and word pairs. Thorough in a release build, sampled in a debug one.
+    @Test(.enabled(if: hasRealDictionary)) func runTogetherWordsWithTheRealDictionary() throws {
+        let dictionary = try #require(Self.realDictionary)
+        let decoder = SpatialDecoder(dictionary: dictionary, language: .enNZ)
+        let pair = Self.pairScorer(try? BigramModel(contentsOf: Self.repositoryRoot.appendingPathComponent("Assets/Bigrams/en-NZ.fkb")))
+        // Debug builds decode far more slowly, so they take a small sample.
+        #if DEBUG
+        let step = 16
+        let singleStep = 200
+        let floors = (pairs: 0.75, slipped: 0.6)
+        let compoundFrequency: UInt8 = 150
+        #else
+        let step = 1
+        let singleStep = 1
+        let floors = (pairs: 0.85, slipped: 0.75)
+        let compoundFrequency: UInt8 = 90
+        #endif
+        var random = SeededRandom(seed: 7)
+        let pairs: [(String, String)] = Self.messages.flatMap { message -> [(String, String)] in
+            let words = message.split(separator: " ").map(String.init)
+            return (1..<words.count).map { (words[$0 - 1], words[$0]) }
+        }.filter { !$0.0.contains("'") && !$0.1.contains("'") && $0.0 == $0.0.lowercased() }
+
+        var split = Report()
+        for noise in [nil, (0.35, 0.3), (0.45, 0.35)] as [(Double, Double)?] {
+            for (first, second) in Self.every(step, pairs) {
+                let points = Self.taps(for: first + second, noise: noise.map { (x: $0.0, y: $0.1) }, random: &random)
+                let best = Self.bestWithSplits(decoder, points, frames: Self.frames, pair: pair)
+                split.record("\(first) \(second)", typed: Self.typedLetters(points), result: best.map { [$0.lowercased()] } ?? [])
+            }
+        }
+        var splitWithSlip = Report()
+        for (first, second) in Self.every(step, pairs) where first.count >= 3 {
+            let points = Self.taps(for: first, noise: (0.3, 0.25), slip: .swapLetters, random: &random) + Self.taps(for: second, noise: (0.3, 0.25), random: &random)
+            let best = Self.bestWithSplits(decoder, points, frames: Self.frames, pair: pair)
+            splitWithSlip.record("\(first) \(second)", typed: Self.typedLetters(points), result: best.map { [$0.lowercased()] } ?? [])
+        }
+
+        // Single words: how many come out as two.
+        let compounds = Self.compounds(dictionary, language: .enNZ, minimumFrequency: compoundFrequency)
+        let singles = Self.unique(Self.everydayWords + Self.messageWords + Self.spreadWords(dictionary) + Self.rankedPlainWords(dictionary, from: 2000, to: 30000, step: 70))
+        let slipWords = Self.everydayWords.filter { Self.keyLetters($0).count >= 4 }
+        var wrongSplits: [String] = []
+        var singleTrials = 0
+        func checkSingles(_ words: [String], noise: (x: Double, y: Double)?, slip: Slip = .none) {
+            for word in Self.every(singleStep, words) {
+                let points = Self.taps(for: word, noise: noise, slip: slip, random: &random)
+                singleTrials += 1
+                if let best = Self.bestWithSplits(decoder, points, frames: Self.frames, pair: pair), best.contains(" ") {
+                    wrongSplits.append("\(word) typed \(Self.typedLetters(points)) → \(best)")
+                }
+            }
+        }
+        checkSingles(compounds, noise: nil)
+        checkSingles(compounds, noise: (0.35, 0.3))
+        checkSingles(singles, noise: nil)
+        checkSingles(singles, noise: (0.4, 0.3))
+        checkSingles(slipWords, noise: (0.3, 0.25), slip: .dropLetter)
+        checkSingles(slipWords, noise: (0.3, 0.25), slip: .extraTap)
+
+        Self.describe("Two words run together (real en-NZ)", split)
+        Self.describe("Two words run together, letters swapped in the first (real en-NZ)", splitWithSlip)
+        print("Single words split in two (real en-NZ): \(wrongSplits.count) of \(singleTrials) (\(compounds.count) compounds)")
+        for line in wrongSplits.prefix(Self.verbose ? wrongSplits.count : 12) { print("   \(line)") }
+
+        // Floors a little below what this scored when they were set (15/12/2026, release build:
+        // 0.901, 0.861, and 3 wrong splits of 12,330, each after a slip: "mybe" → "my be").
+        #expect(split.rate1 >= floors.pairs, "run-together pairs: \(split.rate1)")
+        #expect(splitWithSlip.rate1 >= floors.slipped, "run-together pairs with a slip: \(splitWithSlip.rate1)")
+        #expect(Double(wrongSplits.count) <= Double(singleTrials) * 0.002 + 1, "\(wrongSplits.count) single words split")
+    }
+
     /// Prints decode times with the real dictionaries, typing each word one tap at a time as the
     /// keyboard does. Only debug builds are checked against a limit, a loose one; the figures
     /// that matter come from a release build.
@@ -352,15 +468,53 @@ import Testing
                 }
                 for prefixLength in 1...points.count {
                     let inputs = points.prefix(prefixLength).map(DecoderInput.point)
-                    let t0 = DispatchTime.now().uptimeNanoseconds
-                    _ = decoder.decode(inputs, keyFrames: frames)
-                    let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000
+                    // Best of three, so other tests running alongside don't count.
+                    var ms = Double.infinity
+                    for _ in 0..<3 {
+                        let t0 = DispatchTime.now().uptimeNanoseconds
+                        _ = decoder.decode(inputs, keyFrames: frames)
+                        ms = min(ms, Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
+                    }
                     total += ms
                     worst = max(worst, ms)
                     count += 1
                 }
             }
             print("Real \(language.rawValue) (\(dictionary.wordCount) entries): set-up \(String(format: "%.0f", setUp * 1000)) ms, average decode \(String(format: "%.2f", total / Double(count))) ms, worst \(String(format: "%.2f", worst)) ms over \(count) decodes")
+
+            // Words run together, as the typing engine decodes them on each tap: the single word,
+            // then a split when the taps don't spell a word exactly.
+            let runs: [KeyboardLanguage: [String]] = [
+                .enNZ: ["thisisgreat", "helloworldagain", "seeyoutomorrow", "thanksheapsmate", "wherearewegoing", "cantwaittosee"],
+                .ruRU: ["приветмир", "спасибобольшое", "доброеутро", "чтотыделаешь", "пожалуйстапозвони"],
+            ]
+            var splitTotal = 0.0
+            var splitWorst = 0.0
+            var splitCount = 0
+            for run in runs[language] ?? [] {
+                let points: [CGPoint] = run.map { c in
+                    let key = frames.first { if case .character(let s) = $0.key.kind { s == String(c) } else { false } }!
+                    return CGPoint(x: key.centre.x + random.gaussian(sigma: Double(key.frame.width) * 0.35), y: key.centre.y + random.gaussian(sigma: Double(key.frame.height) * 0.3))
+                }
+                for prefixLength in 1...points.count {
+                    let inputs = points.prefix(prefixLength).map(DecoderInput.point)
+                    // Best of three, so other tests running alongside don't count.
+                    var ms = Double.infinity
+                    for _ in 0..<3 {
+                        let t0 = DispatchTime.now().uptimeNanoseconds
+                        let single = decoder.decode(inputs, keyFrames: frames)
+                        if let best = single.first, !best.isExactMatch {
+                            _ = decoder.bestSplit(inputs, keyFrames: frames, mustBeat: best.score - TypingEngine.splitShowMargin, contextCeiling: 2 * TypingEngine.maxContextBonus)
+                        }
+                        ms = min(ms, Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
+                    }
+                    splitTotal += ms
+                    splitWorst = max(splitWorst, ms)
+                    splitCount += 1
+                }
+            }
+            print("Real \(language.rawValue) with splits: average decode \(String(format: "%.2f", splitTotal / Double(max(splitCount, 1)))) ms, worst \(String(format: "%.2f", splitWorst)) ms over \(splitCount) decodes of up to 17 taps")
+            worst = max(worst, splitWorst)
             #if DEBUG
             #expect(worst < 1000, "\(language.rawValue): worst decode \(worst) ms (debug build)")
             #else

@@ -17,6 +17,12 @@ public struct DecoderCandidate: Hashable, Sendable {
     public var isUserWord: Bool
     /// The word's letters are exactly the nearest keys to the taps.
     public var isExactMatch: Bool
+
+    /// Two words typed without the space between them ("this is" for "thisis"). Words never
+    /// contain spaces, so a space always marks a split.
+    public var isSplit: Bool { word.contains(" ") }
+    /// The words of a split, or the word itself.
+    public var words: [String] { word.split(separator: " ").map(String.init) }
 }
 
 /// Tuning values for the spatial decoder.
@@ -52,6 +58,17 @@ public struct DecoderTuning: Hashable, Sendable {
     /// the user hasn't used or added. "I" and its contractions, and New Zealand words such as
     /// "Māori", are exempt.
     public var capitalisedPenalty: Double = 1.0
+    /// Cost of reading the taps as two words run together instead of one. Two words are each
+    /// scored with their own frequency term, so this stands in for the second word's share of
+    /// the corpus (about 10 in these units) plus the odds against a forgotten space.
+    public var splitPenalty: Double = 14.0
+    /// Words in a split must be at least this common (frequency byte), so taps that fit no word
+    /// aren't explained by two rare ones.
+    public var splitMinimumFrequency: UInt8 = 100
+    /// One-letter words ("a", "I", "и", "в") in a split must be at least this common.
+    public var splitOneLetterFrequency: UInt8 = 200
+    /// Most candidates kept for each side of each split point.
+    public var splitCandidatesPerSide: Int = 3
 
     public init() {}
 }
@@ -322,25 +339,7 @@ public final class SpatialDecoder {
         guard n > 0, maxResults > 0 else { return [] }
         let model = keyModel(for: keyFrames)
         let a = alphabet.count
-        let floor = Float(tuning.floorPerTap)
-
-        // Per-tap log-likelihood for every key: L[t * a + k].
-        var table = [Float](repeating: floor, count: n * a)
-        for (t, input) in inputs.enumerated() {
-            switch input {
-            case .letter(let c):
-                if let k = KeyForm.keyLetter(for: c, language: language), let i = alphabetIndex[k] {
-                    table[t * a + Int(i)] = 0
-                }
-            case .point(let p):
-                for k in 0..<a {
-                    guard let centre = model.centres[k] else { continue }
-                    let dx = Double(p.x - centre.x) / model.sigmaX
-                    let dy = Double(p.y - centre.y) / model.sigmaY
-                    table[t * a + k] = max(floor, Float(-0.5 * (dx * dx + dy * dy)))
-                }
-            }
-        }
+        let table = tapTable(inputs, model: model)
         let nearest = nearestKeys(inputs, model: model)
 
         var top = TopK(capacity: contextScore == nil ? maxResults * 2 + 4 : maxResults * 4 + 12)
@@ -424,6 +423,158 @@ public final class SpatialDecoder {
             result = result.enumerated().sorted { $0.element.score != $1.element.score ? $0.element.score > $1.element.score : $0.offset < $1.offset }.map(\.element)
         }
         return Array(result.prefix(maxResults))
+    }
+
+    /// Per-tap log-likelihood for every key: `L[t * a + k]`, where `a` is the alphabet size.
+    func tapTable(_ inputs: [DecoderInput], model: KeyModel) -> [Float] {
+        let a = alphabet.count
+        let floor = Float(tuning.floorPerTap)
+        var table = [Float](repeating: floor, count: inputs.count * a)
+        for (t, input) in inputs.enumerated() {
+            switch input {
+            case .letter(let c):
+                if let k = KeyForm.keyLetter(for: c, language: language), let i = alphabetIndex[k] {
+                    table[t * a + Int(i)] = 0
+                }
+            case .point(let p):
+                for k in 0..<a {
+                    guard let centre = model.centres[k] else { continue }
+                    let dx = Double(p.x - centre.x) / model.sigmaX
+                    let dy = Double(p.y - centre.y) / model.sigmaY
+                    table[t * a + k] = max(floor, Float(-0.5 * (dx * dx + dy * dy)))
+                }
+            }
+        }
+        return table
+    }
+
+    // MARK: Two words run together
+
+    /// The best reading of the taps as two words typed without the space between them, if it
+    /// scores above `mustBeat`; nil otherwise.
+    ///
+    /// Each split point divides the taps in two, and each side is matched against words of
+    /// exactly its length (one pair of neighbouring letters may be swapped), as `decode` does.
+    /// Only words at least `splitMinimumFrequency` common take part, and names, acronyms,
+    /// offensive and blocked words never do. The pair scores the sum of both sides, one
+    /// `exactMatchBonus` if both are exact, the context scores and less `splitPenalty`, so it is
+    /// directly comparable with the scores `decode` gives for the same taps.
+    ///
+    /// - Parameters:
+    ///   - mustBeat: only a split scoring above this is returned. Pass the best single word's
+    ///     score less a margin; the higher it is, the less work is done.
+    ///   - contextScore: as for `decode`, applied to the first word.
+    ///   - pairScore: extra score for the second word after the first (both as stored).
+    ///   - contextCeiling: the most `contextScore` and `pairScore` can add together, used to
+    ///     rule out split points early. Pass 0 without them.
+    public func bestSplit(
+        _ inputs: [DecoderInput],
+        keyFrames: [KeyFrame],
+        mustBeat: Double,
+        contextScore: ((String) -> Double?)? = nil,
+        pairScore: ((String, String) -> Double?)? = nil,
+        contextCeiling: Double = 0
+    ) -> DecoderCandidate? {
+        let n = inputs.count
+        guard n >= 3 else { return nil }
+        let model = keyModel(for: keyFrames)
+        let a = alphabet.count
+        let table = tapTable(inputs, model: model)
+        let nearest = nearestKeys(inputs, model: model)
+
+        // The best any letter could score for each tap, summed from the end: no word can score
+        // more on those taps.
+        var bestFrom = [Float](repeating: 0, count: n + 1)
+        for t in stride(from: n - 1, through: 0, by: -1) {
+            var best = -Float.infinity
+            for k in 0..<a { best = max(best, table[t * a + k]) }
+            bestFrom[t] = bestFrom[t + 1] + best
+        }
+        // The most a word's frequency term can be: the commonest word, plus the largest boost
+        // for use (`useBoost`) and for being added.
+        let maxBase = Float(tuning.frequencyWeight) * 255 + 4.0 + 1.5
+        let bonus = Float(tuning.exactMatchBonus)
+        let needed = Float(mustBeat + tuning.splitPenalty - contextCeiling) - bonus
+
+        var best: DecoderCandidate?
+        var bestScore = Float(mustBeat)
+        table.withUnsafeBufferPointer { L in
+            keyIndices.withUnsafeBufferPointer { keys in
+                baseScores.withUnsafeBufferPointer { base in
+                    for k in 1..<n {
+                        let m = n - k
+                        // The right side can add at most this, so the left must make up the rest.
+                        let leftFloor = needed - (bestFrom[k] + maxBase)
+                        let left = scoreSegment(start: 0, length: k, floor: leftFloor, L: L, keys: keys, base: base, a: a, nearest: nearest)
+                        guard let topLeft = left.first else { continue }
+                        let rightFloor = needed - topLeft.score
+                        let right = scoreSegment(start: k, length: m, floor: rightFloor, L: L, keys: keys, base: base, a: a, nearest: nearest)
+                        guard !right.isEmpty else { continue }
+                        for l in left {
+                            let first = dictionary.display(at: l.entry)
+                            let firstContext = Float(contextScore?(first) ?? 0)
+                            for r in right {
+                                let second = dictionary.display(at: r.entry)
+                                var score = l.score + r.score - Float(tuning.splitPenalty) + firstContext
+                                if l.exact && r.exact { score += bonus }
+                                if let pair = pairScore?(first, second) { score += Float(pair) }
+                                guard score > bestScore else { continue }
+                                bestScore = score
+                                best = DecoderCandidate(
+                                    word: first + " " + second,
+                                    score: Double(score),
+                                    isUserWord: boostedEntries[l.entry] != nil && boostedEntries[r.entry] != nil,
+                                    isExactMatch: l.exact && r.exact
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    /// The best few common words for taps `start..<start + length`, scoring above `floor`
+    /// (spatial score plus frequency term, without the exact-match bonus), best first.
+    private func scoreSegment(
+        start t0: Int,
+        length m: Int,
+        floor: Float,
+        L: UnsafeBufferPointer<Float>,
+        keys: UnsafeBufferPointer<UInt8>,
+        base: UnsafeBufferPointer<Float>,
+        a: Int,
+        nearest: [UInt8]
+    ) -> [Scored] {
+        guard m >= 1, m < groupCount.count else { return [] }
+        let minimum = m == 1 ? max(tuning.splitMinimumFrequency, tuning.splitOneLetterFrequency) : tuning.splitMinimumFrequency
+        let segment = UnsafeBufferPointer(rebasing: L[(t0 * a)...])
+        let swap = Float(tuning.transpositionPenalty)
+        var top = TopK(capacity: max(1, tuning.splitCandidatesPerSide))
+        let first = groupFirst[m]
+        let block = blockStart[m]
+        for i in 0..<groupCount[m] {
+            let entry = first + i
+            // Entries of one length are stored most frequent first.
+            if dictionary.frequency(at: entry) < minimum { break }
+            let b = base[entry]
+            if b == -.infinity || capitalisedEntries[entry] { continue }
+            let threshold = max(floor, top.threshold) - b
+            let start = block + i * m
+            let s = m >= 2
+                ? Self.bestWithSwap(L: segment, keys: keys, start: start, n: m, a: a, penalty: swap, threshold: threshold)
+                : segment[Int(keys[start])]
+            guard s != -.infinity, s + b > max(floor, top.threshold) else { continue }
+            let flags = dictionary.flags(at: entry)
+            if flags.contains(.offensive) || blockedEntries.contains(entry) { continue }
+            var exact = true
+            for j in 0..<m where keys[start + j] != nearest[t0 + j] { exact = false; break }
+            top.insert(Scored(score: s + b, entry: entry, userWord: nil, exact: exact))
+        }
+        // Forms that differ only in capitals are one word to the user; keep the best.
+        var seen = Set<String>()
+        return top.sorted().filter { seen.insert(dictionary.display(at: $0.entry).lowercased()).inserted }
     }
 
     private func scoreGroup(

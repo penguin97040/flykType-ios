@@ -1,0 +1,255 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import KeyboardCore
+
+/// Two words typed without the space between them ("thisis" → "this is").
+@Suite struct SplitDecoderTests {
+    static func best(_ decoder: SpatialDecoder, _ word: String, frames: [KeyFrame]) -> String? {
+        let inputs = SpatialDecoderTests.taps(word, frames: frames)
+        let single = decoder.decode(inputs, keyFrames: frames)
+        if let first = single.first, first.isExactMatch { return first.word }
+        let split = decoder.bestSplit(inputs, keyFrames: frames, mustBeat: single.first?.score ?? -.infinity)
+        return split?.word ?? single.first?.word
+    }
+
+    @Test func runTogetherWordsAreSplit() {
+        let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        #expect(Self.best(decoder, "thisis", frames: frames) == "this is")
+        #expect(Self.best(decoder, "helloworld", frames: frames) == "hello world")
+        // Letters swapped, and a neighbouring key (q for w).
+        #expect(Self.best(decoder, "thsiis", frames: frames) == "this is")
+        #expect(Self.best(decoder, "helloqorld", frames: frames) == "hello world")
+        #expect(Self.best(decoder, "seeyou", frames: frames) == "see you")
+    }
+
+    @Test func splitsScoreLikeSingleWords() throws {
+        let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        let inputs = SpatialDecoderTests.taps("thisis", frames: frames)
+        let split = try #require(decoder.bestSplit(inputs, keyFrames: frames, mustBeat: -.infinity))
+        #expect(split.isSplit)
+        #expect(split.words == ["this", "is"])
+        #expect(split.isExactMatch)
+        // Nothing is returned unless it beats the score asked for.
+        #expect(decoder.bestSplit(inputs, keyFrames: frames, mustBeat: split.score) == nil)
+        // A word-pair nudge for the second word adds to the score.
+        let nudged = try #require(decoder.bestSplit(inputs, keyFrames: frames, mustBeat: -.infinity, pairScore: { $0 == "this" && $1 == "is" ? 1 : nil }, contextCeiling: 1))
+        #expect(abs(nudged.score - split.score - 1) < 0.001)
+    }
+
+    @Test func shortTapsAreNeverSplit() {
+        let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        let frames = Fixtures.frames(.enNZ)
+        #expect(decoder.bestSplit(SpatialDecoderTests.taps("ia", frames: frames), keyFrames: frames, mustBeat: -.infinity) == nil)
+    }
+
+    @Test func blockedAndRareWordsDoNotTakePart() {
+        var tuning = DecoderTuning()
+        tuning.splitMinimumFrequency = 250
+        let frames = Fixtures.frames(.enNZ)
+        let picky = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ, tuning: tuning)
+        #expect(picky.bestSplit(SpatialDecoderTests.taps("thisis", frames: frames), keyFrames: frames, mustBeat: -.infinity)?.word != "this is")
+
+        let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.enNZ), language: .enNZ)
+        let user = UserDictionary(folder: Fixtures.temporaryFolder(), language: .enNZ)
+        user.block("is")
+        decoder.applyUserDictionary(user.snapshot)
+        #expect(decoder.bestSplit(SpatialDecoderTests.taps("thisis", frames: frames), keyFrames: frames, mustBeat: -.infinity)?.word != "this is")
+    }
+
+    @Test func russianWordsSplitToo() {
+        let decoder = SpatialDecoder(dictionary: Fixtures.dictionary(.ruRU), language: .ruRU)
+        let frames = Fixtures.frames(.ruRU)
+        #expect(Self.best(decoder, "приветмир", frames: frames) == "привет мир")
+        #expect(Self.best(decoder, "какдела", frames: frames) != "какдела")
+    }
+}
+
+@MainActor
+@Suite struct SplitTypingTests {
+    /// Fixture dictionary with compounds whose parts are also words.
+    static func resources() -> FixtureResources {
+        FixtureResources(extra: [.enNZ: [
+            .init("notebook", frequency: 120), .init("note", frequency: 180), .init("book", frequency: 190),
+            .init("cannot", frequency: 170), .init("already", frequency: 185), .init("ready", frequency: 190),
+            .init("today", frequency: 190), .init("another", frequency: 190), .init("maybe", frequency: 195),
+        ]])
+    }
+
+    @Test func spaceSplitsRunTogetherWords() {
+        let h = EngineHarness(text: "so ")
+        h.type("thisis ")
+        #expect(h.text == "so this is ")
+        h.type("helloqorld ")
+        #expect(h.text == "so this is hello world ")
+        h.type("thsiis.")
+        #expect(h.text == "so this is hello world this is. ")
+    }
+
+    @Test func theSplitIsShownAndCanBeSwipedAway() {
+        let h = EngineHarness(text: "so ")
+        h.type("thisis")
+        #expect(h.text == "so thisis")
+        let selected = h.state.selectedIndex.map { h.state.suggestions[$0] }
+        #expect(selected == "this is")
+        #expect(h.state.suggestions.first == "thisis")
+        // Swipe up to the letters as typed.
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        h.engine.space()
+        #expect(h.text == "so thisis ")
+    }
+
+    @Test func capitalsFollowTheFirstWord() {
+        let h = EngineHarness()
+        h.type("thisis ", matchCase: false)
+        #expect(h.text == "This is ")
+    }
+
+    @Test func wordsInTheDictionaryAreNeverSplit() {
+        let h = EngineHarness(text: "so ", resources: Self.resources())
+        h.type("notebook into cannot already today another maybe someone ")
+        #expect(h.text == "so notebook into cannot already today another maybe someone ")
+        // Slightly off-centre taps too.
+        h.tap("notebook", offsets: Array(repeating: CGVector(dx: 6, dy: 4), count: 8))
+        h.engine.space()
+        #expect(h.text.hasSuffix(" notebook "))
+    }
+
+    @Test func noSplitWhereAutocorrectDoesNotApply() {
+        var settings = KeyboardSettings()
+        settings.autocorrect = false
+        let off = EngineHarness(text: "so ", settings: settings)
+        off.type("thisis ")
+        #expect(off.text == "so thisis ")
+
+        let url = EngineHarness(text: "", traits: TextFieldTraits(keyboardType: .url, autocapitalisation: .none))
+        url.type("thisis ")
+        #expect(url.text == "thisis ")
+
+        let h = EngineHarness(text: "see ")
+        h.typeAddress("www.helloworld.nz ")
+        #expect(h.text == "see www.helloworld.nz ")
+        h.type("helloworld@test.nz ")
+        #expect(h.text == "see www.helloworld.nz helloworld@test.nz ")
+        h.type("thisis2 ")
+        #expect(h.text == "see www.helloworld.nz helloworld@test.nz thisis2 ")
+        // A hyphen typed is the user's own break: the letters are never split elsewhere.
+        h.type("this-is ")
+        #expect(!h.text.hasSuffix(" this is "))
+    }
+
+    @Test func wordsTheUserAddedAreNeverSplit() throws {
+        let h = EngineHarness(text: "so ")
+        try #require(h.resources.userDictionary(for: .enNZ)).add("thisis")
+        h.engine.reloadUserDictionaries()
+        h.type("thisis ")
+        #expect(h.text == "so thisis ")
+    }
+
+    @Test func bothWordsAreLearnedAsOneUseEach() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("thisis ")
+        #expect(user.info(for: "this")?.uses == 1)
+        #expect(user.info(for: "is")?.uses == 1)
+        #expect(user.info(for: "thisis") == nil)
+
+        // Swipe left takes both words away, and their uses with them.
+        h.engine.swipe(.left)
+        #expect(h.text == "so ")
+        #expect(user.info(for: "this") == nil)
+        #expect(user.info(for: "is") == nil)
+    }
+
+    @Test func backspacePicksUpOnlyTheSecondWord() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("helloworld ")
+        h.engine.backspace()
+        #expect(h.text == "so hello world")
+        #expect(h.state.suggestionKind == .word)
+        h.engine.space()
+        #expect(h.text == "so hello world ")
+        #expect(user.info(for: "hello")?.uses == 1)
+        #expect(user.info(for: "world")?.uses == 1)
+
+        // Changing the second word moves only its use.
+        h.engine.backspace()
+        h.engine.backspace()
+        h.type("k ")
+        #expect(user.info(for: "hello")?.uses == 1)
+        #expect(user.info(for: "world") == nil)
+    }
+
+    @Test func swipingToTheLettersAsTypedMovesTheUses() throws {
+        let h = EngineHarness(text: "so ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.type("thisis ")
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        #expect(h.text == "so thisis ")
+        #expect(user.info(for: "this") == nil)
+        #expect(user.info(for: "is") == nil)
+    }
+
+    @Test func russianRunTogetherWords() {
+        let h = EngineHarness(text: "да ", language: .ruRU)
+        h.type("приветмир ")
+        #expect(h.text == "да привет мир ")
+    }
+
+    // MARK: Real dictionaries
+
+    static var realResources: FixtureResources? {
+        let root = DecoderAccuracyTests.repositoryRoot
+        guard let en = try? WordDictionary(contentsOf: root.appendingPathComponent("Assets/Dictionaries/en-NZ.fkd")),
+              let ru = try? WordDictionary(contentsOf: root.appendingPathComponent("Assets/Dictionaries/ru-RU.fkd")) else { return nil }
+        let resources = FixtureResources()
+        resources.dictionaries = [.enNZ: en, .ruRU: ru]
+        for language in [KeyboardLanguage.enNZ, .ruRU] {
+            resources.nextWordModels[language] = try? BigramModel(contentsOf: root.appendingPathComponent("Assets/Bigrams/\(language.rawValue).fkb"))
+        }
+        return resources
+    }
+
+    nonisolated static var hasRealDictionaries: Bool { DecoderAccuracyTests.hasRealDictionary }
+
+    @Test(.enabled(if: hasRealDictionaries)) func realDictionarySplits() {
+        guard let resources = Self.realResources else { return }
+        let h = EngineHarness(text: "so ", resources: resources)
+        for (typed, expected) in [("thisis", "this is"), ("helloworld", "hello world"), ("thsiis", "this is"),
+                                  ("helloqorld", "hello world"), ("seeyou", "see you"), ("thankyou", "thank you")] {
+            h.type(typed + " ")
+            #expect(h.text.hasSuffix(" \(expected) "), "\(typed) → \(h.text)")
+        }
+    }
+
+    @Test(.enabled(if: hasRealDictionaries)) func realDictionaryWordsStayWhole() {
+        guard let resources = Self.realResources else { return }
+        let words = ["notebook", "into", "cannot", "already", "someone", "today", "another", "maybe", "without", "nobody",
+                     "however", "together", "inside", "become", "anyone", "everyone", "before", "understand", "weekend", "keyboard"]
+        var random = SeededRandom(seed: 3)
+        for noisy in [false, true] {
+            let h = EngineHarness(text: "so ", resources: resources)
+            for word in words {
+                let before = h.text.count
+                let offsets = word.map { _ in noisy ? CGVector(dx: random.gaussian(sigma: 6), dy: random.gaussian(sigma: 4)) : .zero }
+                h.tap(word, offsets: offsets)
+                h.engine.space()
+                let committed = String(h.text.dropFirst(before).dropLast())
+                #expect(!committed.contains(" "), "\(word) (noisy: \(noisy)) became \(committed)")
+                if !noisy { #expect(committed == word) }
+            }
+        }
+    }
+
+    @Test(.enabled(if: hasRealDictionaries)) func realRussianSplits() {
+        guard let resources = Self.realResources else { return }
+        let h = EngineHarness(text: "да ", language: .ruRU, resources: resources)
+        h.type("приветмир ")
+        #expect(h.text == "да привет мир ")
+        h.type("сегодня потому чтобы ")
+        #expect(h.text == "да привет мир сегодня потому чтобы ")
+    }
+}

@@ -88,6 +88,15 @@ enum Fixtures {
     }
 }
 
+extension KeyboardSettings {
+    /// The older full stop: kept inside a word, with no space, until the token ends.
+    static var noSpaceAfterFullStop: KeyboardSettings {
+        var settings = KeyboardSettings()
+        settings.spaceAfterFullStop = false
+        return settings
+    }
+}
+
 /// Dictionaries for tests: fixture word lists and user dictionaries in a temporary folder.
 @MainActor
 final class FixtureResources: LanguageResourceProvider {
@@ -196,6 +205,15 @@ final class EngineHarness {
             } else {
                 engine.insertCharacter(String(c))
             }
+        }
+    }
+
+    /// Types an address as a user would with a space after a full stop: wherever a full stop
+    /// brings an automatic space, backspace takes it away again.
+    func typeAddress(_ text: String, matchCase: Bool = true) {
+        for c in text {
+            type(String(c), matchCase: matchCase)
+            if c == ".", self.text.hasSuffix(". ") { engine.backspace() }
         }
     }
 
