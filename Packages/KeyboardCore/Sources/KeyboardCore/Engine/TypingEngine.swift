@@ -47,6 +47,9 @@ public final class TypingEngine {
     static let maxPickUpLength = 24
     /// A swipe inside a word waits this long for the host to show the cursor at the word's end.
     static let pickUpWaitInterval: TimeInterval = 0.5
+    /// After the host shows a space-bar move, the text is changed in place only while it still
+    /// shows it, for this long (`shownCursorMove`).
+    static let shownMoveInterval: TimeInterval = 2
 
     // MARK: Private state
 
@@ -109,6 +112,9 @@ public final class TypingEngine {
     /// Where the space bar last moved the cursor, until the host's context shows it. No word is
     /// read from the text meanwhile (`hostShowsCursorMove`).
     private var cursorMove: CursorMove?
+    /// The space bar's last move, once the host has shown it, until the user types, taps a key
+    /// or drags again, or `shownMoveInterval` passes (`hostAllowsEditAfterCursorMove`).
+    private var shownCursorMove: ShownCursorMove?
 
     /// Tells fields apart: by the host's identifier for the document, or, where it gives none, by
     /// the traits that set what kind of text the field takes. Never by the return key or
@@ -328,7 +334,7 @@ public final class TypingEngine {
         lastEditContext = nil
         longestContext = (0, 0)
         contextField = FieldKey(document)
-        cursorMove = nil
+        forgetCursorMove()
         shift = .off
         shiftIsAuto = false
         updateAutoShift()
@@ -449,7 +455,7 @@ public final class TypingEngine {
     public func tapLetter(at point: CGPoint) {
         pendingAdd = nil
         pendingPickUp = nil
-        cursorMove = nil
+        forgetCursorMove()
         guard let key = LayoutGeometry.key(at: point, in: letterFrames), case .character(let c) = key.key.kind else { return }
         lastSpaceTap = nil
         onFeedback?(.keyTap)
@@ -461,7 +467,7 @@ public final class TypingEngine {
     public func insertAlternate(_ text: String) {
         pendingAdd = nil
         pendingPickUp = nil
-        cursorMove = nil
+        forgetCursorMove()
         lastSpaceTap = nil
         if text.count != 1 { fullStop = nil }
         if text.count == 1, let c = text.first, c.isLetter {
@@ -481,7 +487,7 @@ public final class TypingEngine {
     public func insertCharacter(_ text: String) {
         pendingAdd = nil
         pendingPickUp = nil
-        cursorMove = nil
+        forgetCursorMove()
         lastSpaceTap = nil
         onFeedback?(.keyTap)
         defer { publish() }
@@ -523,7 +529,7 @@ public final class TypingEngine {
     public func insertEmoji(_ emoji: String) {
         pendingAdd = nil
         pendingPickUp = nil
-        cursorMove = nil
+        forgetCursorMove()
         lastSpaceTap = nil
         fullStop = nil
         onFeedback?(.keyTap)
@@ -541,7 +547,7 @@ public final class TypingEngine {
     public func insertQuickInsert(_ text: String) {
         pendingAdd = nil
         pendingPickUp = nil
-        cursorMove = nil
+        forgetCursorMove()
         guard !text.isEmpty else { return }
         lastSpaceTap = nil
         fullStop = nil
@@ -558,7 +564,7 @@ public final class TypingEngine {
     public func space() {
         pendingAdd = nil
         pendingPickUp = nil
-        cursorMove = nil
+        forgetCursorMove()
         let now = clock()
         let previousWord = live
         let stop = fullStop
@@ -612,7 +618,7 @@ public final class TypingEngine {
     public func returnKey() {
         pendingAdd = nil
         pendingPickUp = nil
-        cursorMove = nil
+        forgetCursorMove()
         lastSpaceTap = nil
         fullStop = nil
         onFeedback?(.keyTap)
@@ -630,7 +636,7 @@ public final class TypingEngine {
     public func backspace() {
         pendingAdd = nil
         pendingPickUp = nil
-        cursorMove = nil
+        forgetCursorMove()
         lastSpaceTap = nil
         onFeedback?(.delete)
         defer { publish() }
@@ -873,7 +879,7 @@ public final class TypingEngine {
         onFeedback?(.gesture)
         // Swipes down and up read the word before the cursor, so they wait for the host to show
         // a cursor move; the others edit the text, after which the engine's own checks apply.
-        if direction == .left || direction == .right { cursorMove = nil }
+        if direction == .left || direction == .right { forgetCursorMove() }
         switch direction {
         case .right: acceptWord()
         case .left:
@@ -888,7 +894,7 @@ public final class TypingEngine {
     public func selectSuggestion(at index: Int) {
         pendingAdd = nil
         pendingPickUp = nil
-        cursorMove = nil
+        forgetCursorMove()
         lastSpaceTap = nil
         fullStop = nil
         onFeedback?(.keyTap)
@@ -916,7 +922,7 @@ public final class TypingEngine {
         lastSpaceTap = nil
         pendingAdd = nil
         pendingPickUp = nil
-        cursorMove = nil
+        forgetCursorMove()
         fullStop = nil
         onFeedback?(.keyTap)
         defer { publish() }
@@ -985,6 +991,10 @@ public final class TypingEngine {
     /// corrections are shown, so a swipe can change it.
     public func endCursorMovement() {
         isMovingCursor = false
+        // What the host shows as the drag ends is the last thing seen before; anything else it
+        // reports from now on that isn't on the way is a fresh report (`hostShowsCursorMove`).
+        _ = hostShowsCursorMove()
+        cursorMove?.dragEnded = true
         // A host that hasn't shown the last move yet still shares the text from before it (or
         // from part way), so nothing is read from that (`wordBeforeCursor`); the word is shown
         // when the host reports the move (`documentDidChange`).
@@ -1000,7 +1010,8 @@ public final class TypingEngine {
     public func moveCursor(by characters: Int) {
         guard characters != 0, let document else { return }
         resetWordState()
-        let shown = CursorMove.Context(before: document.documentContextBeforeInput, after: document.documentContextAfterInput)
+        shownCursorMove = nil
+        let shown = shownContext(of: document)
         var start = CursorMove.start(from: shown)
         var trail = start.before.map { [CursorMove.Expected(before: $0, after: start.after)] } ?? []
         if let move = cursorMove, !move.isShown(in: shown), move.isOnTheWay(shown) {
@@ -1011,7 +1022,7 @@ public final class TypingEngine {
         document.adjustTextPosition(byCharacterOffset: plan.units)
         cursorMove = CursorMove(
             expected: plan.expected, trail: trail, until: clock() + Self.pickUpWaitInterval,
-            lastSeen: CursorMove.Context(before: document.documentContextBeforeInput, after: document.documentContextAfterInput)
+            lastSeen: shownContext(of: document)
         )
         afterEdit()
         publish()
@@ -1019,21 +1030,52 @@ public final class TypingEngine {
 
     /// Whether the host's context shows where the space bar last moved the cursor, so a word may
     /// be read from it. Until it does, the host is taken to still share the text from before the
-    /// move, or from part way through it, and nothing is read. If it hasn't shown the move after
-    /// `pickUpWaitInterval`, the last thing it showed until then is never read; anything else it
-    /// shows later (the user moving the cursor, or the host at last catching up) is.
+    /// move, or from part way through it, and nothing is read. Once the drag has ended, a fresh
+    /// report (`CursorMove.isFresh`: the user moving the cursor, or the host at last catching
+    /// up) is read. If the host hasn't shown the move after `pickUpWaitInterval`, anything it
+    /// shows that is still on the way, or the last thing it showed until then, is never read;
+    /// any fresh report is.
     private func hostShowsCursorMove() -> Bool {
         guard let move = cursorMove, let document else { return true }
-        let shown = CursorMove.Context(before: document.documentContextBeforeInput, after: document.documentContextAfterInput)
+        let shown = shownContext(of: document)
         if !move.isShown(in: shown) {
             if clock() <= move.until {
-                cursorMove?.lastSeen = shown
+                guard move.dragEnded, move.isFresh(shown) else {
+                    cursorMove?.lastSeen = shown
+                    return false
+                }
+            } else if !move.isFresh(shown) {
                 return false
             }
-            if shown == move.lastSeen { return false }
         }
         cursorMove = nil
+        shownCursorMove = ShownCursorMove(move, shown: shown, until: clock() + Self.shownMoveInterval)
         return true
+    }
+
+    /// Whether the text may be changed in place after a space-bar move: the host has shown the
+    /// move and, for `shownMoveInterval` after, still shows just what it showed then (or what the
+    /// engine's own change left), which no earlier point of the drag agrees with. Checked when
+    /// the text is about to change, since a host may report a stale context after the move.
+    private func hostAllowsEditAfterCursorMove() -> Bool {
+        guard cursorMove == nil else { return false }
+        guard let shownMove = shownCursorMove, let document else { return true }
+        if clock() > shownMove.until {
+            shownCursorMove = nil
+            return true
+        }
+        return shownMove.allowsEdit(shownContext(of: document))
+    }
+
+    /// Forgets the space bar's last move: the user typed, tapped a key or swiped left or right,
+    /// or the field changed.
+    private func forgetCursorMove() {
+        cursorMove = nil
+        shownCursorMove = nil
+    }
+
+    private func shownContext(of document: any TextDocument) -> CursorMove.Context {
+        CursorMove.Context(before: document.documentContextBeforeInput, after: document.documentContextAfterInput)
     }
 
     /// Call from the input view controller's `textDidChange` and `selectionDidChange`. Forgets
@@ -1048,7 +1090,7 @@ public final class TypingEngine {
             // starts here.
             contextField = FieldKey(document)
             resetWordState()
-            cursorMove = nil
+            forgetCursorMove()
             longestContext = (0, 0)
             recentCommits = []
             pickUpCache = nil
@@ -1056,6 +1098,8 @@ public final class TypingEngine {
         noteContextLength()
         // Notes whether the host now shows the space bar's last move.
         _ = hostShowsCursorMove()
+        // The user moved the cursor since the host showed it: the text may be changed there.
+        if let shownMove = shownCursorMove, shownMove.isUserMove(shownContext(of: document)) { shownCursorMove = nil }
         if let pending = pendingPickUp {
             let expired = clock() > pending.until
             if !expired, finishPendingPickUp() {
@@ -1499,12 +1543,16 @@ public final class TypingEngine {
     }
 
     private func replaceLiveWord(_ current: LiveWord, with index: Int) {
+        // The host may not show where the space bar left the cursor: the word stays shown, but
+        // the text isn't changed.
+        guard hostAllowsEditAfterCursorMove() else { return }
         let text = current.word.suggestions[index]
         let tail = current.tail
         guard replaceBeforeCursor(current.committed + tail, with: text + tail), contextEnds(with: text + tail) else {
             resetWordState()
             return
         }
+        if let document { shownCursorMove?.shown = shownContext(of: document) }
         var updated = current
         updated.word.selected = index
         updated.word.selectionLocked = true
@@ -1913,7 +1961,7 @@ public final class TypingEngine {
     /// the move, or else when it next reports a change (`documentDidChange`). Any other input
     /// in between cancels it. The cursor stays at the end of the word.
     private func moveToEndOfWord(thenCycleBy delta: Int) {
-        guard let document, !traits.isSensitive, !traits.isLiteral, hostShowsCursorMove(),
+        guard let document, !traits.isSensitive, !traits.isLiteral, hostShowsCursorMove(), hostAllowsEditAfterCursorMove(),
               let context = document.documentContextBeforeInput,
               let after = document.documentContextAfterInput,
               let last = context.last, last.isLetter, let next = after.first, next.isLetter else { return }
@@ -1926,6 +1974,9 @@ public final class TypingEngine {
               )?.text,
               whole.count > end.count, whole.allSatisfy({ Self.wordJoiners.contains($0) || keyCentre(for: $0) != nil }) else { return }
         pendingPickUp = PendingPickUp(delta: delta, text: whole, contextBefore: context, until: clock() + Self.pickUpWaitInterval)
+        // Moved from where the host shows the space bar left the cursor; the pick-up then waits
+        // for the text before the cursor to end with the whole word (`finishPendingPickUp`).
+        shownCursorMove = nil
         document.adjustTextPosition(byCharacterOffset: end.utf16.count)
         afterEdit()
         finishPendingPickUp()

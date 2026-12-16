@@ -13,6 +13,9 @@ struct CursorMove {
     struct Context: Equatable {
         var before: String?
         var after: String?
+
+        /// Whether the host shares any text either side.
+        var hasText: Bool { !(before ?? "").isEmpty || !(after ?? "").isEmpty }
     }
 
     /// One way the host's context may look once it shows the move. A host may cut its context
@@ -29,11 +32,13 @@ struct CursorMove {
         var after: String?
         var afterExtra = 0
 
-        /// A host that shares no before-context at the start of the text counts as an empty one.
+        /// A host that shares no before-context at the start of the text counts as an empty one,
+        /// but only if it shares text after the cursor: a host that shares nothing either side
+        /// shows nothing about where the cursor is.
         func matches(_ shown: Context) -> Bool {
             guard before != nil || after != nil else { return false }
             if let before {
-                let host = shown.before ?? ""
+                guard let host = shown.before ?? ((shown.after ?? "").isEmpty ? nil : "") else { return false }
                 guard host.count >= beforeExtra else { return false }
                 let text = host.dropLast(beforeExtra)
                 guard text.hasSuffix(before) || before.hasSuffix(text) else { return false }
@@ -55,9 +60,12 @@ struct CursorMove {
     var trail: [Expected]
     /// The host is waited for until then (engine clock).
     var until: TimeInterval
-    /// The last thing the host showed up to `until`, without showing the move. After `until`
-    /// it is never read; anything else the host shows then is a fresh report.
+    /// The last thing the host showed up to `until`, without showing the move. It is never
+    /// read; anything else the host shows after `until`, or after the drag ends, that isn't on
+    /// the way (`isFresh`) is a fresh report.
     var lastSeen: Context?
+    /// The space bar has let go of the cursor, so the host shows no more moves of this drag.
+    var dragEnded = false
 
     init(expected: [Expected], trail: [Expected] = [], until: TimeInterval, lastSeen: Context? = nil) {
         self.expected = expected
@@ -74,13 +82,28 @@ struct CursorMove {
         return (before, after)
     }
 
+    /// Whether `shown` shows the move, and could not also be the host still showing an earlier
+    /// point of this run (a host cuts its context short, so a stale context may agree with the
+    /// one expected as far as it goes).
     func isShown(in shown: Context) -> Bool {
-        expected.contains { $0.matches(shown) }
+        expected.contains { $0.matches(shown) } && !isAmbiguous(shown)
+    }
+
+    /// Whether `shown` agrees with an earlier point of this run of moves, not only the last.
+    func isAmbiguous(_ shown: Context) -> Bool {
+        trail.dropLast(expected.count).contains { $0.matches(shown) }
     }
 
     /// Whether `shown` may be the host still catching up with this run of moves (see `trail`).
     func isOnTheWay(_ shown: Context) -> Bool {
         trail.contains { $0.matches(shown) }
+    }
+
+    /// Whether `shown`, which doesn't show the move, is a fresh report: the user moving the
+    /// cursor, or the host at last catching up somewhere no move expected. Not the last thing
+    /// seen, nothing on the way, and not a host sharing no text at all for a moment.
+    func isFresh(_ shown: Context) -> Bool {
+        shown != lastSeen && !isOnTheWay(shown) && shown.hasText
     }
 
     /// Where a move from what the host shows starts: the text either side of the cursor (nil
@@ -120,5 +143,39 @@ struct CursorMove {
         let moved = before + String(taken)
         if beyond > 0 { return (units, [Expected(before: moved, beforeExtra: beyond, after: nil)]) }
         return (units, [Expected(before: moved, after: String(chars.dropFirst(taken.count)))])
+    }
+}
+
+/// A space-bar move the host has shown, kept for a short while after. A host may report its
+/// context out of order, the move and then a stale context from before it, so the text is only
+/// changed in place while the host still shows what it showed when it was taken to show the
+/// move (or what the engine's own change to it left).
+struct ShownCursorMove {
+    /// What the host shows: when it showed the move, or after the engine last changed the text.
+    var shown: CursorMove.Context
+    /// The trail of the run of moves (`CursorMove.trail`), and how many points at its end were
+    /// the last move itself.
+    var trail: [CursorMove.Expected]
+    var expectedCount: Int
+    /// Kept until then (engine clock).
+    var until: TimeInterval
+
+    init(_ move: CursorMove, shown: CursorMove.Context, until: TimeInterval) {
+        self.shown = shown
+        trail = move.trail
+        expectedCount = move.expected.count
+        self.until = until
+    }
+
+    /// Whether the text may be changed in place with the host showing `now`: what it showed
+    /// before, which no earlier point of the run agrees with.
+    func allowsEdit(_ now: CursorMove.Context) -> Bool {
+        now == shown && !trail.dropLast(expectedCount).contains { $0.matches(now) }
+    }
+
+    /// Whether `now` is the user moving the cursor since: something else, with some text, that
+    /// no point of the run agrees with.
+    func isUserMove(_ now: CursorMove.Context) -> Bool {
+        now != shown && now.hasText && !trail.contains { $0.matches(now) }
     }
 }
