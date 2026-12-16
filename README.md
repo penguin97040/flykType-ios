@@ -16,7 +16,7 @@ It types English (New Zealand) and Russian, with full dictionaries for both. It 
 |---|---|
 | Right | Accept the word and add a space |
 | Left | Delete the last word |
-| Down | Next suggestion |
+| Down | Next suggestion for the last word, even once you've started typing the next one |
 | Up | Previous suggestion. Past the word you typed, adds it to your dictionary, or removes it if you added it before |
 | Sideways on the suggestion bar | Show your quick inserts, such as an email address or phone number, ready to type with one tap |
 | Quick swipe on the space bar | Change language |
@@ -80,7 +80,7 @@ In password fields iOS always switches to its own keyboard. No third-party keybo
 - `Shared/KeyboardUI`: the keyboard's interface, used by both the keyboard and the app's practice area.
 - `Keyboard/`: the keyboard extension.
 - `App/`: the settings app.
-- `Tools/`: the scripts that build the dictionaries and emoji data from their sources. See `Tools/SOURCES.md`.
+- `Tools/`: the scripts that build the dictionaries and emoji data from their sources (see `Tools/SOURCES.md`), and `make_screenshots.sh`, which retakes the screenshots on this page in the simulator.
 
 More detail is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

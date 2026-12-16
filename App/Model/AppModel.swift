@@ -21,6 +21,7 @@ final class AppModel {
                 toSave.keyStyle = stored.keyStyle
                 toSave.currentLanguage = stored.currentLanguage
                 toSave.enabledLanguages = stored.enabledLanguages
+                toSave.themeID = stored.themeID
             }
             store.save(toSave)
             quickInsertsInSettingsFile = store.quickInsertsInSettingsFile

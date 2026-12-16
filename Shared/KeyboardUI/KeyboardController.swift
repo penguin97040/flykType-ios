@@ -290,8 +290,8 @@ final class KeyboardController {
     }
 
     /// Taps the centre of each letter's key in turn, for screenshots of a word in progress.
-    /// A `>` swipes down to the next suggestion instead. Waits (up to about five seconds) for
-    /// the keys to be laid out first.
+    /// A `>` swipes down to the next suggestion instead, and a space types a space. Waits (up to
+    /// about five seconds) for the keys to be laid out first.
     func tapKeyCentres(for letters: String, attempts: Int = 25) {
         guard !root.keyArea.frames.isEmpty else {
             guard attempts > 0 else { return }
@@ -303,6 +303,10 @@ final class KeyboardController {
         for letter in letters {
             if letter == ">" {
                 engine.swipe(.down)
+                continue
+            }
+            if letter == " " {
+                engine.space()
                 continue
             }
             let wanted = String(letter).lowercased()

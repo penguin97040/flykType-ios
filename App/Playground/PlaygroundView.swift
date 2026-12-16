@@ -14,9 +14,11 @@ import UIKit
 /// - `-flykSampleQuickInserts YES`: shows made-up quick inserts (not saved to settings).
 /// - `-flykQuickInsertStrip YES`: starts with the strip showing quick inserts.
 /// - `-flykPlaygroundTaps "<letters>"`: taps these letters' key centres once the keyboard is up,
-///   so there's a word in progress and suggestions showing. Each `>` swipes down once.
-/// - `-flykKeyScale <0.85…1.4>`, `-flykKeyStyle separate|joined|outlineFree` and
-///   `-flykLanguage en-NZ|ru-RU`: change the keys here and in the app without saving anything.
+///   so there's a word in progress and suggestions showing. Each `>` swipes down once, and each
+///   space types a space (committing the word, so its corrections show).
+/// - `-flykKeyScale <0.85…1.4>`, `-flykKeyStyle separate|joined|outlineFree`,
+///   `-flykLanguage en-NZ|ru-RU` and `-flykTheme <theme id>` (such as `kowhai`): change the keys
+///   here and in the app without saving anything.
 struct PlaygroundView: View {
     /// `UserDefaults` keys set by launch arguments.
     static let launchKey = "flykPlayground"
@@ -28,19 +30,24 @@ struct PlaygroundView: View {
     static let keyScaleKey = "flykKeyScale"
     static let keyStyleKey = "flykKeyStyle"
     static let languageKey = "flykLanguage"
+    static let themeKey = "flykTheme"
 
-    /// True when a launch argument overrides the key size, style or language.
+    /// True when a launch argument overrides the key size, style, language or theme.
     static var hasAppearanceOverrides: Bool {
-        [keyScaleKey, keyStyleKey, languageKey].contains(where: LaunchArguments.isSet)
+        [keyScaleKey, keyStyleKey, languageKey, themeKey].contains(where: LaunchArguments.isSet)
     }
 
-    /// Applies `-flykKeyScale`, `-flykKeyStyle` and `-flykLanguage`, if given. Never saved.
+    /// Applies `-flykKeyScale`, `-flykKeyStyle`, `-flykLanguage` and `-flykTheme`, if given.
+    /// Never saved.
     static func applyAppearanceOverrides(to settings: inout KeyboardSettings) {
         if let scale = LaunchArguments.double(keyScaleKey) { settings.keyScale = scale }
         if let raw = LaunchArguments.string(keyStyleKey), let style = KeyStyle(rawValue: raw) { settings.keyStyle = style }
         if let raw = LaunchArguments.string(languageKey), let language = KeyboardLanguage(rawValue: raw) {
             settings.currentLanguage = language
             if !settings.enabledLanguages.contains(language) { settings.enabledLanguages.append(language) }
+        }
+        if let id = LaunchArguments.string(themeKey), KeyboardTheme.presets.contains(where: { $0.id == id }) {
+            settings.themeID = id
         }
     }
 
