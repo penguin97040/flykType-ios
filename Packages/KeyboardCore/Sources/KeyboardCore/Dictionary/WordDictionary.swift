@@ -236,15 +236,16 @@ public final class WordDictionary: @unchecked Sendable {
     }
 
     /// The most frequent entries whose key form starts with `prefix` and is longer than it, most
-    /// frequent first, skipping entries with any of `excluding`. Looks at no more than
-    /// `scanLimit` entries, so a very short prefix stays quick.
-    public func completions(ofKeyPrefix prefix: String, limit: Int, excluding: Flags = [], scanLimit: Int = 20_000) -> [Entry] {
+    /// frequent first, skipping entries with any of `excluding`. Every matching entry is looked
+    /// at (the index is in key order, so stopping early would only see the alphabetically first
+    /// ones), unless `scanLimit` is given. A one-letter prefix can match tens of thousands.
+    public func completions(ofKeyPrefix prefix: String, limit: Int, excluding: Flags = [], scanLimit: Int? = nil) -> [Entry] {
         let target = Array(prefix.utf8)
         guard !target.isEmpty, limit > 0 else { return [] }
         var position = lowerBound(target)
         var best: [(index: Int, frequency: UInt8)] = []
         var scanned = 0
-        while position < wordCount, scanned < scanLimit {
+        while position < wordCount, scanned < (scanLimit ?? Int.max) {
             let index = sortedEntry(position)
             let bytes = keyBytes(at: index)
             guard bytes.count >= target.count, zip(bytes, target).allSatisfy({ $0 == $1 }) else { break }

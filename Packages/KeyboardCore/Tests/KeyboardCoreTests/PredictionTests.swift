@@ -139,3 +139,34 @@ import Testing
         #expect(into.state.suggestions[into.state.selectedIndex ?? 0] == "in")
     }
 }
+
+@MainActor
+@Suite struct PredictionReviewFixTests {
+    @Test func caseTwinsShareOneSlot() {
+        let resources = FixtureResources(extra: [.enNZ: [DictionaryWriter.Word("Hello", frequency: 240, flags: WordDictionary.Flags.hasCapitals.rawValue)]])
+        resources.nextWordModels[.enNZ] = try! BigramModel(data: BigramWriter.makeData(pairs: [.init(nil, "I", probability: 0.2)], language: .enNZ))
+        let h = EngineHarness(resources: resources)
+        h.type("see he", matchCase: false)
+        let lowered = h.state.predictions.map { $0.lowercased() }
+        #expect(lowered.contains("hello"))
+        #expect(Set(lowered).count == lowered.count)
+    }
+
+    @Test func deletingAWordPickedUpAgainTakesBackItsUse() {
+        let h = EngineHarness()
+        h.type("hello ", matchCase: false)
+        let user = h.resources.userDictionary(for: .enNZ)!
+        #expect((user.info(for: "hello")?.uses ?? 0) == 1)
+        h.engine.backspace()
+        h.engine.swipe(.left)
+        #expect(h.text == "")
+        #expect((user.info(for: "hello")?.uses ?? 0) == 0)
+    }
+
+    @Test func completionsSeeTheWholePrefixRange() {
+        // The most frequent "t" word sorts after many rarer ones; nothing cuts the scan short.
+        let rare = (0..<300).map { DictionaryWriter.Word("taa\(String(repeating: "a", count: $0 % 5))b\($0 % 26 == 0 ? "" : "c")", frequency: 1) }
+        let dictionary = Fixtures.dictionary(.enNZ, extra: rare)
+        #expect(dictionary.completions(ofKeyPrefix: "t", limit: 1).map(\.display) == ["the"])
+    }
+}

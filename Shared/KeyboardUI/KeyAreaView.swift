@@ -73,6 +73,8 @@ final class KeyAreaView: UIView {
     /// Time between words deleted by a held swipe left, at first and once it has sped up.
     static let swipeDeleteSlowInterval: TimeInterval = 0.32
     static let swipeDeleteFastInterval: TimeInterval = 0.16
+    /// A finger that moves less than this counts as held still, for a held swipe left.
+    static let holdStillDistance: CGFloat = 8
     /// Most popups shown at once (pressed and fading).
     static let maxPopups = 6
 
@@ -86,8 +88,11 @@ final class KeyAreaView: UIView {
         var nextBackspace: TimeInterval = 0
         /// The popup over this finger's key, if any.
         var popup: KeyPopupView?
-        /// When the finger's position first counted as a swipe left (nil when it doesn't).
-        var leftSwipeSince: TimeInterval?
+        /// The finger is where a swipe left would be recognised.
+        var isInLeftSwipe = false
+        /// Where and when the finger last moved more than `holdStillDistance`; a held swipe
+        /// counts from then, so a slow swipe still moving doesn't.
+        var stillSince: (point: CGPoint, time: TimeInterval)?
         /// Words deleted so far by holding a swipe left. When above zero, lifting the finger
         /// does nothing more.
         var heldDeletes = 0
@@ -327,9 +332,10 @@ final class KeyAreaView: UIView {
     /// Ends every touch without acting on it (the layout changed under the fingers).
     func cancelAllTouches() {
         for record in records.values { keyView(for: record.key)?.isPressed = false }
+        // Before the records go: the popups of fingers still down are found through them.
+        hideAllPopups()
         records.removeAll()
         isInCursorMode = false
-        hideAllPopups()
         alternatesView.isHidden = true
         stopDisplayLink()
     }
@@ -445,21 +451,21 @@ final class KeyAreaView: UIView {
         let thresholds = record.tracker.thresholds
         let isLeft = hypot(dx, dy) >= thresholds.swipeMinDistance
             && TouchTracker.swipeDirection(dx: dx, dy: dy, maxAngle: thresholds.swipeMaxAngle) == .left
-        if isLeft {
-            if record.leftSwipeSince == nil { record.leftSwipeSince = time }
-        } else if record.heldDeletes == 0 {
-            // Before it starts deleting, moving off the swipe resets the hold. Once deleting, the
-            // finger can wander; only lifting it stops.
-            record.leftSwipeSince = nil
+        if let still = record.stillSince, hypot(point.x - still.point.x, point.y - still.point.y) < Self.holdStillDistance {
+            // Still roughly where it stopped.
+        } else {
+            record.stillSince = (point, time)
         }
+        // Once deleting, the finger can wander; only lifting it stops.
+        if record.heldDeletes == 0 { record.isInLeftSwipe = isLeft }
     }
 
     /// Deletes the next word for a swipe left that is being held: the first after a short hold,
     /// then one after another, speeding up after a few.
     private func deleteHeldSwipeIfDue(_ record: TouchRecord, now: TimeInterval) {
-        guard let since = record.leftSwipeSince else { return }
+        guard record.isInLeftSwipe, let still = record.stillSince else { return }
         if record.heldDeletes == 0 {
-            guard now - since >= Self.swipeDeleteHoldDelay else { return }
+            guard now - still.time >= Self.swipeDeleteHoldDelay else { return }
         } else {
             guard now >= record.nextHeldDelete else { return }
         }

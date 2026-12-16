@@ -784,6 +784,9 @@ public final class TypingEngine {
         if let w = word {
             if contextEnds(with: w.documentText) || document?.documentContextBeforeInput == nil {
                 for _ in 0..<w.documentText.count { document?.deleteBackward() }
+                // A committed word picked up again (by deleting its space) and now deleted isn't
+                // learned either.
+                if let used = w.recordedUse { resources.userDictionary(for: language)?.undoUse(used) }
             }
             word = nil
             autoSpace = false
@@ -1302,30 +1305,38 @@ public final class TypingEngine {
         }
         // Completions: likely next words that fit, then the most common words that fit.
         // Words that start with the letters actually typed (the first prefix) count fully; those
-        // that only fit a correction count for less.
-        var scored: [String: Double] = [:]
+        // that only fit a correction count for less. Forms that differ only in capitals (right,
+        // Right) share one entry, keeping the better-scoring form.
+        var scored: [String: (word: String, score: Double)] = [:]
+        func offer(_ word: String, _ score: Double) {
+            let key = word.lowercased()
+            if let existing = scored[key], existing.score >= score { return }
+            scored[key] = (word, score)
+        }
         func weight(_ form: String) -> Double? {
             guard let index = key.prefixes.firstIndex(where: { form.hasPrefix($0) }) else { return nil }
             return index == 0 ? 1 : Self.correctionCompletionWeight
         }
         for prediction in model.predictions(after: key.previous, limit: 64) {
             guard let form = KeyForm.make(prediction.word, language: language), let weight = weight(form), allowed(prediction.word) else { continue }
-            scored[prediction.word] = max(scored[prediction.word] ?? 0, (1 + prediction.score) * weight)
+            offer(prediction.word, (1 + prediction.score) * weight)
         }
         if let dictionary = decoder(for: language)?.dictionary {
-            for (index, prefix) in key.prefixes.enumerated() {
+            // One letter matches too many words (tens of thousands in Russian) to be worth
+            // scanning on every tap; the word-pair predictions above still cover it.
+            for (index, prefix) in key.prefixes.enumerated() where prefix.count >= 2 {
                 let weight = index == 0 ? 1 : Self.correctionCompletionWeight
                 for entry in dictionary.completions(ofKeyPrefix: prefix, limit: 6, excluding: offensive) where allowed(entry.display) {
                     let context = model.score(of: entry.display, after: key.previous) ?? 0
                     let score = (Double(entry.frequency) / 255 + context) * weight
-                    scored[entry.display] = max(scored[entry.display] ?? 0, score)
+                    offer(entry.display, score)
                 }
             }
         }
         // Leave a slot empty rather than fill it with a much weaker guess.
-        let ranked = scored.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-        let floor = (ranked.first?.value ?? 0) * Self.weakPredictionFraction
-        return ranked.prefix(Self.maxPredictions).filter { $0.value >= floor }.map(\.key)
+        let ranked = scored.values.sorted { $0.score != $1.score ? $0.score > $1.score : $0.word < $1.word }
+        let floor = (ranked.first?.score ?? 0) * Self.weakPredictionFraction
+        return ranked.prefix(Self.maxPredictions).filter { $0.score >= floor }.map(\.word)
     }
 
     /// A predicted word in the case the text calls for: the word in progress's capitals, or a

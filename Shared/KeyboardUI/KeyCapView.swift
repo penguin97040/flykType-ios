@@ -22,17 +22,24 @@ final class KeyCapView: UIView {
 
     /// Fades the pressed colour out on release instead of snapping back (off with Reduce Motion).
     var fadesRelease = true
+    /// The colour a release fade is heading for, while one runs.
+    private var releaseTarget: UIColor?
 
     var isPressed = false {
         didSet {
             guard isPressed != oldValue else { return }
             layer.removeAnimation(forKey: "backgroundColor")
+            releaseTarget = nil
             if isPressed || !fadesRelease {
                 backgroundColor = isPressed ? pressedColour : baseColour
             } else {
                 // Let go softly rather than snapping back.
+                let target = baseColour
+                releaseTarget = target
                 UIView.animate(withDuration: 0.14, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-                    self.backgroundColor = self.baseColour
+                    self.backgroundColor = target
+                } completion: { _ in
+                    if self.releaseTarget === target { self.releaseTarget = nil }
                 }
             }
         }
@@ -135,8 +142,13 @@ final class KeyCapView: UIView {
             baseColour = style.key
             pressedColour = style.keyPressed
         }
-        // Leave a release fade running; it ends on the base colour anyway.
-        if isPressed || layer.animation(forKey: "backgroundColor") == nil {
+        // Leave a release fade running if it already ends on the right colour. If the key's own
+        // tap changed its colour (shift turning on), go straight to the new one.
+        if isPressed || releaseTarget == nil || releaseTarget != baseColour {
+            if !isPressed, releaseTarget != nil {
+                layer.removeAnimation(forKey: "backgroundColor")
+                releaseTarget = nil
+            }
             backgroundColor = isPressed ? pressedColour : baseColour
         }
 

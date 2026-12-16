@@ -19,6 +19,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
 
     /// A prediction in the top row was tapped; the index is into the predictions, best first.
     var onSelectPrediction: ((Int) -> Void)?
+    /// A correction was chosen with VoiceOver (the row ignores touches otherwise).
+    var onSelectSuggestion: ((Int) -> Void)?
     var onSelectEmoji: ((String) -> Void)?
     var onQuickInsert: ((QuickInsert) -> Void)?
     var animates = true
@@ -31,7 +33,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     private var predictions: [String] = []
     private let scrollView = UIScrollView()
     private let capsule = UIView()
-    private var labels: [UILabel] = []
+    private var labels: [CorrectionLabel] = []
     private var suggestions: [String] = []
     private var selectedIndex: Int?
     private var style: KeyboardStyle?
@@ -46,6 +48,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     private lazy var modePan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
     /// Which way the page being dragged in comes from: +1 from the right, -1 from the left.
     private var dragSide: CGFloat = 0
+    /// Goes up with every page move, so the end of an older one leaves a newer one alone.
+    private var pageMoveGeneration = 0
 
     private let noticeView = UIView()
     private let noticeIcon = UIImageView()
@@ -209,8 +213,14 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     private func rebuildLabels() {
         guard let style else { return }
         while labels.count < suggestions.count {
-            let label = UILabel()
+            let label = CorrectionLabel()
             label.textAlignment = .center
+            let index = labels.count
+            label.onActivate = { [weak self] in
+                guard let self, index < self.suggestions.count else { return false }
+                self.onSelectSuggestion?(index)
+                return true
+            }
             scrollView.addSubview(label)
             labels.append(label)
         }
@@ -219,7 +229,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
                 label.isHidden = false
                 label.text = suggestions[index]
                 label.font = style.font(.regular, 15)
-                label.accessibilityTraits = .staticText
+                // Touches don't reach this row, but VoiceOver can still pick a word from it.
+                label.accessibilityTraits = .button
             } else {
                 label.isHidden = true
                 label.text = nil
@@ -401,6 +412,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     func setMode(_ newMode: Mode, animated: Bool, slidingLeft: Bool? = nil) {
         guard newMode != mode else { return }
         mode = newMode
+        pageMoveGeneration += 1
         pageDots.selected = newMode == .suggestions ? 0 : 1
         let incoming = newMode == .suggestions ? suggestionsPage : quickPage
         let outgoing = newMode == .suggestions ? quickPage : suggestionsPage
@@ -424,6 +436,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     /// Finishes moving `incoming` into place and `outgoing` off by `distance`, quickly, carrying
     /// on at the finger's speed when it was dragged.
     private func slide(incoming: UIView, outgoing: UIView, distance: CGFloat, velocity: CGFloat) {
+        pageMoveGeneration += 1
+        let generation = pageMoveGeneration
         let remaining = abs(incoming.transform.tx)
         let springVelocity = remaining > 1 ? min(abs(velocity) / remaining, 30) : 0
         UIView.animate(withDuration: 0.2, delay: 0, usingSpringWithDamping: 1, initialSpringVelocity: springVelocity, options: [.allowUserInteraction, .beginFromCurrentState]) {
@@ -432,6 +446,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             outgoing.transform = CGAffineTransform(translationX: -distance, y: 0)
             outgoing.alpha = 0.4
         } completion: { _ in
+            // A drag or another switch since then owns the pages now.
+            guard self.pageMoveGeneration == generation else { return }
             outgoing.isHidden = self.mode == (outgoing === self.suggestionsPage ? .quickInserts : .suggestions)
             outgoing.transform = .identity
             outgoing.alpha = 1
@@ -469,9 +485,12 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             if dragSide == 0 || (translation != 0 && (translation < 0) != (dragSide > 0)) {
                 // The other page comes in from the side the finger moves away from.
                 dragSide = translation < 0 ? 1 : -1
+                pageMoveGeneration += 1
                 current.layer.removeAllAnimations()
                 other.layer.removeAllAnimations()
+                current.alpha = 1
                 other.alpha = 1
+                current.isHidden = false
                 other.isHidden = false
             }
             let offset = animates ? translation : 0
@@ -482,6 +501,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             let side = dragSide
             dragSide = 0
             let towardsOther = side > 0 ? -1.0 : 1.0
+            pageMoveGeneration += 1
+            let generation = pageMoveGeneration
             let finishes = recogniser.state == .ended
                 && (translation * towardsOther > 24 || velocity * towardsOther > 300)
                 && velocity * towardsOther > -200
@@ -502,7 +523,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
                     current.transform = .identity
                     other.transform = CGAffineTransform(translationX: side * width, y: 0)
                 } completion: { _ in
-                    guard self.dragSide == 0 else { return }
+                    guard self.pageMoveGeneration == generation else { return }
                     other.isHidden = true
                     other.transform = .identity
                     self.setNeedsLayout()
@@ -841,5 +862,15 @@ final class PredictionSlot: UIControl {
         let height = min(34, bounds.height - 6)
         highlight.frame = CGRect(x: 3, y: (bounds.height - height) / 2, width: bounds.width - 6, height: height)
         highlight.layer.cornerRadius = 9
+    }
+}
+
+/// A word in the corrections row. Touches don't reach it, but VoiceOver can activate it.
+final class CorrectionLabel: UILabel {
+    /// Chooses this word; returns false if there is nothing to choose.
+    var onActivate: (() -> Bool)?
+
+    override func accessibilityActivate() -> Bool {
+        onActivate?() ?? false
     }
 }
