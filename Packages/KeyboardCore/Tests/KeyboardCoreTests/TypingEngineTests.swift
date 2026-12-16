@@ -1716,6 +1716,23 @@ import Testing
         #expect(h.text == "I said teh and teh ")
     }
 
+    @Test func changingTheLettersAfterAnUndoRemembersNothing() {
+        // "teh" undone, then edited to "tex" and kept: "the" isn't turned down for "tex", which
+        // would keep "teh" from being corrected later (it is one letter away).
+        let h = withoutLearning()
+        h.typeNotifying("I said teh ")
+        h.backspaceNotifying()
+        h.backspaceNotifying()
+        h.typeNotifying("x")
+        #expect(h.text == "I said tex")
+        for _ in 0..<h.state.suggestions.count where h.state.selectedIndex != 0 {
+            h.engine.swipe(.up)
+            h.engine.documentDidChange()
+        }
+        h.typeNotifying(" and teh ")
+        #expect(h.text == "I said tex and the ")
+    }
+
     @Test func undoingACorrectionTheUserChoseRemembersNothing() {
         let h = withoutLearning()
         h.typeNotifying("I said teh ")

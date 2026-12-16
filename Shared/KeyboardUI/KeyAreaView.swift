@@ -77,6 +77,9 @@ final class KeyAreaView: UIView {
     private lazy var alternatesView = AlternatesBubbleView()
 
     private var records: [ObjectIdentifier: TouchRecord] = [:]
+    /// What fingers do, waiting behind an earlier finger whose meaning is still open, so taps and
+    /// swipes reach the delegate in the order the fingers touched down.
+    private var actions = TouchActionQueue<ObjectIdentifier, TouchAction>()
     private var displayLink: CADisplayLink?
     private var isInCursorMode = false {
         didSet { if isInCursorMode != oldValue { refreshKeys() } }
@@ -102,7 +105,20 @@ final class KeyAreaView: UIView {
     /// Most popups shown at once (pressed and fading).
     static let maxPopups = 6
 
+    /// A delegate call for something a finger did.
+    private enum TouchAction {
+        case tapped(KeyFrame, CGPoint)
+        case swiped(SwipeDirection)
+        case swipedSpaceBar(SwipeDirection)
+        case beganCursorMovement
+        case movedCursor(Int)
+        case endedCursorMovement
+        case backspace(wholeWord: Bool)
+        case choseAlternate(String)
+    }
+
     private final class TouchRecord {
+        let id: ObjectIdentifier
         var tracker: TouchTracker
         let key: KeyFrame
         var path: [CGPoint]
@@ -122,7 +138,8 @@ final class KeyAreaView: UIView {
         var heldDeletes = 0
         var nextHeldDelete: TimeInterval = 0
 
-        init(tracker: TouchTracker, key: KeyFrame) {
+        init(id: ObjectIdentifier, tracker: TouchTracker, key: KeyFrame) {
+            self.id = id
             self.tracker = tracker
             self.key = key
             self.path = [tracker.start.point]
@@ -136,6 +153,11 @@ final class KeyAreaView: UIView {
         /// of a swipe on a key that types (`TouchTracker.isDriftTap`).
         func wouldTap(at time: TimeInterval) -> Bool {
             isStillTapLike || tracker.isDriftTap(at: time)
+        }
+
+        /// Whether the finger may still turn out to be a tap or a swipe (`TouchTracker.isUndecided`).
+        func isUndecided(at time: TimeInterval) -> Bool {
+            !isFinished && !showsAlternates && heldDeletes == 0 && tracker.isUndecided(at: time)
         }
     }
 
@@ -350,11 +372,12 @@ final class KeyAreaView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard !isStatic else { return }
+        defer { performWaitingActions() }
         for touch in touches {
             let point = touch.location(in: self)
             guard let key = LayoutGeometry.key(at: point, in: frames) else { continue }
-            // A new finger finishes earlier taps straight away, so fast typing stays in order.
-            finishPendingTaps(at: touch.timestamp)
+            // A new finger finishes earlier still taps straight away, so fast typing stays in order.
+            finishPendingTaps()
             // Only keys with alternates turn a pause into a long-press; on any other key a
             // pause followed by a swipe is still a swipe.
             let tracker = TouchTracker(
@@ -363,14 +386,16 @@ final class KeyAreaView: UIView {
                 keyHasAlternates: !key.key.alternates.isEmpty,
                 typesOnDrift: Self.typesOnDrift(key)
             )
-            let record = TouchRecord(tracker: tracker, key: key)
-            records[ObjectIdentifier(touch)] = record
+            let id = ObjectIdentifier(touch)
+            let record = TouchRecord(id: id, tracker: tracker, key: key)
+            records[id] = record
+            actions.touchBegan(id)
             keyView(for: key)?.isPressed = true
             delegate?.keyAreaBeganTouch(self)
 
             switch key.key.kind {
             case .backspace:
-                delegate?.keyArea(self, backspace: false)
+                actions.add(.backspace(wholeWord: false), by: id)
                 record.nextBackspace = touch.timestamp + Self.backspaceRepeatDelay
             case .nextKeyboard:
                 delegate?.keyArea(self, globeTouchedWith: event)
@@ -384,6 +409,8 @@ final class KeyAreaView: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // A finger that has gone as far as a swipe no longer holds back later ones.
+        defer { performWaitingActions() }
         for touch in touches {
             guard let record = records[ObjectIdentifier(touch)], !record.isFinished else { continue }
             let samples = event?.coalescedTouches(for: touch) ?? [touch]
@@ -414,8 +441,12 @@ final class KeyAreaView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // The fingers lifting are no longer undecided: their own actions go first, then those
+        // that waited for them.
+        defer { performWaitingActions() }
         for touch in touches {
             guard let record = records.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
+            defer { actions.touchEnded(record.id) }
             keyView(for: record.key)?.isPressed = false
             releasePopup(of: record, quickly: false)
             if record.key.key.kind == .nextKeyboard {
@@ -433,22 +464,32 @@ final class KeyAreaView: UIView {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // A cancelled finger does nothing more and holds nothing back; what it did before still
+        // goes ahead in order.
+        defer { performWaitingActions() }
         for touch in touches {
             guard let record = records.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
             keyView(for: record.key)?.isPressed = false
             releasePopup(of: record, quickly: true)
             if record.tracker.isInCursorMode {
                 isInCursorMode = false
-                delegate?.keyAreaEndedCursorMovement(self)
+                actions.add(.endedCursorMovement, by: record.id)
             }
+            actions.touchEnded(record.id)
         }
         alternatesView.isHidden = true
         if records.isEmpty { stopDisplayLink() }
     }
 
-    /// Ends every touch without acting on it (the layout changed under the fingers).
+    /// Ends every touch without acting on it further (the layout changed under the fingers, or
+    /// the keyboard is going away). What fingers already did and is still waiting goes ahead
+    /// first, in order, so nothing typed is lost.
     func cancelAllTouches() {
-        for record in records.values { keyView(for: record.key)?.isPressed = false }
+        while let action = actions.next(undecided: []) { perform(action) }
+        for record in records.values {
+            keyView(for: record.key)?.isPressed = false
+            actions.touchEnded(record.id)
+        }
         // Before the records go: the popups of fingers still down are found through them.
         hideAllPopups()
         records.removeAll()
@@ -458,15 +499,42 @@ final class KeyAreaView: UIView {
         stopDisplayLink()
     }
 
-    /// Types the keys of fingers still down that would be taps if they lifted now (`time`, when
-    /// the new finger landed): still, or a quick drift short of a swipe. A finger already as far
-    /// as a swipe is left to finish its swipe.
-    private func finishPendingTaps(at time: TimeInterval) {
-        for record in records.values where !record.isFinished && Self.typesOnDrift(record.key) && record.wouldTap(at: time) {
+    /// Types the keys of fingers still down that would be taps if they lifted now, when a new
+    /// finger lands: only fingers still held still. A finger that has drifted may be starting a
+    /// swipe, so it is left to finish; what later fingers do waits for it meanwhile
+    /// (`performWaitingActions`).
+    private func finishPendingTaps() {
+        for record in records.values where !record.isFinished && Self.typesOnDrift(record.key) && record.isStillTapLike {
             record.isFinished = true
             keyView(for: record.key)?.isPressed = false
             releasePopup(of: record, quickly: false)
-            delegate?.keyArea(self, tapped: record.key, at: record.tracker.start.point)
+            actions.add(.tapped(record.key, record.tracker.start.point), by: record.id)
+        }
+    }
+
+    /// Does what fingers did, in the order they touched down, as far as no earlier finger is still
+    /// undecided (a drift that may yet type its key or become a swipe). Such a finger holds the
+    /// others back for at most `GestureThresholds.driftTapMaxDuration`.
+    private func performWaitingActions() {
+        while true {
+            let now = ProcessInfo.processInfo.systemUptime
+            let undecided = Set(records.values.filter { $0.isUndecided(at: now) }.map(\.id))
+            guard let action = actions.next(undecided: undecided) else { return }
+            perform(action)
+        }
+    }
+
+    private func perform(_ action: TouchAction) {
+        guard let delegate else { return }
+        switch action {
+        case .tapped(let key, let point): delegate.keyArea(self, tapped: key, at: point)
+        case .swiped(let direction): delegate.keyArea(self, swiped: direction)
+        case .swipedSpaceBar(let direction): delegate.keyAreaSwipedSpaceBar(self, direction: direction)
+        case .beganCursorMovement: delegate.keyAreaBeganCursorMovement(self)
+        case .movedCursor(let characters): delegate.keyArea(self, movedCursorBy: characters)
+        case .endedCursorMovement: delegate.keyAreaEndedCursorMovement(self)
+        case .backspace(let wholeWord): delegate.keyArea(self, backspace: wholeWord)
+        case .choseAlternate(let text): delegate.keyArea(self, choseAlternate: text)
         }
     }
 
@@ -478,10 +546,10 @@ final class KeyAreaView: UIView {
                 showAlternatesIfAny(for: record)
             case .spaceCursorModeBegan:
                 isInCursorMode = true
-                delegate?.keyAreaBeganCursorMovement(self)
+                actions.add(.beganCursorMovement, by: record.id)
                 if allowsHaptics { selectionFeedback.prepare() }
             case .spaceCursorDrag(let delta) where delta != 0:
-                delegate?.keyArea(self, movedCursorBy: delta)
+                actions.add(.movedCursor(delta), by: record.id)
                 if allowsHaptics { selectionFeedback.selectionChanged() }
             default:
                 break
@@ -494,9 +562,9 @@ final class KeyAreaView: UIView {
             alternatesView.isHidden = true
             if alternatesView.selectedIndex == 0 {
                 // Still on the key's own character: an ordinary (slow) tap, decoded like any other.
-                delegate?.keyArea(self, tapped: record.key, at: record.tracker.start.point)
+                actions.add(.tapped(record.key, record.tracker.start.point), by: record.id)
             } else if let text = alternatesView.selectedAlternate {
-                delegate?.keyArea(self, choseAlternate: text)
+                actions.add(.choseAlternate(text), by: record.id)
             }
             return
         }
@@ -508,21 +576,21 @@ final class KeyAreaView: UIView {
         }
         switch result {
         case .tap, .longPress:
-            delegate?.keyArea(self, tapped: record.key, at: record.tracker.start.point)
+            actions.add(.tapped(record.key, record.tracker.start.point), by: record.id)
         case .swipe(let direction, _):
             flash()
-            delegate?.keyArea(self, swiped: direction)
+            actions.add(.swiped(direction), by: record.id)
         case .spaceQuickSwipe(let direction):
             flash()
-            delegate?.keyAreaSwipedSpaceBar(self, direction: direction)
+            actions.add(.swipedSpaceBar(direction), by: record.id)
         case .spaceCursorDrag(let delta):
-            if delta != 0 { delegate?.keyArea(self, movedCursorBy: delta) }
+            if delta != 0 { actions.add(.movedCursor(delta), by: record.id) }
             isInCursorMode = false
-            delegate?.keyAreaEndedCursorMovement(self)
+            actions.add(.endedCursorMovement, by: record.id)
         case .spaceCursorModeBegan, .none:
             if record.tracker.isInCursorMode {
                 isInCursorMode = false
-                delegate?.keyAreaEndedCursorMovement(self)
+                actions.add(.endedCursorMovement, by: record.id)
             }
         }
     }
@@ -542,6 +610,8 @@ final class KeyAreaView: UIView {
     }
 
     @objc private func tick() {
+        // A finger down too long to type its key no longer holds back later ones.
+        defer { performWaitingActions() }
         let now = ProcessInfo.processInfo.systemUptime
         for record in records.values where !record.isFinished {
             if let event = record.tracker.tick(at: now) {
@@ -553,7 +623,7 @@ final class KeyAreaView: UIView {
             }
             if record.key.key.kind == .backspace, now >= record.nextBackspace {
                 let wholeWord = now - record.tracker.start.time >= Self.backspaceWordDelay
-                delegate?.keyArea(self, backspace: wholeWord)
+                actions.add(.backspace(wholeWord: wholeWord), by: record.id)
                 record.nextBackspace = now + (wholeWord ? Self.backspaceWordInterval : Self.backspaceRepeatInterval)
             }
             deleteHeldSwipeIfDue(record, now: now)
@@ -595,7 +665,7 @@ final class KeyAreaView: UIView {
         }
         record.heldDeletes += 1
         flash()
-        delegate?.keyArea(self, swiped: .left)
+        actions.add(.swiped(.left), by: record.id)
         let intervals = Self.swipeDeleteIntervals
         record.nextHeldDelete = now + intervals[min(record.heldDeletes - 1, intervals.count - 1)]
     }

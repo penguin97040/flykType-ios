@@ -211,6 +211,18 @@ public struct TouchTracker: Sendable {
             && time - start.time < thresholds.driftTapMaxDuration
     }
 
+    /// The touch has drifted further than a tap, but if it lifted at `time` it could still type
+    /// its key as a quick drift, or it could go on to be a swipe: what it means is open until it
+    /// lifts, goes as far as the longer swipe distance, or is down for `driftTapMaxDuration`.
+    /// What later fingers do waits for it meanwhile (`TouchActionQueue`), so letters stay in
+    /// order without the start of a real swipe being typed as a letter.
+    public func isUndecided(at time: TimeInterval) -> Bool {
+        typesOnDrift && touchCount == 1 && !isLongPress && !isInCursorMode
+            && maxDistance >= thresholds.tapMaxMovement
+            && maxDistance < max(thresholds.swipeMinDistance, thresholds.swipeMinDistanceVertical)
+            && time - start.time < thresholds.driftTapMaxDuration
+    }
+
     /// The swipe direction for a movement, or nil if it is too diagonal. Doesn't check the
     /// distance.
     public static func swipeDirection(dx: CGFloat, dy: CGFloat, maxAngle: Double) -> SwipeDirection? {

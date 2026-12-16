@@ -40,6 +40,36 @@ import Testing
     func catchUp() { shown = nil }
 }
 
+/// A host whose shared context lags `lag` cursor moves behind, reporting each state in between
+/// as it catches up.
+@MainActor final class LagByMovesDocument: TextDocument {
+    let inner: InMemoryTextDocument
+    var lag: Int
+    private var states: [(before: String, after: String)] = []
+    init(_ inner: InMemoryTextDocument, lag: Int) {
+        self.inner = inner
+        self.lag = lag
+    }
+    private var shown: (before: String, after: String) {
+        // `states` ends with the state now, after the last move.
+        let i = states.count - lag
+        if states.isEmpty || i >= states.count { return (inner.before, inner.after) }
+        return states[max(0, i)]
+    }
+    var documentContextBeforeInput: String? { shown.before }
+    var documentContextAfterInput: String? { shown.after.isEmpty ? nil : shown.after }
+    var selectedText: String? { nil }
+    var hasText: Bool { inner.hasText }
+    var traits: TextFieldTraits { inner.traits }
+    func insertText(_ text: String) { inner.insertText(text) }
+    func deleteBackward() { inner.deleteBackward() }
+    func adjustTextPosition(byCharacterOffset offset: Int) {
+        if states.isEmpty { states.append((inner.before, inner.after)) }
+        inner.adjustTextPosition(byCharacterOffset: offset)
+        states.append((inner.before, inner.after))
+    }
+}
+
 /// Swipe down or up with no word in progress picks up the word before the cursor from the text,
 /// so a word typed earlier can still be changed.
 @MainActor
@@ -426,6 +456,48 @@ extension PickUpWordTests {
         #expect(inside.document.before == "I like brow")
     }
 
+    @Test func aContextCutByCharactersAfterEmojiIsntTakenAsWhole() {
+        // Emoji are two UTF-16 units each, so a context of six emoji is longer in units than
+        // the six letters the host shares later; it is no longer in characters.
+        let h = EngineHarness(text: "😀😀😀😀😀😀 thebrowns", resources: PickUpWordTests.resources())
+        h.document.contextLimit = 6
+        h.document.setCursor(characterIndex: 6)
+        h.engine.documentDidChange()
+        h.document.setCursor(characterIndex: h.text.count)
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(h.text == "😀😀😀😀😀😀 thebrowns")
+    }
+
+    @Test func anotherFieldStartsTheLongestContextAgain() {
+        let h = EngineHarness(text: "I like these browns", resources: PickUpWordTests.resources())
+        h.engine.documentDidChange()
+        // The host moves to another field without the keyboard being set up again; it shares
+        // only six characters there.
+        h.document.traits = TextFieldTraits(returnKey: .send)
+        h.document.replaceAll(with: "thebrowns")
+        h.document.contextLimit = 6
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(h.text == "thebrowns")
+    }
+
+    @Test func aSwipeInsideTheFirstWordPicksItUp() {
+        // "bro" is known to start the text (the host has shared more), but "browns", once the
+        // cursor is at its end, is longer than anything shared so far.
+        let h = EngineHarness(text: "browns fox", resources: PickUpWordTests.resources())
+        h.document.setCursor(characterIndex: 5)
+        h.engine.documentDidChange()
+        h.document.setCursor(characterIndex: 3)
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(h.document.before == "brown")
+        #expect(h.text == "brown fox")
+    }
+
     @Test func aWordAtTheStartOfTheContextIsPickedUpWhenItIsKnownToStartThere() {
         // The host has shared more before, so this shorter context is the whole text.
         let h = EngineHarness(text: "browns fox jumps", resources: PickUpWordTests.resources())
@@ -465,6 +537,95 @@ extension PickUpWordTests {
         h.engine.swipe(.up)
         #expect(inner.text == "cat dog")
         #expect(inner.before == "cat ")
+    }
+
+    @Test func aHostSeveralMovesBehindChangesNothing() {
+        // The reviewer's case: the host shows each state in between, three moves behind, so
+        // part way through it shows the cursor after "browns" while it is really after "brow".
+        for step in [0.0, 1.0] {
+            let h = EngineHarness(text: "", resources: PickUpWordTests.resources())
+            h.clock.step = step
+            let inner = InMemoryTextDocument("xx browns fox")
+            let lagging = LagByMovesDocument(inner, lag: 3)
+            h.engine.setDocument(lagging)
+            h.engine.documentDidChange()
+            h.engine.beginCursorMovement()
+            for _ in 0..<6 {
+                h.engine.moveCursor(by: -1)
+                h.engine.documentDidChange()
+            }
+            h.engine.endCursorMovement()
+            h.engine.documentDidChange()
+            #expect(h.state.suggestionKind != .committedWord)
+            h.engine.swipe(.down)
+            h.engine.documentDidChange()
+            h.engine.swipe(.up)
+            #expect(inner.text == "xx browns fox")
+            #expect(inner.before == "xx brow")
+            // Once the host shows where the cursor really is, a swipe inside the word works.
+            lagging.lag = 0
+            h.engine.documentDidChange()
+            h.engine.swipe(.down)
+            h.engine.documentDidChange()
+            #expect(inner.text == "xx brown fox", "step \(step)")
+        }
+    }
+
+    @Test func aDragPastTheEndStillShowsTheWord() {
+        // The space bar dragged right with the cursor already at the end: nothing moves, so the
+        // word before the cursor is shown and can be changed.
+        for nilAtEnd in [false, true] {
+            let h = EngineHarness(text: "I like browns", resources: PickUpWordTests.resources())
+            if nilAtEnd { h.engine.setDocument(NilAtEndDocument(h.document)) }
+            h.engine.documentDidChange()
+            h.engine.beginCursorMovement()
+            h.engine.moveCursor(by: 2)
+            h.engine.endCursorMovement()
+            h.engine.documentDidChange()
+            #expect(h.state.suggestionKind == .committedWord)
+            #expect(h.state.suggestions.first == "browns")
+            h.engine.swipe(.down)
+            h.engine.documentDidChange()
+            #expect(h.text == "I like brown")
+        }
+    }
+
+    @Test func aDragBackIntoTheSentenceBeforeWorksWhereTheHostSharesOneSentence() {
+        // Like Apple Notes: the context goes back only to the start of the sentence, so a move
+        // past it goes on past text the keyboard hasn't seen.
+        let h = EngineHarness(text: "I saw browns. The fox", resources: PickUpWordTests.resources())
+        h.engine.setDocument(SentenceContextDocument(h.document))
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: -8)
+        h.engine.documentDidChange()
+        #expect(h.document.before == "I saw browns.")
+        h.engine.moveCursor(by: -1)
+        h.engine.documentDidChange()
+        h.engine.endCursorMovement()
+        #expect(h.state.suggestionKind == .committedWord)
+        h.engine.swipe(.down)
+        #expect(h.text == "I saw brown. The fox")
+    }
+
+    @Test func aDragOverEmojiMovesByWholeCharacters() {
+        let h = EngineHarness(text: "", resources: PickUpWordTests.resources())
+        h.clock.step = 0
+        let inner = InMemoryTextDocument("browns 😀😀 x")
+        let lagging = LaggingCursorDocument(inner)
+        h.engine.setDocument(lagging)
+        h.engine.beginCursorMovement()
+        // The host still shows the cursor at the end for all three moves.
+        h.engine.moveCursor(by: -2)
+        h.engine.moveCursor(by: -2)
+        h.engine.moveCursor(by: -1)
+        h.engine.endCursorMovement()
+        #expect(inner.before == "browns")
+        lagging.catchUp()
+        h.engine.documentDidChange()
+        #expect(h.state.suggestionKind == .committedWord)
+        h.engine.swipe(.down)
+        #expect(inner.text == "brown 😀😀 x")
     }
 
     @Test func theWordIsShownOnceTheHostCatchesUp() {
@@ -544,6 +705,26 @@ extension PickUpWordTests {
         #expect(user.items().isEmpty)
     }
 
+    @Test func goingBackToTheLettersTypedOfAWordCommittedLatelyKeepsThem() throws {
+        // "teh" was corrected to "the"; picked up again, its first item is "teh" as typed, so
+        // choosing it is keeping it on purpose and learns it at once, as for a word just committed.
+        let h = EngineHarness(text: "so ", resources: PickUpWordTests.resources())
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        h.typeNotifying("teh ")
+        #expect(h.text == "so the ")
+        h.document.setCursor(characterIndex: 0)
+        h.engine.documentDidChange()
+        h.document.setCursor(characterIndex: h.text.count)
+        h.engine.swipe(.up)
+        #expect(h.state.suggestions.first == "teh")
+        for _ in 0..<h.state.suggestions.count where h.state.selectedIndex != 0 {
+            h.engine.swipe(.up)
+        }
+        #expect(h.text == "so teh ")
+        let minimum = DecoderTuning().learnedWordMinimumUses
+        #expect(user.info(for: "teh")?.uses == minimum)
+    }
+
     @Test func lookingAtAWordCommittedLatelyKeepsItsUse() throws {
         let h = EngineHarness(text: "so ", resources: PickUpWordTests.resources())
         let user = try #require(h.resources.userDictionary(for: .enNZ))
@@ -559,5 +740,58 @@ extension PickUpWordTests {
         #expect(h.text == "so browns ")
         #expect(user.info(for: "browns")?.uses == 1)
         #expect(user.info(for: "brown") == nil)
+    }
+}
+
+/// Working out where the space bar moved the cursor, and when the host shows it.
+@Suite struct CursorMoveTests {
+    private func context(_ before: String?, _ after: String?) -> CursorMove.Context {
+        CursorMove.Context(before: before, after: after)
+    }
+
+    @Test func aMoveWithinTheContextIsExpectedExactly() {
+        let left = CursorMove.plan(characters: -2, before: "xx browns", after: " fox")
+        #expect(left.units == -2)
+        #expect(left.expected == [CursorMove.Expected(before: "xx brow", after: "ns fox")])
+        let move = CursorMove(expected: left.expected, until: 0)
+        #expect(move.exact?.before == "xx brow")
+        #expect(move.isShown(in: context("xx brow", "ns fox")))
+        // A host that cuts its context short still shows it.
+        #expect(move.isShown(in: context("brow", "ns f")))
+        // The state before the move, or part way, doesn't.
+        #expect(!move.isShown(in: context("xx browns", " fox")))
+        #expect(!move.isShown(in: context("xx brown", "s fox")))
+        #expect(!move.isShown(in: context(nil, nil)))
+    }
+
+    @Test func emojiMoveByTheirUnits() {
+        #expect(CursorMove.plan(characters: -2, before: "a 😀😀", after: "").units == -4)
+        #expect(CursorMove.plan(characters: 1, before: "a", after: "🇳🇿 b").units == 4)
+    }
+
+    @Test func aMovePastTheEndExpectsNoChangeOrTextNotSeen() {
+        let right = CursorMove.plan(characters: 2, before: "I like browns", after: "")
+        #expect(right.units == 2)
+        let move = CursorMove(expected: right.expected, until: 0)
+        // At the end of the text nothing moves.
+        #expect(move.isShown(in: context("I like browns", nil)))
+        #expect(move.exact == nil)
+        // Or the host had cut its after-context short and the cursor went on.
+        #expect(move.isShown(in: context("I like brownsab", "c")))
+        #expect(!move.isShown(in: context("I like brownsa", "bc")))
+
+        let left = CursorMove.plan(characters: -3, before: "ab", after: " cd")
+        #expect(left.units == -3)
+        let back = CursorMove(expected: left.expected, until: 0)
+        #expect(back.isShown(in: context("", "ab cd")))
+        #expect(back.isShown(in: context("Hi.", " ab cd")))
+        #expect(!back.isShown(in: context("ab", " cd")))
+    }
+
+    @Test func aMoveWithNoContextIsNeverShown() {
+        let plan = CursorMove.plan(characters: -3, before: nil, after: "")
+        #expect(plan.units == -3)
+        #expect(plan.expected.isEmpty)
+        #expect(!CursorMove(expected: plan.expected, until: 0).isShown(in: context("", "")))
     }
 }

@@ -245,3 +245,127 @@ import Testing
         #expect(GestureClassifier.classify(samples, startedOnSpaceBar: true) == .spaceQuickSwipe(.right))
     }
 }
+
+/// Fingers on the keys act in the order they touched down, even while an earlier finger has
+/// drifted and may still turn out to be a tap or the start of a swipe.
+@Suite struct TouchOrderTests {
+    let origin = CGPoint(x: 200, y: 100)
+
+    @Test func aDriftIsUndecidedUntilItIsASwipeOrTooLong() {
+        var tracker = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: false, typesOnDrift: true)
+        // Still: decided (a tap).
+        _ = tracker.move(to: TouchSample(CGPoint(x: 210, y: 100), 0.05))
+        #expect(!tracker.isUndecided(at: 0.05))
+        // Further than a tap, short of a swipe: open.
+        _ = tracker.move(to: TouchSample(CGPoint(x: 222, y: 100), 0.1))
+        #expect(tracker.isUndecided(at: 0.1))
+        // Too long to type its key.
+        #expect(!tracker.isUndecided(at: 0.31))
+        // As far as the longer (vertical) swipe distance: a swipe, whichever way it goes on.
+        _ = tracker.move(to: TouchSample(CGPoint(x: 241, y: 100), 0.15))
+        #expect(!tracker.isUndecided(at: 0.15))
+        // Never on a key that acts, nor the space bar.
+        var other = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: false)
+        _ = other.move(to: TouchSample(CGPoint(x: 222, y: 100), 0.1))
+        #expect(!other.isUndecided(at: 0.1))
+        var space = TouchTracker(start: TouchSample(origin, 0), startedOnSpaceBar: true, typesOnDrift: true)
+        _ = space.move(to: TouchSample(CGPoint(x: 222, y: 100), 0.1))
+        #expect(!space.isUndecided(at: 0.1))
+    }
+
+    /// Takes everything that can go ahead now.
+    private func drain(_ queue: inout TouchActionQueue<Int, String>, undecided: Set<Int> = []) -> [String] {
+        var done: [String] = []
+        while let action = queue.next(undecided: undecided) { done.append(action) }
+        return done
+    }
+
+    @Test func nothingWaitsWithoutAnUndecidedFinger() {
+        var queue = TouchActionQueue<Int, String>()
+        queue.touchBegan(1)
+        queue.add("k", by: 1)
+        #expect(drain(&queue) == ["k"])
+        queue.touchEnded(1)
+        queue.add("t", by: 2)
+        #expect(drain(&queue) == ["t"])
+        #expect(queue.count == 0)
+    }
+
+    @Test func aLaterTapWaitsForAnEarlierSwipe() {
+        // The reviewer's case: the right thumb starts a swipe right on "k" (drifting, undecided)
+        // when the left thumb taps "t".
+        var queue = TouchActionQueue<Int, String>()
+        queue.touchBegan(1)
+        queue.touchBegan(2)
+        queue.add("t", by: 2)
+        queue.touchEnded(2)
+        #expect(drain(&queue, undecided: [1]).isEmpty)
+        // The thumb lifts as a swipe: the swipe goes first, then the tap that waited.
+        queue.add("swipe right", by: 1)
+        queue.touchEnded(1)
+        #expect(drain(&queue) == ["swipe right", "t"])
+    }
+
+    @Test func anEarlierDriftThatTypesComesFirst() {
+        var queue = TouchActionQueue<Int, String>()
+        queue.touchBegan(1)
+        queue.touchBegan(2)
+        queue.touchBegan(3)
+        queue.add("h", by: 2)
+        queue.add("e", by: 3)
+        #expect(drain(&queue, undecided: [1]).isEmpty)
+        queue.add("t", by: 1)
+        queue.touchEnded(1)
+        #expect(drain(&queue) == ["t", "h", "e"])
+    }
+
+    @Test func waitingTapsGoWhenTheEarlierFingerIsDecidedWhileStillDown() {
+        // The earlier finger went as far as a swipe, or was down too long to be a tap: the
+        // waiting taps go at once; its own swipe comes when it lifts.
+        var queue = TouchActionQueue<Int, String>()
+        queue.touchBegan(1)
+        queue.touchBegan(2)
+        queue.add("a", by: 2)
+        queue.add("b", by: 2)
+        #expect(drain(&queue, undecided: [1]).isEmpty)
+        #expect(drain(&queue) == ["a", "b"])
+        queue.add("swipe left", by: 1)
+        #expect(drain(&queue) == ["swipe left"])
+    }
+
+    @Test func onlyEarlierFingersHoldOthersBack() {
+        var queue = TouchActionQueue<Int, String>()
+        queue.touchBegan(1)
+        queue.touchBegan(2)
+        // Finger 2 is undecided, but finger 1 touched down first.
+        queue.add("q", by: 1)
+        #expect(drain(&queue, undecided: [2]) == ["q"])
+    }
+
+    @Test func aCancelledFingerHoldsNothingBackAndNothingIsLost() {
+        var queue = TouchActionQueue<Int, String>()
+        queue.touchBegan(1)
+        queue.touchBegan(2)
+        queue.add("x", by: 2)
+        queue.touchEnded(2)
+        #expect(drain(&queue, undecided: [1]).isEmpty)
+        // Finger 1 is cancelled: it does nothing and no longer counts as undecided.
+        queue.touchEnded(1)
+        #expect(drain(&queue, undecided: [1]) == ["x"])
+        #expect(drain(&queue) == [])
+    }
+
+    @Test func aReusedFingerIdentityKeepsTheOrder() {
+        // A touch object's identity can come back for a later touch.
+        var queue = TouchActionQueue<Int, String>()
+        queue.touchBegan(1)
+        queue.touchBegan(2)
+        queue.add("y", by: 2)
+        queue.touchEnded(2)
+        queue.touchBegan(2)
+        queue.add("z", by: 2)
+        #expect(drain(&queue, undecided: [1]).isEmpty)
+        queue.touchEnded(1)
+        #expect(drain(&queue) == ["y", "z"])
+    }
+}
