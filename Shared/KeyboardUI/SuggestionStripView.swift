@@ -59,7 +59,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     private let quickEmptyLabel = UILabel()
     private var quickInserts: [QuickInsert] = []
     private var quickButtons: [QuickInsertButton] = []
-    private let pageDots = PageDotsView()
+    private let pageChevron = PageChevronView()
     private lazy var modePan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
     /// Which way the page being dragged in comes from: +1 from the right, -1 from the left.
     private var dragSide: CGFloat = 0
@@ -88,8 +88,10 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     static let correctionRowFraction: CGFloat = 0.4
     /// Display order of the predictions, left to right: the best in the middle.
     static let predictionOrder = [1, 0, 2]
-    /// Room kept at the right edge for the page dots.
-    static let dotsWidth: CGFloat = 14
+    /// Room kept at the right edge for the page chevron.
+    static let chevronWidth: CGFloat = 14
+    /// Space left between the end of the row divider and the page chevron.
+    static let dividerGap: CGFloat = 6
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -135,8 +137,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         quickPage.isHidden = true
         addSubview(quickPage)
 
-        pageDots.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(dotsTapped)))
-        addSubview(pageDots)
+        pageChevron.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(chevronTapped)))
+        addSubview(pageChevron)
 
         modePan.delegate = self
         addGestureRecognizer(modePan)
@@ -170,7 +172,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     private var pageFrame: CGRect {
-        CGRect(x: 0, y: 0, width: max(0, bounds.width - Self.dotsWidth), height: bounds.height)
+        CGRect(x: 0, y: 0, width: max(0, bounds.width - Self.chevronWidth), height: bounds.height)
     }
 
     override func layoutSubviews() {
@@ -180,8 +182,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         if quickPage.transform == .identity { quickPage.frame = page }
         let correctionHeight = (bounds.height * Self.correctionRowFraction).rounded()
         let predictionHeight = bounds.height - correctionHeight
-        // Centred on the strip, clear of the dots on both sides.
-        predictionRow.frame = CGRect(x: Self.dotsWidth, y: 0, width: max(0, suggestionsPage.bounds.width - Self.dotsWidth), height: predictionHeight)
+        // Centred on the strip, clear of the chevron on both sides.
+        predictionRow.frame = CGRect(x: Self.chevronWidth, y: 0, width: max(0, suggestionsPage.bounds.width - Self.chevronWidth), height: predictionHeight)
         correctionClip.frame = CGRect(x: 0, y: predictionHeight, width: suggestionsPage.bounds.width, height: correctionHeight)
         // Keep the slide (the bounds' origin) while resizing.
         correctionRow.bounds.size = correctionClip.bounds.size
@@ -192,13 +194,17 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         // One physical pixel, on the pixel grid. The row divider spans the prediction row, so it
         // is centred on the strip like the words; the bottom one spans the whole strip.
         let pixel = 1 / max(traitCollection.displayScale, 1)
-        rowDivider.frame = CGRect(x: predictionRow.frame.minX, y: predictionHeight - pixel, width: predictionRow.frame.width, height: pixel)
+        // Stops short of the chevron by the same gap on both sides, and the chevron sits level with it.
+        let dividerY = predictionHeight - pixel
+        rowDivider.frame = CGRect(x: predictionRow.frame.minX + Self.dividerGap, y: dividerY,
+                                  width: max(0, predictionRow.frame.width - 2 * Self.dividerGap), height: pixel)
+        pageChevron.centreY = dividerY + pixel / 2
         bottomDivider.frame = CGRect(x: 0, y: bounds.height - pixel, width: bounds.width, height: pixel)
         layoutPredictions()
         quickScroll.frame = quickPage.bounds
-        // Inset by the dots' width on both sides, so the message is centred on the strip.
-        quickEmptyLabel.frame = quickPage.bounds.inset(by: UIEdgeInsets(top: 0, left: Self.dotsWidth + 6, bottom: 0, right: 6))
-        pageDots.frame = CGRect(x: page.maxX, y: 0, width: Self.dotsWidth, height: bounds.height)
+        // Inset by the chevron's width on both sides, so the message is centred on the strip.
+        quickEmptyLabel.frame = quickPage.bounds.inset(by: UIEdgeInsets(top: 0, left: Self.chevronWidth + 6, bottom: 0, right: 6))
+        pageChevron.frame = CGRect(x: page.maxX, y: 0, width: Self.chevronWidth, height: bounds.height)
         noticeView.frame = bounds
         searchView.frame = bounds
         layoutItems()
@@ -218,8 +224,8 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         capsule.backgroundColor = style.accent
         rowDivider.backgroundColor = style.divider
         bottomDivider.backgroundColor = style.divider
-        pageDots.colour = style.text
-        pageDots.language = state.language
+        pageChevron.colour = style.text
+        pageChevron.language = state.language
         if state.predictions != predictions || styleChanged {
             predictions = state.predictions
             updatePredictions()
@@ -336,7 +342,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     }
 
     /// The strip's centre, in the corrections' clip coordinates. The page stops short of the
-    /// dots on the right, so this is right of the page's own centre.
+    /// chevron on the right, so this is right of the page's own centre.
     private var centreX: CGFloat { bounds.width / 2 }
 
     /// How long the corrections take to slide to a new selection.
@@ -439,9 +445,9 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             widths[index] = width
             remaining -= width
         }
-        // Centred on the strip when they all fit clear of the dots; otherwise from the left.
+        // Centred on the strip when they all fit clear of the chevron; otherwise from the left.
         let rowWidth = widths.map { min($0, available) }.reduce(0, +) + spacing * CGFloat(quickButtons.count - 1)
-        let fits = rowWidth <= bounds.width - 2 * (Self.dotsWidth + Self.horizontalInset)
+        let fits = rowWidth <= bounds.width - 2 * (Self.chevronWidth + Self.horizontalInset)
         var x = fits ? (bounds.width / 2 - rowWidth / 2).rounded() : Self.horizontalInset
         let capsuleHeight = min(34, height - 8)
         for (button, width) in zip(quickButtons, widths) {
@@ -456,7 +462,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         guard newMode != mode else { return }
         mode = newMode
         pageMoveGeneration += 1
-        pageDots.selected = newMode == .suggestions ? 0 : 1
+        pageChevron.selected = newMode == .suggestions ? 0 : 1
         let incoming = newMode == .suggestions ? suggestionsPage : quickPage
         let outgoing = newMode == .suggestions ? quickPage : suggestionsPage
         incoming.layer.removeAllAnimations()
@@ -551,7 +557,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
                 && velocity * towardsOther > -200
             if finishes {
                 mode = mode == .suggestions ? .quickInserts : .suggestions
-                pageDots.selected = mode == .suggestions ? 0 : 1
+                pageChevron.selected = mode == .suggestions ? 0 : 1
                 guard animates else {
                     current.transform = .identity
                     other.transform = .identity
@@ -577,7 +583,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    @objc private func dotsTapped() {
+    @objc private func chevronTapped() {
         setMode(mode == .suggestions ? .quickInserts : .suggestions, animated: true)
     }
 
@@ -663,7 +669,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         searchView.isHidden = !isSearching
         suggestionsPage.alpha = isSearching ? 0 : 1
         quickPage.alpha = isSearching ? 0 : 1
-        pageDots.isHidden = isSearching
+        pageChevron.isHidden = isSearching
         guard let query else {
             searchCaret.layer.removeAllAnimations()
             return
@@ -807,10 +813,16 @@ final class QuickInsertButton: UIControl {
     }
 }
 
-/// Two small dots at the strip's edge, one filled, showing which page is showing.
-final class PageDotsView: UIView {
-    var selected = 0 { didSet { setNeedsDisplay() } }
+/// A small chevron at the strip's edge pointing to the other page: right (quick inserts) on the
+/// suggestions page, left (back to suggestions) on the quick inserts page. Tapping it switches.
+final class PageChevronView: UIView {
+    /// 0 is the suggestions page, 1 the quick inserts page.
+    var selected = 0 { didSet { if selected != oldValue { setNeedsDisplay() } } }
     var colour: UIColor = .label { didSet { setNeedsDisplay() } }
+    /// Where the chevron is centred on the suggestions page, in this view's coordinates (the
+    /// strip's row divider, so the line leads into it). Nil, and always on the quick inserts
+    /// page, centres it in the view.
+    var centreY: CGFloat? { didSet { if centreY != oldValue { setNeedsDisplay() } } }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -835,22 +847,21 @@ final class PageDotsView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     override func draw(_ rect: CGRect) {
-        let size: CGFloat = 4.5
-        let gap: CGFloat = 4
-        let x = bounds.midX - size / 2 - 2
-        let top = bounds.midY - size - gap / 2
-        for index in 0..<2 {
-            let dot = CGRect(x: x, y: top + CGFloat(index) * (size + gap), width: size, height: size)
-            let path = UIBezierPath(ovalIn: dot)
-            if index == selected {
-                colour.withAlphaComponent(0.6).setFill()
-                path.fill()
-            } else {
-                colour.withAlphaComponent(0.3).setStroke()
-                path.lineWidth = 1
-                UIBezierPath(ovalIn: dot.insetBy(dx: 0.5, dy: 0.5)).stroke()
-            }
-        }
+        let halfHeight: CGFloat = 4.5
+        let depth: CGFloat = 4
+        let midX = bounds.midX
+        let midY = (selected == 0 ? centreY : nil) ?? bounds.midY
+        // Pointing right on the suggestions page, left on the quick inserts page.
+        let direction: CGFloat = selected == 0 ? 1 : -1
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: midX - direction * depth / 2, y: midY - halfHeight))
+        path.addLine(to: CGPoint(x: midX + direction * depth / 2, y: midY))
+        path.addLine(to: CGPoint(x: midX - direction * depth / 2, y: midY + halfHeight))
+        path.lineWidth = 1.5
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        colour.withAlphaComponent(0.45).setStroke()
+        path.stroke()
     }
 }
 
