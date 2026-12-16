@@ -14,8 +14,13 @@ let rawFolder = URL(fileURLWithPath: arguments[1])
 let outFolder = URL(fileURLWithPath: arguments[2])
 let fontsFolder = URL(fileURLWithPath: arguments[3])
 
-for name in ["Geist-Regular.ttf", "Geist-SemiBold.ttf"] {
-    CTFontManagerRegisterFontsForURL(fontsFolder.appendingPathComponent(name) as CFURL, .process, nil)
+for name in ["Geist-Regular", "Geist-SemiBold"] {
+    CTFontManagerRegisterFontsForURL(fontsFolder.appendingPathComponent("\(name).ttf") as CFURL, .process, nil)
+    // Without the font, Core Text would quietly use a system font instead.
+    guard CTFontCopyPostScriptName(CTFontCreateWithName(name as CFString, 12, nil)) as String == name else {
+        FileHandle.standardError.write("couldn't load \(name) from \(fontsFolder.path)\n".data(using: .utf8)!)
+        exit(1)
+    }
 }
 
 func loadImage(_ name: String) -> CGImage {

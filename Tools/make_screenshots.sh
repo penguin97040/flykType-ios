@@ -63,8 +63,12 @@ if [ "${1:-}" != "--frame-only" ]; then
         -flykPlaygroundText "Привет! Встретимся завтра на " -flykPlaygroundTaps "пляде "
     # Start the emoji panel without the simulator's recent emoji (this only touches the flykUI
     # simulator's copy of the app's shared folder).
-    group=$(xcrun simctl get_app_container "$PRO" "$BUNDLE" groups | awk '{print $2}')
-    [ -n "$group" ] && rm -f "$group/RecentEmoji.json"
+    group=$(xcrun simctl get_app_container "$PRO" "$BUNDLE" groups | awk 'NR == 1 {print $2}') || group=
+    if [ -n "$group" ]; then
+        rm -f "$group/RecentEmoji.json"
+    else
+        echo "warning: couldn't find the app's shared folder; the emoji shot keeps any recent emoji" >&2
+    fi
     shot emoji "$PRO" dark -flykPlayground YES -flykTheme kowhai -flykKeyStyle joined -flykEmojiPanel YES \
         -flykPlaygroundText "Kia ora! Fish and chips at the beach tonight "
     shot quick-inserts "$PRO" light -flykPlayground YES -flykTheme kowhai -flykKeyStyle joined -flykSampleQuickInserts YES \
