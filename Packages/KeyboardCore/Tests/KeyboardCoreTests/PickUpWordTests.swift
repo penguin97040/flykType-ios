@@ -597,11 +597,13 @@ extension PickUpWordTests {
         }
     }
 
-    @Test func aDragPastTheEndShowsNothing() {
+    @Test func aDragPastTheEndShowsNothingUntilTheHostSettles() {
         // The space bar dragged right with the cursor already at the end: nothing moves, which
-        // can't be told from a host that hasn't shown the move yet, so nothing is read.
+        // can't be told from a host that hasn't shown the move yet, so nothing is read until the
+        // host has shown the same thing for `lostSettleInterval`.
         for nilAtEnd in [false, true] {
             let h = EngineHarness(text: "I like browns", resources: PickUpWordTests.resources())
+            h.clock.step = 0
             if nilAtEnd { h.engine.setDocument(NilAtEndDocument(h.document)) }
             h.engine.documentDidChange()
             h.engine.beginCursorMovement()
@@ -612,6 +614,10 @@ extension PickUpWordTests {
             h.engine.swipe(.down)
             h.engine.documentDidChange()
             #expect(h.text == "I like browns")
+            h.clock.now += TypingEngine.lostSettleInterval + 0.1
+            h.engine.swipe(.down)
+            h.engine.documentDidChange()
+            #expect(h.text == "I like brown")
         }
     }
 
@@ -647,10 +653,11 @@ extension PickUpWordTests {
         #expect(inner.text == "I like browns\nfox")
     }
 
-    @Test func aDragPastTheStartAndBackShowsTheWordOnAHostThatKeepsUp() {
-        // Past the start of the text the host shows something no lagging host could, so the
-        // drag back carries on from what it shows.
+    @Test func aDragPastTheStartAndBackShowsTheWordOnceTheHostSettles() {
+        // Past the start of the text where the cursor is isn't known, however well the host
+        // keeps up: what it shows is read once it has shown the same thing for a while.
         let h = EngineHarness(text: "browns fox", resources: PickUpWordTests.resources())
+        h.clock.step = 0
         h.engine.setDocument(NilAtStartDocument(h.document))
         h.engine.documentDidChange()
         h.engine.beginCursorMovement()
@@ -659,6 +666,12 @@ extension PickUpWordTests {
         h.engine.endCursorMovement()
         h.engine.documentDidChange()
         #expect(h.document.before == "browns")
+        #expect(h.state.suggestionKind != .committedWord)
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(h.text == "browns fox")
+        h.clock.now += TypingEngine.lostSettleInterval + 0.1
+        h.engine.documentDidChange()
         #expect(h.state.suggestionKind == .committedWord)
         h.engine.swipe(.down)
         h.engine.documentDidChange()

@@ -50,6 +50,10 @@ public final class TypingEngine {
     /// After the host shows a space-bar move, the text is changed in place only while it still
     /// shows it, for this long (`shownCursorMove`).
     static let shownMoveInterval: TimeInterval = 1
+    /// After a space-bar drag that went past what the host shared, where the cursor is isn't
+    /// known (`CursorMove.isLost`); once the drag has ended, what the host shows is read only
+    /// after it has shown just that for this long.
+    static let lostSettleInterval: TimeInterval = 1.5
 
     // MARK: Private state
 
@@ -919,12 +923,11 @@ public final class TypingEngine {
             guard hostAllowsEditAfterCursorMove() else { return }
             forgetCursorMove()
             replaceLiveWord(current, with: index)
-        } else {
+        } else if livePunctuation != nil, Self.punctuationCycle.indices.contains(index) {
             forgetCursorMove()
-            if livePunctuation != nil, Self.punctuationCycle.indices.contains(index) {
-                replaceLivePunctuation(with: Self.punctuationCycle[index])
-            }
+            replaceLivePunctuation(with: Self.punctuationCycle[index])
         }
+        // A tap that changes nothing keeps the move, so a host still catching up isn't read.
     }
 
     /// Types a prediction from the top row and a space. A word in progress is replaced by it.
@@ -997,6 +1000,10 @@ public final class TypingEngine {
     /// The space bar went into cursor mode: the word in progress is left as typed.
     public func beginCursorMovement() {
         resetWordState()
+        // A new drag after one that lost the cursor plans afresh from what the host shows if the
+        // host has settled since (`hostShowsCursorMove`); a host still catching up may show a
+        // place the cursor has left, so until then the new drag is lost too.
+        if cursorMove?.isLost == true { _ = hostShowsCursorMove() }
         isMovingCursor = true
         dragTrail = CursorMove.Trail()
         publish()
@@ -1011,6 +1018,8 @@ public final class TypingEngine {
         // reports from now on that isn't on the way is a fresh report (`hostShowsCursorMove`).
         _ = hostShowsCursorMove()
         cursorMove?.dragEnded = true
+        // A lost cursor's wait for the host to settle starts no earlier than now.
+        if cursorMove?.isLost == true { cursorMove?.settledSince = clock() }
         // A host that hasn't shown the last move yet still shares the text from before it (or
         // from part way), so nothing is read from that (`wordBeforeCursor`); the word is shown
         // when the host reports the move (`documentDidChange`).
@@ -1028,6 +1037,8 @@ public final class TypingEngine {
     /// so a place reached again counts as the same place however the host cuts its context. The
     /// offsets hold while the host shows the moves or lags behind them; anything else the host
     /// shows is the user moving the cursor, and the run's places are then of unknown offset.
+    /// Once a move's start or end isn't known, the cursor is lost (`CursorMove.isLost`): every
+    /// later move of the run starts from an unknown place, whatever the host shows.
     public func moveCursor(by characters: Int) {
         guard characters != 0, let document else { return }
         resetWordState()
@@ -1037,7 +1048,11 @@ public final class TypingEngine {
         var start = CursorMove.start(from: shown)
         var startOffset: Int?
         var trail = dragTrail
-        if let move = cursorMove, !move.isShown(in: shown), move.isOnTheWay(shown) || move.trail.overflowed {
+        if let move = cursorMove, move.isLost {
+            // Where the cursor is isn't known, and nothing the host shows says (`isLost`).
+            start = (nil, "")
+            trail = move.trail
+        } else if let move = cursorMove, !move.isShown(in: shown), move.isOnTheWay(shown) || move.trail.overflowed {
             // The host lags (or shows something a long drag's trail may no longer hold).
             let exact = move.isOnTheWay(shown) ? move.exact : nil
             start = exact.map { ($0.before, $0.after) } ?? (nil, "")
@@ -1063,12 +1078,15 @@ public final class TypingEngine {
         }
         let plan = CursorMove.plan(characters: characters, before: start.before, after: start.after)
         document.adjustTextPosition(byCharacterOffset: plan.units)
-        // The place is known only if the move stayed within what the host shared.
-        let offset = CursorMove.exact(plan.expected) == nil ? nil : startOffset.map { $0 + characters }
-        let move = CursorMove(
+        // The place is known only if the move stayed within what the host shared; once it
+        // isn't, the cursor is lost until the run ends (`CursorMove.isLost`).
+        let isExact = CursorMove.exact(plan.expected) != nil
+        let offset = isExact ? startOffset.map { $0 + characters } : nil
+        var move = CursorMove(
             expected: plan.expected, offset: offset, trail: trail, until: clock() + Self.pickUpWaitInterval,
-            lastSeen: shownContext(of: document)
+            lastSeen: shownContext(of: document), isLost: !isExact || cursorMove?.isLost == true
         )
+        if move.isLost { _ = move.hasSettled(on: shownContext(of: document), at: clock(), after: Self.lostSettleInterval) }
         cursorMove = move
         if isMovingCursor { dragTrail = move.trail }
         afterEdit()
@@ -1084,9 +1102,27 @@ public final class TypingEngine {
     /// way, or the last thing it showed until then, is never read; any fresh report is, and so
     /// is anything else that agrees with the move even if another place of the drag agrees with
     /// it too (`isShownAfterWait`; the text is then changed only once `ShownCursorMove` allows).
+    ///
+    /// While the cursor is lost (`CursorMove.isLost`) nothing the host shows is read, until the
+    /// drag has ended and the host has shown just the same thing for `lostSettleInterval`; that
+    /// is then read as a fresh report.
+    ///
+    /// While the drag's trail has lost places (`Trail.overflowed`), a context that shows the move
+    /// may be a stale report of a place no longer held, so the word is shown but the text isn't
+    /// changed until `pickUpWaitInterval` after the move (`ShownCursorMove.heldUntil`).
     private func hostShowsCursorMove() -> Bool {
-        guard let move = cursorMove, let document else { return true }
+        guard var move = cursorMove, let document else { return true }
         let shown = shownContext(of: document)
+        if move.isLost {
+            let settled = move.hasSettled(on: shown, at: clock(), after: Self.lostSettleInterval)
+            guard settled, !isMovingCursor else {
+                cursorMove = move
+                return false
+            }
+            cursorMove = nil
+            shownCursorMove = nil
+            return true
+        }
         if !move.isShown(in: shown) {
             if clock() <= move.until {
                 guard move.dragEnded, !move.trail.overflowed, move.isFresh(shown) else {
@@ -1099,16 +1135,19 @@ public final class TypingEngine {
         }
         cursorMove = nil
         shownCursorMove = ShownCursorMove(move, shown: shown, until: clock() + Self.shownMoveInterval)
+        if move.trail.overflowed { shownCursorMove?.heldUntil = move.until }
         return true
     }
 
     /// Whether the text may be changed in place after a space-bar move: the host has shown the
     /// move and, for `shownMoveInterval` after, still shows just what it showed then (or what the
-    /// engine's own change left), which no earlier point of the drag agrees with. Checked when
-    /// the text is about to change, since a host may report a stale context after the move.
+    /// engine's own change left), which no earlier point of the drag agrees with, and not before
+    /// `ShownCursorMove.heldUntil`. Checked when the text is about to change, since a host may
+    /// report a stale context after the move.
     private func hostAllowsEditAfterCursorMove() -> Bool {
         guard cursorMove == nil else { return false }
         guard let shownMove = shownCursorMove, let document else { return true }
+        if let held = shownMove.heldUntil, clock() <= held { return false }
         if clock() > shownMove.until {
             shownCursorMove = nil
             return true
@@ -1147,7 +1186,11 @@ public final class TypingEngine {
         }
         noteContextLength()
         // Notes whether the host now shows the space bar's last move.
+        let wasLost = cursorMove?.isLost == true
         _ = hostShowsCursorMove()
+        // The host has settled after a move that lost the cursor: what it shows is read as if
+        // the user had moved the cursor there.
+        let settled = wasLost && cursorMove == nil
         // The user moved the cursor since the host showed it: the text may be changed there.
         if let shownMove = shownCursorMove, shownMove.isUserMove(shownContext(of: document)) { shownCursorMove = nil }
         if let pending = pendingPickUp {
@@ -1187,7 +1230,7 @@ public final class TypingEngine {
                 changedElsewhere = true
             }
         }
-        if changedElsewhere, !isMovingCursor { previewWordBeforeCursor() }
+        if changedElsewhere || settled, !isMovingCursor { previewWordBeforeCursor() }
         updateAutoShift()
         publish()
     }

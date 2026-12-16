@@ -7,7 +7,8 @@ import Foundation
 /// may report states in between. While the host shows one of those (`isOnTheWay`), each move
 /// starts from where the engine expects the cursor to be, not from what the host shows, so a
 /// host several moves behind never matches. Anything else the host shows is the user moving
-/// the cursor, and the next move starts from that.
+/// the cursor, and the next move starts from that, unless a move went past what the host
+/// shared (`isLost`): then nothing the host shows is taken as where the cursor is.
 struct CursorMove {
     /// The text either side of the cursor, as the host shares it.
     struct Context: Equatable {
@@ -169,8 +170,24 @@ struct CursorMove {
     var lastSeen: Context?
     /// The space bar has let go of the cursor, so the host shows no more moves of this drag.
     var dragEnded = false
+    /// A move of this run started or ended somewhere not known (past the start or end of the
+    /// text, or past what the host shared: a context limit, or the sentence a host like Notes
+    /// shares), so where the cursor is isn't known. The places the host passes while it catches
+    /// up then aren't all on the trail, so nothing it shows is taken as where the cursor is: not
+    /// as the move, nor as the user moving the cursor. That ends only when the user types, taps
+    /// a key or swipes left or right, the field changes, or, once the drag has ended, the host
+    /// has shown the same thing for a while (`settledView`), after which a new drag plans
+    /// afresh.
+    var isLost = false
+    /// While lost: the last thing the host showed, and since when (engine clock), counted from
+    /// no earlier than the end of the drag.
+    var settledView: Context?
+    var settledSince: TimeInterval = 0
 
-    init(expected: [Expected], offset: Int? = nil, trail: Trail = Trail(), until: TimeInterval, lastSeen: Context? = nil) {
+    init(
+        expected: [Expected], offset: Int? = nil, trail: Trail = Trail(), until: TimeInterval, lastSeen: Context? = nil,
+        isLost: Bool = false
+    ) {
         self.expected = expected
         self.offset = offset
         var trail = trail
@@ -178,6 +195,18 @@ struct CursorMove {
         self.trail = trail
         self.until = until
         self.lastSeen = lastSeen
+        self.isLost = isLost
+    }
+
+    /// Notes what the host shows while lost (`isLost`), at `now`. True once it has shown just
+    /// that, with nothing else in between, for `interval`.
+    mutating func hasSettled(on shown: Context, at now: TimeInterval, after interval: TimeInterval) -> Bool {
+        guard shown == settledView else {
+            settledView = shown
+            settledSince = now
+            return false
+        }
+        return now - settledSince >= interval
     }
 
     /// A run of moves whose places aren't known (for tests).
@@ -279,6 +308,11 @@ struct ShownCursorMove {
     var offset: Int?
     /// Kept until then (engine clock).
     var until: TimeInterval
+    /// The text isn't changed in place until then (engine clock), whatever the host shows: the
+    /// trail had lost places (`Trail.overflowed`), so a context that shows the move might be a
+    /// stale report of one of them, and the host is given until the end of the move's wait
+    /// (`CursorMove.until`) to show what it really shows.
+    var heldUntil: TimeInterval?
 
     init(_ move: CursorMove, shown: CursorMove.Context, until: TimeInterval) {
         self.shown = shown

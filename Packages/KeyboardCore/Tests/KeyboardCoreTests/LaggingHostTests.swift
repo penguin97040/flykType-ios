@@ -555,15 +555,21 @@ import Testing
     }
 
     @Test(arguments: [8, 12, 40])
-    func aDragPastTheEndAndBackOnAHostThatCutsItsContextShowsTheWord(limit: Int) {
-        // The moves past the end leave where the cursor is unknown; the place the host then
-        // shows starts afresh, and the drag's start, which looks the same once cut short, is
-        // taken as the place it may be rather than as somewhere else.
+    func aDragPastTheEndAndBackOnAHostThatCutsItsContextShowsTheWordOnceTheHostSettles(limit: Int) {
+        // The moves past the end leave where the cursor is unknown, and a host catching up
+        // can't be told from one showing where the cursor is, so nothing is read until the host
+        // has shown the same thing for `lostSettleInterval`.
         for notifyBetween in [true, false] {
             let h = harness()
             let inner = InMemoryTextDocument("The quick browns")
             inner.contextLimit = limit
             drag(h, on: inner, steps: [1, 1, 1, -1, 1], notifyBetween: notifyBetween)
+            #expect(h.state.suggestionKind != .committedWord, "notify \(notifyBetween)")
+            h.engine.swipe(.down)
+            h.engine.documentDidChange()
+            #expect(inner.text == "The quick browns", "notify \(notifyBetween)")
+            h.clock.now += TypingEngine.lostSettleInterval + 0.1
+            h.engine.documentDidChange()
             #expect(h.state.suggestions.first == "browns", "notify \(notifyBetween)")
             h.engine.swipe(.down)
             h.engine.documentDidChange()
@@ -592,6 +598,27 @@ import Testing
         h.engine.swipe(.down)
         h.engine.documentDidChange()
         #expect(inner.text == "brown browns browns")
+    }
+
+    @Test(arguments: [nil, 12] as [Int?])
+    func aDragLongerThanTheTrailWaitsBeforeChangingTheWord(limit: Int?) {
+        // Past `Trail.capacity` places the trail has lost some, so what the host shows might be
+        // a stale report of one of them: the word is shown, but changed only once the move's
+        // wait is over.
+        let words = (0..<20).map { "word\($0)" }.joined(separator: " ")
+        let h = harness()
+        h.clock.step = 0
+        let inner = InMemoryTextDocument(words + " browns")
+        inner.contextLimit = limit
+        drag(h, on: inner, steps: Array(repeating: -1, count: 70) + Array(repeating: 1, count: 70), notifyBetween: true)
+        #expect(h.state.suggestions.first == "browns")
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == words + " browns")
+        h.clock.now += TypingEngine.pickUpWaitInterval + 0.1
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == words + " brown")
     }
 
     @Test(arguments: [nil, 40] as [Int?])
@@ -737,5 +764,384 @@ import Testing
         // Where the run started is kept.
         #expect(trail.points.first?.offset == 0)
         #expect(trail.points.last?.offset == -999)
+    }
+}
+
+/// A host that may lag (show an older state from its `history`), report a stale state once
+/// (`stale`), cut its context at `limit` characters or at the start of the sentence
+/// (`sentence`, as Notes does), and give no after-context at the end of the text.
+@MainActor final class CatchingUpDocument: TextDocument {
+    let inner: InMemoryTextDocument
+    var limit: Int?
+    var sentence = false
+    /// Every state the text and cursor have been in, oldest first.
+    var history: [(String, String)] = []
+    /// The state of `history` the host shows. Nil: the current one.
+    var shownIndex: Int?
+    var stale: (String, String)?
+    init(_ inner: InMemoryTextDocument, limit: Int?) {
+        self.inner = inner
+        self.limit = limit
+        history = [(inner.before, inner.after)]
+    }
+    var view: (String, String) {
+        if let stale { return stale }
+        if let shownIndex, shownIndex < history.count { return history[shownIndex] }
+        return (inner.before, inner.after)
+    }
+    var documentContextBeforeInput: String? {
+        var before = view.0
+        if sentence, let range = before.range(of: ". ", options: .backwards) { before = String(before[range.upperBound...]) }
+        if let limit { return String(before.suffix(limit)) }
+        return before
+    }
+    var documentContextAfterInput: String? {
+        var after = view.1
+        if let limit { after = String(after.prefix(limit)) }
+        return after.isEmpty ? nil : after
+    }
+    var selectedText: String? { nil }
+    var hasText: Bool { inner.hasText }
+    var traits: TextFieldTraits { inner.traits }
+    var documentIdentifier: UUID? { inner.documentIdentifier }
+    func insertText(_ text: String) { inner.insertText(text); record() }
+    func deleteBackward() { inner.deleteBackward(); record() }
+    func adjustTextPosition(byCharacterOffset offset: Int) {
+        if shownIndex == nil { shownIndex = history.count - 1 }
+        inner.adjustTextPosition(byCharacterOffset: offset)
+        history.append((inner.before, inner.after))
+    }
+    /// An edit, which the host shows.
+    private func record() {
+        history.append((inner.before, inner.after))
+        shownIndex = nil
+        stale = nil
+    }
+    /// The user taps the cursor to `index`.
+    func tap(at index: Int) {
+        catchUp()
+        inner.setCursor(characterIndex: index)
+        history.append((inner.before, inner.after))
+    }
+    func catchUp() { shownIndex = nil }
+    var showsReal: Bool { view.0 == inner.before && view.1 == inner.after }
+}
+
+/// After a space-bar drag past what the host shares, where the cursor is isn't known: nothing
+/// the host shows is read, however it catches up, until it has shown the same thing for
+/// `lostSettleInterval` after the drag.
+@MainActor
+@Suite struct LostCursorTests {
+    private func harness(step: TimeInterval) -> EngineHarness {
+        let h = EngineHarness(text: "", resources: PickUpWordTests.resources())
+        h.clock.step = step
+        return h
+    }
+
+    /// Once the host has caught up and settled, a swipe down changes the word at the cursor
+    /// (moving the cursor to the end of it first, which the host shows when it catches up).
+    private func settleAndSwipe(_ h: EngineHarness, _ host: CatchingUpDocument) {
+        host.catchUp()
+        host.stale = nil
+        h.engine.documentDidChange()
+        h.clock.now += TypingEngine.lostSettleInterval + 0.1
+        h.engine.swipe(.down)
+        host.catchUp()
+        h.engine.documentDidChange()
+    }
+
+    @Test(arguments: [nil, 8] as [Int?], [false, true])
+    func aLaggingHostAfterADragPastTheEndAndBackChangesNothing(limit: Int?, correction: Bool) {
+        // The host lags a move behind; the drag goes past the end of the text, then back and
+        // forth, and the host, catching up, shows the end while the cursor is in "brown|s".
+        let h = harness(step: 0.01)
+        let inner = InMemoryTextDocument("The quick browns")
+        inner.setCursor(characterIndex: 13)
+        let host = CatchingUpDocument(inner, limit: limit)
+        h.engine.setDocument(host)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: 4)
+        h.engine.documentDidChange()
+        h.engine.moveCursor(by: -1)
+        host.shownIndex = 1
+        h.engine.documentDidChange()
+        h.engine.moveCursor(by: -1)
+        h.engine.documentDidChange()
+        h.engine.moveCursor(by: 1)
+        h.engine.documentDidChange()
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        if correction { h.engine.selectSuggestion(at: 1) } else { h.engine.swipe(.down) }
+        h.engine.documentDidChange()
+        #expect(inner.text == "The quick browns")
+        #expect(inner.before == "The quick brown")
+        settleAndSwipe(h, host)
+        #expect(inner.text == "The quick brown")
+    }
+
+    @Test(arguments: [8, 12, 30, 0], [false, true])
+    func aLaggingHostAfterALongDragPastWhatItSharesChangesNothing(limit: Int, correction: Bool) {
+        // The host shares `limit` characters, or (0) only the sentence, as Notes does, and lags
+        // a move behind; the drag goes left a character at a time to "brown|s", past what the
+        // host shares.
+        let h = harness(step: 0.01)
+        let text = "I like browns and the quick brown fox jumped. Over the lazy dog it went"
+        let inner = InMemoryTextDocument(text)
+        let host = CatchingUpDocument(inner, limit: limit == 0 ? nil : limit)
+        host.sentence = limit == 0
+        h.engine.setDocument(host)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        while inner.before.count > 12 {
+            h.engine.moveCursor(by: -1)
+            host.shownIndex = max(0, host.history.count - 2)
+            h.engine.documentDidChange()
+        }
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        if correction { h.engine.selectSuggestion(at: 1) } else { h.engine.swipe(.down) }
+        h.engine.documentDidChange()
+        #expect(inner.text == text)
+        settleAndSwipe(h, host)
+        #expect(inner.text == "I like brown and the quick brown fox jumped. Over the lazy dog it went")
+    }
+
+    @Test(arguments: [8, 30, 0], [0.1, 0.6])
+    func aHostCatchingUpThroughAnUnknownPlaceChangesNothing(limit: Int, wait: Double) {
+        // The host shows nothing new during the drag, then, after it, the place one move before
+        // the last as it catches up.
+        let h = harness(step: 0)
+        let text = "I like browns and the quick brown fox jumped. Over the lazy dog it went"
+        let inner = InMemoryTextDocument(text)
+        let host = CatchingUpDocument(inner, limit: limit == 0 ? nil : limit)
+        host.sentence = limit == 0
+        h.engine.setDocument(host)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        while inner.before.count > 12 {
+            h.engine.moveCursor(by: -1)
+            h.clock.now += 0.01
+            h.engine.documentDidChange()
+        }
+        h.engine.endCursorMovement()
+        h.clock.now += wait
+        host.shownIndex = host.history.count - 2
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == text)
+        settleAndSwipe(h, host)
+        #expect(inner.text == "I like brown and the quick brown fox jumped. Over the lazy dog it went")
+    }
+
+    @Test func aNewDragBeforeTheHostSettlesIsLostToo() {
+        // The first drag goes past the end and back; the host still shows where it started
+        // ("browns f|ox") as the next drag starts at once. Planned from that, the next drag
+        // would expect places the host then shows as it catches up, a place behind the cursor.
+        let h = harness(step: 0)
+        let inner = InMemoryTextDocument("The quick browns fox")
+        inner.setCursor(characterIndex: 18)
+        let host = CatchingUpDocument(inner, limit: 8)
+        h.engine.setDocument(host)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: 3)
+        h.engine.documentDidChange()
+        h.engine.moveCursor(by: -3)
+        h.engine.documentDidChange()
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        h.clock.now += 0.05
+        h.engine.beginCursorMovement()
+        h.engine.moveCursor(by: -1)
+        host.shownIndex = 2
+        h.engine.documentDidChange()
+        h.engine.moveCursor(by: -1)
+        host.shownIndex = 3
+        h.engine.documentDidChange()
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        #expect(inner.before == "The quick brown")
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == "The quick browns fox")
+        settleAndSwipe(h, host)
+        #expect(inner.text == "The quick brown fox")
+    }
+
+    @Test func aHostThatKeepsChangingWhatItShowsIsNeverRead() {
+        // Every report that differs starts the wait again.
+        let h = harness(step: 0)
+        let text = "I like browns and the quick brown fox jumped. Over the lazy dog it went"
+        let inner = InMemoryTextDocument(text)
+        let host = CatchingUpDocument(inner, limit: nil)
+        host.sentence = true
+        h.engine.setDocument(host)
+        h.engine.documentDidChange()
+        h.engine.beginCursorMovement()
+        while inner.before.count > 13 {
+            h.engine.moveCursor(by: -1)
+            h.engine.documentDidChange()
+        }
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        for index in [3, 5, 4, 6] {
+            h.clock.now += 1
+            host.shownIndex = index
+            h.engine.documentDidChange()
+        }
+        h.clock.now += 1
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(inner.text == text)
+        // Once the host has shown the same thing for long enough, it is read.
+        settleAndSwipe(h, host)
+        #expect(inner.text == "I like brown and the quick brown fox jumped. Over the lazy dog it went")
+    }
+
+    // MARK: Fuzz
+
+    /// Sessions for each kind of host, each way of changing the word. Kept modest so the suite
+    /// stays quick; raise it to search harder.
+    static let fuzzRuns: UInt64 = 400
+
+    static let fuzzTexts = [
+        "The quick browns fox",
+        "browns crowns browns crowns",
+        "ab browns ab browns ab browns",
+        "I like browns. The crowns fox jumped over browns",
+        "browns browns browns browns browns browns",
+        "x browns y crowns z drowns w browns",
+    ]
+
+    struct Outcome {
+        /// The text changed somewhere other than the word before the real cursor.
+        var wrong = 0
+        /// The same, but only after the host showed a stale place for over a second: a host
+        /// that stays wrong that long can't be told from the user moving the cursor.
+        var afterLongStale = 0
+        var changed = 0
+        var logs: [String] = []
+    }
+
+    private func trailingWord(_ s: String) -> String {
+        String(s.reversed().prefix { $0.isLetter || $0 == "'" }.reversed())
+    }
+
+    /// One random session: a drag or two on a host that may lag, report a stale state and cut
+    /// its context short, with reports, waits and taps after, then a swipe down or a tapped
+    /// correction. Any change must be to the word before the real cursor.
+    private func run(
+        seed: UInt64, lag: Bool, stale: Bool, taps: Bool, correction: Bool, resources: FixtureResources, outcome: inout Outcome
+    ) {
+        var rng = SeededRandom(seed: seed)
+        let text = Self.fuzzTexts[Int.random(in: 0..<Self.fuzzTexts.count, using: &rng)]
+        let limits: [Int?] = [nil, nil, 6, 8, 12, 20]
+        let limit = limits[Int.random(in: 0..<limits.count, using: &rng)]
+        let h = EngineHarness(text: "", resources: resources)
+        h.clock.step = 0
+        let inner = InMemoryTextDocument(text)
+        inner.setCursor(characterIndex: Int.random(in: 0...text.count, using: &rng))
+        let host = CatchingUpDocument(inner, limit: limit)
+        h.engine.setDocument(host)
+        h.engine.documentDidChange()
+        h.clock.now += 2
+        var log = "seed \(seed) text '\(text)' limit \(String(describing: limit)) start \(inner.before.count):"
+        var lastMove = h.clock.now
+        for _ in 0..<Int.random(in: 1...2, using: &rng) {
+            h.engine.beginCursorMovement()
+            for _ in 0..<Int.random(in: 1...(Bool.random(using: &rng) ? 12 : 90), using: &rng) {
+                let size = Int.random(in: 1...3, using: &rng)
+                let step = Bool.random(using: &rng) ? size : -size
+                h.engine.moveCursor(by: step)
+                log += " m\(step)"
+                lastMove = h.clock.now
+                h.clock.now += Double.random(in: 0...0.08, using: &rng)
+                let r = Int.random(in: 0..<10, using: &rng)
+                if !lag || r < 5 {
+                    host.catchUp()
+                } else if r < 7, let i = host.shownIndex {
+                    host.shownIndex = min(i + 1, host.history.count - 1)
+                }
+                if stale, Int.random(in: 0..<10, using: &rng) == 0 {
+                    host.stale = host.history[Int.random(in: 0..<host.history.count, using: &rng)]
+                    log += " S"
+                }
+                if taps, Int.random(in: 0..<40, using: &rng) == 0 {
+                    host.tap(at: Int.random(in: 0...text.count, using: &rng))
+                    log += " T\(inner.before.count)"
+                }
+                if Int.random(in: 0..<10, using: &rng) < 7 { h.engine.documentDidChange() }
+                host.stale = nil
+            }
+            h.engine.endCursorMovement()
+            log += " end"
+            if Bool.random(using: &rng) { h.engine.documentDidChange() }
+            for _ in 0..<Int.random(in: 0...4, using: &rng) {
+                h.clock.now += [0.05, 0.2, 0.4, 0.6, 1.1][Int.random(in: 0..<5, using: &rng)]
+                let r = Int.random(in: 0..<10, using: &rng)
+                if r < 4 {
+                    host.catchUp()
+                    log += " c"
+                } else if r < 5, lag, let i = host.shownIndex {
+                    host.shownIndex = min(i + 1, host.history.count - 1)
+                    log += " p"
+                } else if r < 6, stale {
+                    host.stale = host.history[Int.random(in: 0..<host.history.count, using: &rng)]
+                    log += " S"
+                } else if r < 7 {
+                    host.tap(at: Int.random(in: 0...text.count, using: &rng))
+                    log += " T\(inner.before.count)"
+                }
+                h.engine.documentDidChange()
+                if Bool.random(using: &rng) { host.stale = nil }
+            }
+        }
+        if Bool.random(using: &rng) {
+            host.catchUp()
+            host.stale = nil
+            h.engine.documentDidChange()
+        }
+        h.clock.now += [0.0, 0.1, 0.3, 0.6, 1.2][Int.random(in: 0..<5, using: &rng)]
+        let realBefore = inner.before, realAfter = inner.after
+        let showsReal = host.showsReal
+        let sinceLastMove = h.clock.now - lastMove
+        let shownBefore = h.state.suggestions
+        if correction { h.engine.selectSuggestion(at: 1) } else { h.engine.swipe(.down) }
+        h.engine.documentDidChange()
+        guard inner.text != text else { return }
+        outcome.changed += 1
+        // The word before the real cursor was replaced by letters (and perhaps a space), what
+        // follows the cursor is as it was, and the word read was that word.
+        let word = trailingWord(realBefore)
+        let prefix = String(realBefore.dropLast(word.count))
+        let replacement = inner.before.hasPrefix(prefix) ? String(inner.before.dropFirst(prefix.count)) : nil
+        let read = (correction ? shownBefore.first : h.state.suggestions.first) ?? "?"
+        let ok = inner.after == realAfter && !word.isEmpty && read.lowercased() == word.lowercased()
+            && replacement.map { $0.allSatisfy { $0.isLetter || $0 == "'" || $0 == " " } } == true
+        guard !ok else { return }
+        let longStale = !showsReal && sinceLastMove > 1.0
+        if longStale { outcome.afterLongStale += 1 } else { outcome.wrong += 1 }
+        if !longStale, outcome.logs.count < 8 {
+            outcome.logs.append("\(log) | real '\(realBefore)|\(realAfter)' got '\(inner.before)|\(inner.after)' read \(read)")
+        }
+    }
+
+    @Test(arguments: [(false, false, false), (true, false, false), (true, true, false), (true, true, true)])
+    func randomSessionsNeverChangeTheWrongPlace(lag: Bool, stale: Bool, taps: Bool) {
+        let resources = PickUpWordTests.resources()
+        for correction in [false, true] {
+            var outcome = Outcome()
+            for seed in UInt64(1)...Self.fuzzRuns {
+                run(
+                    seed: seed &* 7919 &+ (correction ? 1 : 0), lag: lag, stale: stale, taps: taps, correction: correction,
+                    resources: resources, outcome: &outcome
+                )
+            }
+            #expect(outcome.wrong == 0, "lag \(lag) stale \(stale) taps \(taps) correction \(correction): \(outcome.logs.joined(separator: "\n"))")
+            // Some sessions must still change the word, or the test shows nothing.
+            #expect(outcome.changed > 0)
+        }
     }
 }
