@@ -620,6 +620,28 @@ extension PickUpWordTests {
         }
     }
 
+    @Test func scrollingAtTheEdgePastTheEndStillLetsTheWordBeChangedOnceTheHostSettles() {
+        // Resting at the side of the screen moves a character at a time, and goes on at the end.
+        let h = EngineHarness(text: "I like browns", resources: PickUpWordTests.resources())
+        h.document.adjustTextPosition(byCharacterOffset: -11)
+        h.engine.documentDidChange()
+        h.clock.step = 0
+        h.engine.beginCursorMovement()
+        for _ in 0..<100 {
+            h.engine.moveCursor(by: 1)
+            h.engine.documentDidChange()
+            h.clock.now += 0.035
+        }
+        h.engine.endCursorMovement()
+        h.engine.documentDidChange()
+        h.engine.swipe(.down)
+        #expect(h.text == "I like browns")
+        h.clock.now += TypingEngine.lostSettleInterval + 0.1
+        h.engine.swipe(.down)
+        h.engine.documentDidChange()
+        #expect(h.text == "I like brown")
+    }
+
     @Test func aDragPastTheEndOfALineOnALaggingHostChangesNothing() {
         // The host shares the after-context only to the end of the line, and still shows the
         // cursor at the end of "browns" when it is really after the "f" of the next line.

@@ -5,12 +5,16 @@ import Foundation
 ///
 /// The swipe itself deletes the first word, as soon as it is recognised. Holding the finger there
 /// then deletes one word after another, speeding up. The second word also waits for the finger
-/// to have stopped, so a long or slow swipe still moving deletes only one.
+/// to have stopped, so a long or slow swipe still moving deletes only one, and only goes with the
+/// finger still left of where it went down, so a swipe taken back deletes no more.
 public struct HeldSwipeDelete: Sendable {
     /// Time before each further word. The last value repeats.
     public static let intervals: [TimeInterval] = [0.25, 0.2, 0.15, 0.1, 0.08]
     /// How long the finger must have been still before the second word goes.
     public static let holdDelay: TimeInterval = 0.12
+    /// How far left of where it went down the finger must be for the second word to go: less than
+    /// the swipe itself, since a finger often settles back a little.
+    public static let heldDistance: CGFloat = 18
 
     /// Words deleted so far, the swipe's own included.
     public private(set) var words = 1
@@ -21,10 +25,11 @@ public struct HeldSwipeDelete: Sendable {
         next = time + Self.intervals[0]
     }
 
-    /// Whether another word goes at `time`, with the finger still since `stillSince`. Counts the
-    /// word if so.
-    public mutating func deletesWord(at time: TimeInterval, stillSince: TimeInterval) -> Bool {
-        guard time >= next, words > 1 || time - stillSince >= Self.holdDelay else { return false }
+    /// Whether another word goes at `time`, with the finger still since `stillSince` and
+    /// `movedLeft` points left of where it went down. Counts the word if so.
+    public mutating func deletesWord(at time: TimeInterval, stillSince: TimeInterval, movedLeft: CGFloat) -> Bool {
+        guard time >= next else { return false }
+        guard words > 1 || (time - stillSince >= Self.holdDelay && movedLeft >= Self.heldDistance) else { return false }
         words += 1
         next = time + Self.intervals[min(words - 1, Self.intervals.count - 1)]
         return true
@@ -85,7 +90,9 @@ public struct CursorEdgeScroll: Sendable {
         }
         guard time >= next else { return 0 }
         interval = max(Self.fastestInterval, interval * Self.speedUp)
-        next = time + interval
+        // From when this one was due, not from the tick that did it, so the speed is the same
+        // whatever the screen's refresh rate.
+        next = max(next + interval, time)
         return side
     }
 

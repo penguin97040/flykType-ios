@@ -1930,6 +1930,20 @@ import Testing
         #expect(!user.isAdded("ponga"))
         #expect(h.text == "kia ora ponga ")
     }
+
+    @Test func takingBackABlockedWordBlocksItAgain() throws {
+        let h = EngineHarness(text: "kia ora ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        user.block("ponga")
+        h.engine.reloadUserDictionaries()
+        h.type("ponga ")
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        h.engine.swipe(.up)
+        #expect(user.isAdded("ponga") && !user.isBlocked("ponga"))
+        h.engine.swipe(.up)
+        #expect(h.notices == [.wordAdded("ponga"), .wordRemoved("ponga")])
+        #expect(!user.isAdded("ponga") && user.isBlocked("ponga"))
+    }
 }
 
 /// A correction undone with backspace is only remembered as turned down once the letters are

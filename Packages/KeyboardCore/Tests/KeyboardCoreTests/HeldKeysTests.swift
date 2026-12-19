@@ -7,7 +7,7 @@ import Testing
     /// When words go with a tick every 10 ms, the finger still from `stillSince`.
     private func deletions(stillSince: TimeInterval, until end: TimeInterval) -> [TimeInterval] {
         var held = HeldSwipeDelete(swipedAt: 0)
-        return stride(from: 0.0, through: end, by: 0.01).filter { held.deletesWord(at: $0, stillSince: stillSince) }
+        return stride(from: 0.0, through: end, by: 0.01).filter { held.deletesWord(at: $0, stillSince: stillSince, movedLeft: 40) }
     }
 
     @Test func holdingStartsSoonAndSpeedsUp() {
@@ -30,9 +30,16 @@ import Testing
 
     @Test func onceDeletingTheFingerCanWander() {
         var held = HeldSwipeDelete(swipedAt: 0)
-        let second = held.deletesWord(at: 0.3, stillSince: 0), third = held.deletesWord(at: 0.55, stillSince: 0.54)
+        let second = held.deletesWord(at: 0.3, stillSince: 0, movedLeft: 40)
+        let third = held.deletesWord(at: 0.55, stillSince: 0.54, movedLeft: 0)
         #expect(second && third)
         #expect(held.words == 3)
+    }
+
+    @Test func aSwipeTakenBackDeletesNoMore() {
+        var held = HeldSwipeDelete(swipedAt: 0)
+        let back = held.deletesWord(at: 1, stillSince: 0.3, movedLeft: 5)
+        #expect(!back && held.words == 1)
     }
 }
 
@@ -53,6 +60,14 @@ import Testing
         #expect(moved1 > first)
         let moved2 = moved(&left, x: 6, from: 0, for: 1)
         #expect(moved2 == -first)
+    }
+
+    @Test func theSpeedDoesNotDependOnTheScreensRefreshRate() {
+        func moved(hertz: Double) -> Int {
+            var scroll = CursorEdgeScroll()
+            return (0...Int(3 * hertz)).reduce(0) { $0 + scroll.step(x: 395, width: width, at: Double($1) / hertz) }
+        }
+        #expect(abs(moved(hertz: 60) - moved(hertz: 120)) <= 1)
     }
 
     @Test func awayFromTheEdgesNothingMoves() {

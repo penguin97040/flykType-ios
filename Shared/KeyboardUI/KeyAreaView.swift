@@ -405,6 +405,7 @@ final class KeyAreaView: UIView {
             guard let (key, aimedPoint) = LayoutGeometry.aim(at: point, in: frames) else { continue }
             // A new finger finishes earlier still taps straight away, so fast typing stays in order.
             finishPendingTaps()
+            stopHeldDeletes()
             // Only keys with alternates turn a pause into a long-press; on any other key a
             // pause followed by a swipe is still a swipe.
             let tracker = TouchTracker(
@@ -598,6 +599,7 @@ final class KeyAreaView: UIView {
     }
 
     private func finish(_ record: TouchRecord, with result: GestureEvent) {
+        stopHeldDeletes()
         if record.showsAlternates {
             alternatesView.isHidden = true
             if alternatesView.selectedIndex == 0 {
@@ -686,6 +688,7 @@ final class KeyAreaView: UIView {
         default: break
         }
         record.isFinished = true
+        stopHeldDeletes()
         if direction == .left { record.heldDelete = HeldSwipeDelete(swipedAt: time) }
         keyView(for: record.key)?.isPressed = false
         releasePopup(of: record, quickly: true)
@@ -694,11 +697,18 @@ final class KeyAreaView: UIView {
     }
 
     /// Deletes the next word for a swipe left that is being held (`HeldSwipeDelete`). The finger
-    /// can wander meanwhile; only lifting it stops.
+    /// can wander once words are going; lifting it stops, and so does using another finger.
     private func deleteHeldSwipeIfDue(_ record: TouchRecord, now: TimeInterval) {
-        guard record.heldDelete?.deletesWord(at: now, stillSince: record.stillSince.time) == true else { return }
+        let movedLeft = record.tracker.start.point.x - record.stillSince.point.x
+        guard record.heldDelete?.deletesWord(at: now, stillSince: record.stillSince.time, movedLeft: movedLeft) == true else { return }
         flash()
         actions.add(.swiped(.left), by: record.id)
+    }
+
+    /// Another finger is typing or swiping, so a thumb left resting after its swipe left isn't
+    /// holding it to delete more: it would take away what the other one types.
+    private func stopHeldDeletes() {
+        for record in records.values { record.heldDelete = nil }
     }
 
     // MARK: Popups

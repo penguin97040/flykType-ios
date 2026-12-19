@@ -90,6 +90,8 @@ public final class TypingEngine {
     private var expectedAfterContext: String?
     private var usesSinceSave = 0
     private var pendingNotice: TypingNotice?
+    /// Blocked words a swipe up has added, and so unblocked: taking that back blocks them again.
+    private var unblockedByAdding: [KeyboardLanguage: Set<String>] = [:]
     private var nextWordModels: [KeyboardLanguage: BigramModel] = [:]
     private var missingNextWordModels: Set<KeyboardLanguage> = []
     /// The last predictions worked out (as stored, before capitals), and what they depended on.
@@ -1785,32 +1787,31 @@ public final class TypingEngine {
         let candidate = learnableForm(of: w)
         guard KeyForm.make(candidate, language: language) != nil else { return }
         let adding = !userDictionary.isAdded(candidate)
-        if adding, !userDictionary.isBlocked(candidate), let dictionary = decoder(for: language)?.dictionary,
+        let wasBlocked = userDictionary.isBlocked(candidate)
+        if adding, !wasBlocked, let dictionary = decoder(for: language)?.dictionary,
            !dictionary.entries(matching: candidate, language: language).isEmpty {
             return
+        }
+        if adding, wasBlocked { unblockedByAdding[language, default: []].insert(candidate) }
+        let saved: Bool
+        if adding {
+            saved = userDictionary.add(candidate)
+        } else if unblockedByAdding[language]?.remove(candidate) != nil {
+            saved = userDictionary.block(candidate)
+        } else {
+            saved = userDictionary.remove(candidate)
         }
         let notice: TypingNotice
         if userDictionary.isInMemory {
             // Without Full Access nothing is written to disk, by design; say so plainly.
-            _ = adding ? userDictionary.add(candidate) : userDictionary.remove(candidate)
             notice = .wordKeptForNow(candidate, added: adding)
             onFeedback?(adding ? .wordAdded : .wordRemoved)
-        } else if userDictionary.isAdded(candidate) {
-            if userDictionary.remove(candidate) {
-                notice = .wordRemoved(candidate)
-                onFeedback?(.wordRemoved)
-            } else {
-                notice = .wordSaveFailed(candidate)
-                onFeedback?(.gesture)
-            }
+        } else if saved {
+            notice = adding ? .wordAdded(candidate) : .wordRemoved(candidate)
+            onFeedback?(adding ? .wordAdded : .wordRemoved)
         } else {
-            if userDictionary.add(candidate) {
-                notice = .wordAdded(candidate)
-                onFeedback?(.wordAdded)
-            } else {
-                notice = .wordSaveFailed(candidate)
-                onFeedback?(.gesture)
-            }
+            notice = .wordSaveFailed(candidate)
+            onFeedback?(.gesture)
         }
         if word != nil, refreshingWordInProgress {
             word?.selectionLocked = true

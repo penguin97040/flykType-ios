@@ -236,12 +236,6 @@ public struct TouchTracker: Sendable {
             && time - start.time < thresholds.driftTapMaxDuration
     }
 
-    /// The swipe direction for a movement, or nil if it is too diagonal. Doesn't check the
-    /// distance.
-    public static func swipeDirection(dx: CGFloat, dy: CGFloat, maxAngle: Double) -> SwipeDirection? {
-        direction(dx: dx, dy: dy, maxAngle: maxAngle)
-    }
-
     /// The swipe direction, or nil if the movement is too diagonal.
     static func direction(dx: CGFloat, dy: CGFloat, maxAngle: Double) -> SwipeDirection? {
         let ax = abs(Double(dx)), ay = abs(Double(dy))
