@@ -56,7 +56,7 @@ extension HexColour {
 
 /// Everything the keyboard draws with, resolved for one appearance.
 @MainActor
-struct KeyboardStyle {
+struct KeyboardStyle: Equatable {
     var board: UIColor
     var key: UIColor
     var functionKey: UIColor

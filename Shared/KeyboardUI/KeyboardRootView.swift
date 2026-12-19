@@ -31,7 +31,18 @@ final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        deliverEdgeTouchesAtOnce()
         onWindowChange?()
+    }
+
+    /// iOS puts gesture recognisers of its own on the keyboard's window that hold back touches near
+    /// the sides of the screen while they work out whether a system gesture is starting. The
+    /// outermost keys then answer late, or get the touch and its lift together. Call it again
+    /// once the keyboard is on screen, as iOS may add them after the view has its window.
+    func deliverEdgeTouchesAtOnce() {
+        for recogniser in window?.gestureRecognizers ?? [] where recogniser.delaysTouchesBegan {
+            recogniser.delaysTouchesBegan = false
+        }
     }
 
     private var contentHeight: CGFloat = 0

@@ -8,8 +8,9 @@ protocol KeyAreaViewDelegate: AnyObject {
     /// Key frames were recomputed for a new size or layout, in this view's coordinates.
     func keyArea(_ keyArea: KeyAreaView, didUpdate frames: [KeyFrame])
     /// A finger touched down on a key.
-    func keyAreaBeganTouch(_ keyArea: KeyAreaView)
-    /// A key was tapped. For letters, `point` is where the finger landed.
+    func keyArea(_ keyArea: KeyAreaView, beganTouchOn key: KeyFrame)
+    /// A key was tapped. For letters, `point` is where the finger aimed
+    /// (`LayoutGeometry.aim`).
     func keyArea(_ keyArea: KeyAreaView, tapped key: KeyFrame, at point: CGPoint)
     func keyArea(_ keyArea: KeyAreaView, swiped direction: SwipeDirection)
     func keyAreaSwipedSpaceBar(_ keyArea: KeyAreaView, direction: SwipeDirection)
@@ -43,6 +44,21 @@ final class KeyAreaView: UIView {
     private var framesGeneration = 0
     /// What the row bands were last drawn for; they are redrawn only when this changes.
     private var rowBandsKey: RowBandsKey?
+
+    /// What the keys and the hairlines between them were last drawn for. Every tap publishes the
+    /// engine's state, often more than once, and drawing every key again each time is slow.
+    private var keysKey: KeysKey?
+    private var dividersKey: RowBandsKey?
+
+    private struct KeysKey: Equatable {
+        var framesGeneration: Int
+        var style: KeyboardStyle
+        var language: KeyboardLanguage
+        var shift: ShiftState
+        var returnKey: FieldReturnKey
+        var dimsLetters: Bool
+        var fadesRelease: Bool
+    }
 
     private struct RowBandsKey: Equatable {
         var framesGeneration: Int
@@ -94,11 +110,6 @@ final class KeyAreaView: UIView {
     static let backspaceRepeatInterval: TimeInterval = 0.08
     static let backspaceWordDelay: TimeInterval = 1.5
     static let backspaceWordInterval: TimeInterval = 0.2
-    /// A swipe left held still this long deletes its word without waiting for the finger to lift.
-    static let swipeDeleteHoldDelay: TimeInterval = 0.12
-    /// Time before each further word a held swipe left deletes: two slow ones, then speeding up
-    /// to the last value, which repeats.
-    static let swipeDeleteIntervals: [TimeInterval] = [0.5, 0.5, 0.25, 0.14, 0.1]
     /// A tapped key's popup stays fully shown at least this long after it appears, then fades
     /// over `popupFadeDuration`.
     static let popupMinimumShow: TimeInterval = 0.2
@@ -124,28 +135,28 @@ final class KeyAreaView: UIView {
         let id: ObjectIdentifier
         var tracker: TouchTracker
         let key: KeyFrame
-        var path: [CGPoint]
+        /// Where a tap counts as landing (`LayoutGeometry.aim`).
+        let aimedPoint: CGPoint
         /// Already acted on (an earlier tap finished early by a later finger).
         var isFinished = false
         var showsAlternates = false
         var nextBackspace: TimeInterval = 0
         /// The popup over this finger's key, if any.
         var popup: KeyPopupView?
-        /// The finger is where a swipe left would be recognised.
-        var isInLeftSwipe = false
         /// Where and when the finger last moved more than `holdStillDistance`; a held swipe
         /// counts from then, so a slow swipe still moving doesn't.
-        var stillSince: (point: CGPoint, time: TimeInterval)?
-        /// Words deleted so far by holding a swipe left. When above zero, lifting the finger
-        /// does nothing more.
-        var heldDeletes = 0
-        var nextHeldDelete: TimeInterval = 0
+        var stillSince: (point: CGPoint, time: TimeInterval)
+        /// Set once the finger has swiped left: holding it there deletes more words.
+        var heldDelete: HeldSwipeDelete?
+        /// Moves the cursor on while a space-bar drag rests at the side of the screen.
+        var edgeScroll = CursorEdgeScroll()
 
-        init(id: ObjectIdentifier, tracker: TouchTracker, key: KeyFrame) {
+        init(id: ObjectIdentifier, tracker: TouchTracker, key: KeyFrame, aimedPoint: CGPoint) {
             self.id = id
             self.tracker = tracker
             self.key = key
-            self.path = [tracker.start.point]
+            self.aimedPoint = aimedPoint
+            self.stillSince = (tracker.start.point, tracker.start.time)
         }
 
         var isStillTapLike: Bool {
@@ -160,7 +171,7 @@ final class KeyAreaView: UIView {
 
         /// Whether the finger may still turn out to be a tap or a swipe (`TouchTracker.isUndecided`).
         func isUndecided(at time: TimeInterval) -> Bool {
-            !isFinished && !showsAlternates && heldDeletes == 0 && tracker.isUndecided(at: time)
+            !isFinished && !showsAlternates && tracker.isUndecided(at: time)
         }
     }
 
@@ -284,6 +295,12 @@ final class KeyAreaView: UIView {
 
     private func refreshKeys() {
         guard let style else { return }
+        let key = KeysKey(
+            framesGeneration: framesGeneration, style: style, language: state.language, shift: state.shift,
+            returnKey: state.traits.returnKey, dimsLetters: isInCursorMode, fadesRelease: animatesEffects
+        )
+        guard key != keysKey else { return }
+        keysKey = key
         for (view, frame) in zip(keyViews, frames) {
             view.fadesRelease = animatesEffects
             view.configure(frame.key, state: state, style: style, dimLetters: isInCursorMode, shadedRow: Self.isShaded(row: frame.row, of: rowCount, style: style))
@@ -295,8 +312,15 @@ final class KeyAreaView: UIView {
     private func updateDividers() {
         guard let style, style.keyStyle == .joined, !frames.isEmpty else {
             dividers.removeFromSuperlayer()
+            dividersKey = nil
             return
         }
+        let key = RowBandsKey(
+            framesGeneration: framesGeneration, size: bounds.size, keyStyle: style.keyStyle,
+            colour: style.board, scale: max(traitCollection.displayScale, 1)
+        )
+        guard key != dividersKey else { return }
+        dividersKey = key
         // Re-inserted each time so keys added since stay underneath.
         layer.insertSublayer(dividers, below: glowView.layer)
         let scale = max(traitCollection.displayScale, 1)
@@ -378,7 +402,7 @@ final class KeyAreaView: UIView {
         defer { performWaitingActions() }
         for touch in touches {
             let point = touch.location(in: self)
-            guard let key = LayoutGeometry.key(at: point, in: frames) else { continue }
+            guard let (key, aimedPoint) = LayoutGeometry.aim(at: point, in: frames) else { continue }
             // A new finger finishes earlier still taps straight away, so fast typing stays in order.
             finishPendingTaps()
             // Only keys with alternates turn a pause into a long-press; on any other key a
@@ -390,11 +414,11 @@ final class KeyAreaView: UIView {
                 typesOnDrift: Self.typesOnDrift(key)
             )
             let id = ObjectIdentifier(touch)
-            let record = TouchRecord(id: id, tracker: tracker, key: key)
+            let record = TouchRecord(id: id, tracker: tracker, key: key, aimedPoint: aimedPoint)
             records[id] = record
             actions.touchBegan(id)
             keyView(for: key)?.isPressed = true
-            delegate?.keyAreaBeganTouch(self)
+            delegate?.keyArea(self, beganTouchOn: key)
 
             switch key.key.kind {
             case .backspace:
@@ -415,13 +439,25 @@ final class KeyAreaView: UIView {
         // A finger that has gone as far as a swipe no longer holds back later ones.
         defer { performWaitingActions() }
         for touch in touches {
-            guard let record = records[ObjectIdentifier(touch)], !record.isFinished else { continue }
+            guard let record = records[ObjectIdentifier(touch)] else { continue }
+            if record.isFinished {
+                // Only a held swipe left still cares where the finger is.
+                let point = touch.location(in: self), still = record.stillSince.point
+                if hypot(point.x - still.x, point.y - still.y) >= Self.holdStillDistance {
+                    record.stillSince = (point, touch.timestamp)
+                }
+                continue
+            }
             let samples = event?.coalescedTouches(for: touch) ?? [touch]
             for sample in samples {
                 let point = sample.location(in: self)
-                record.path.append(point)
                 handle(record.tracker.move(to: TouchSample(point, sample.timestamp)), for: record)
-                noteLeftSwipe(record, at: point, time: sample.timestamp)
+                let still = record.stillSince.point
+                if hypot(point.x - still.x, point.y - still.y) >= Self.holdStillDistance {
+                    record.stillSince = (point, sample.timestamp)
+                }
+                swipeIfFarEnough(record, at: sample.timestamp)
+                if record.isFinished { break }
             }
             if record.key.key.kind == .nextKeyboard {
                 delegate?.keyArea(self, globeTouchedWith: event)
@@ -456,10 +492,7 @@ final class KeyAreaView: UIView {
                 delegate?.keyArea(self, globeTouchedWith: event)
             }
             guard !record.isFinished else { continue }
-            // A held swipe left has already done its deleting.
-            guard record.heldDeletes == 0 else { continue }
             let point = touch.location(in: self)
-            record.path.append(point)
             let result = record.tracker.end(at: TouchSample(point, touch.timestamp))
             finish(record, with: result)
         }
@@ -512,7 +545,7 @@ final class KeyAreaView: UIView {
             record.isFinished = true
             keyView(for: record.key)?.isPressed = false
             releasePopup(of: record, quickly: false)
-            actions.add(.tapped(record.key, record.tracker.start.point), by: record.id)
+            actions.add(.tapped(record.key, record.aimedPoint), by: record.id)
         }
     }
 
@@ -569,7 +602,7 @@ final class KeyAreaView: UIView {
             alternatesView.isHidden = true
             if alternatesView.selectedIndex == 0 {
                 // Still on the key's own character: an ordinary (slow) tap, decoded like any other.
-                actions.add(.tapped(record.key, record.tracker.start.point), by: record.id)
+                actions.add(.tapped(record.key, record.aimedPoint), by: record.id)
             } else if let text = alternatesView.selectedAlternate {
                 actions.add(.choseAlternate(text), by: record.id)
             }
@@ -583,7 +616,7 @@ final class KeyAreaView: UIView {
         }
         switch result {
         case .tap, .longPress:
-            actions.add(.tapped(record.key, record.tracker.start.point), by: record.id)
+            actions.add(.tapped(record.key, record.aimedPoint), by: record.id)
         case .swipe(let direction, _):
             flash()
             actions.add(.swiped(direction), by: record.id)
@@ -624,6 +657,11 @@ final class KeyAreaView: UIView {
             if let event = record.tracker.tick(at: now) {
                 handle([event], for: record)
             }
+            if record.tracker.isInCursorMode {
+                // No haptics: they would go on for as long as the finger rests there.
+                let step = record.edgeScroll.step(x: record.tracker.last.point.x, width: bounds.width, at: now)
+                if step != 0 { actions.add(.movedCursor(step), by: record.id) }
+            }
             // A drift held too long to be a tap no longer shows the key pressed.
             if record.popup != nil || keyView(for: record.key)?.isPressed == true {
                 letGoIfSwiping(record, at: now)
@@ -633,48 +671,34 @@ final class KeyAreaView: UIView {
                 actions.add(.backspace(wholeWord: wholeWord), by: record.id)
                 record.nextBackspace = now + (wholeWord ? Self.backspaceWordInterval : Self.backspaceRepeatInterval)
             }
-            deleteHeldSwipeIfDue(record, now: now)
         }
+        for record in records.values { deleteHeldSwipeIfDue(record, now: now) }
     }
 
-    // MARK: Held swipe left
+    // MARK: Swipes
 
-    /// Notes whether the finger, where it is now, makes a swipe left (by the same rules as a
-    /// finished swipe), so holding it there can start deleting words.
-    private func noteLeftSwipe(_ record: TouchRecord, at point: CGPoint, time: TimeInterval) {
-        guard !record.tracker.startedOnSpaceBar, !record.showsAlternates, !record.tracker.isLongPress else { return }
+    /// Acts on a swipe as soon as the finger has gone far enough, without waiting for it to lift.
+    /// Lifting it then does nothing more; holding a swipe left there deletes further words.
+    private func swipeIfFarEnough(_ record: TouchRecord, at time: TimeInterval) {
+        guard !record.isFinished, !record.showsAlternates, let direction = record.tracker.swipeSoFar else { return }
         switch record.key.key.kind {
         case .backspace, .nextKeyboard: return
         default: break
         }
-        let start = record.tracker.start.point
-        let dx = point.x - start.x, dy = point.y - start.y
-        let thresholds = record.tracker.thresholds
-        let isLeft = hypot(dx, dy) >= thresholds.swipeMinDistance
-            && TouchTracker.swipeDirection(dx: dx, dy: dy, maxAngle: thresholds.swipeMaxAngle) == .left
-        if let still = record.stillSince, hypot(point.x - still.point.x, point.y - still.point.y) < Self.holdStillDistance {
-            // Still roughly where it stopped.
-        } else {
-            record.stillSince = (point, time)
-        }
-        // Once deleting, the finger can wander; only lifting it stops.
-        if record.heldDeletes == 0 { record.isInLeftSwipe = isLeft }
+        record.isFinished = true
+        if direction == .left { record.heldDelete = HeldSwipeDelete(swipedAt: time) }
+        keyView(for: record.key)?.isPressed = false
+        releasePopup(of: record, quickly: true)
+        flash()
+        actions.add(.swiped(direction), by: record.id)
     }
 
-    /// Deletes the next word for a swipe left that is being held: the first after a short hold,
-    /// then one after another, slowly at first and then speeding up (as Fleksy does).
+    /// Deletes the next word for a swipe left that is being held (`HeldSwipeDelete`). The finger
+    /// can wander meanwhile; only lifting it stops.
     private func deleteHeldSwipeIfDue(_ record: TouchRecord, now: TimeInterval) {
-        guard record.isInLeftSwipe, let still = record.stillSince else { return }
-        if record.heldDeletes == 0 {
-            guard now - still.time >= Self.swipeDeleteHoldDelay else { return }
-        } else {
-            guard now >= record.nextHeldDelete else { return }
-        }
-        record.heldDeletes += 1
+        guard record.heldDelete?.deletesWord(at: now, stillSince: record.stillSince.time) == true else { return }
         flash()
         actions.add(.swiped(.left), by: record.id)
-        let intervals = Self.swipeDeleteIntervals
-        record.nextHeldDelete = now + intervals[min(record.heldDeletes - 1, intervals.count - 1)]
     }
 
     // MARK: Popups

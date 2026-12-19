@@ -40,6 +40,19 @@ final class KeyboardController {
     /// Nil when not searching emojis; otherwise the query typed so far.
     private var searchQuery: String?
     private var isRepeatingWordDelete = false
+    /// The tap being typed was already felt and heard when the finger touched down.
+    private var gaveFeedbackOnTouch = false
+    /// What the appearance was last worked out for.
+    private var environmentKey: EnvironmentKey?
+
+    /// What can change the keyboard's look from outside the settings.
+    private struct EnvironmentKey: Equatable {
+        var isDark: Bool
+        var isLandscape: Bool
+        var reducesMotion: Bool
+        var allowsHaptics: Bool
+        var screenHeight: CGFloat?
+    }
     /// Quick inserts shown instead of the saved ones (sample data for the playground).
     var quickInsertsOverride: [QuickInsert]? {
         didSet { root.strip.setQuickInserts(quickInserts) }
@@ -160,9 +173,22 @@ final class KeyboardController {
         refreshLayout()
     }
 
-    /// Size, orientation or the host's appearance changed.
+    /// Size, orientation or the host's appearance may have changed. The extension calls this every
+    /// time the text changes, so after every key: nothing is redrawn unless something did.
     func environmentDidChange() {
+        guard currentEnvironment != environmentKey else { return }
         refreshAppearance()
+    }
+
+    private var currentEnvironment: EnvironmentKey {
+        let landscape = isLandscape
+        return EnvironmentKey(
+            isDark: KeyboardStyle.isDark(settings.appearance, hostIsDark: host?.hostPrefersDarkKeyboard ?? false),
+            isLandscape: landscape,
+            reducesMotion: UIAccessibility.isReduceMotionEnabled,
+            allowsHaptics: hapticsAllowed,
+            screenHeight: Self.screenHeight(of: inputView, landscape: landscape)
+        )
     }
 
     /// Re-reads the words and recent emojis the app may have changed.
@@ -186,15 +212,17 @@ final class KeyboardController {
     }
 
     func refreshAppearance() {
-        let isDark = KeyboardStyle.isDark(settings.appearance, hostIsDark: host?.hostPrefersDarkKeyboard ?? false)
+        let environment = currentEnvironment
+        environmentKey = environment
+        let isDark = environment.isDark
         style = KeyboardStyle(settings: settings, isDark: isDark)
         root.backgroundColor = style.board
         inputView.overrideUserInterfaceStyle = isDark ? .dark : .light
-        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        let reduceMotion = environment.reducesMotion
         root.keyArea.animatesEffects = !reduceMotion
         root.strip.animates = !reduceMotion
         root.keyArea.showsKeyPopups = settings.keyPopups
-        root.keyArea.allowsHaptics = hapticsAllowed
+        root.keyArea.allowsHaptics = environment.allowsHaptics
         layoutKey = nil
         render(engine.state)
         root.strip.setQuickInserts(quickInserts)
@@ -207,6 +235,8 @@ final class KeyboardController {
     private func tapHaptic() {
         guard hapticsAllowed else { return }
         lightImpact.impactOccurred(intensity: settings.haptics == .light ? 0.45 : 1)
+        // Keeps the haptic engine awake for the next key, so it answers without a delay.
+        lightImpact.prepare()
     }
 
     // MARK: Rendering
@@ -271,6 +301,7 @@ final class KeyboardController {
     // MARK: Feedback
 
     private func playFeedback(_ feedback: TypingFeedback) {
+        if gaveFeedbackOnTouch, feedback == .keyTap { return }
         var feedback = feedback
         if isRepeatingWordDelete && feedback == .gesture { feedback = .delete }
         if hapticsAllowed {
@@ -380,7 +411,6 @@ final class KeyboardController {
         case .returnKey, .emoji, .page: endSearch(); return
         case .shift, .backspace, .nextKeyboard: return
         }
-        tapHaptic()
         searchQuery = query
         updateSearch()
     }
@@ -448,9 +478,18 @@ extension KeyboardController: KeyAreaViewDelegate {
         engine.updateLayout(frames: frames)
     }
 
-    func keyAreaBeganTouch(_ keyArea: KeyAreaView) {
+    func keyArea(_ keyArea: KeyAreaView, beganTouchOn key: KeyFrame) {
         // Typing anything brings the suggestions back.
         root.strip.setMode(.suggestions, animated: true, slidingLeft: false)
+        // Keys are felt and heard as the finger lands, not when it lifts. Delete acts as the finger
+        // lands and gives its own feedback.
+        switch key.key.kind {
+        case .backspace where searchQuery == nil, .nextKeyboard: break
+        default:
+            playFeedback(.keyTap)
+            // The touch may turn out to be a swipe.
+            if hapticsAllowed, settings.haptics == .normal { mediumImpact.prepare() }
+        }
     }
 
     func keyArea(_ keyArea: KeyAreaView, tapped key: KeyFrame, at point: CGPoint) {
@@ -458,6 +497,8 @@ extension KeyboardController: KeyAreaViewDelegate {
             searchTapped(key, at: point)
             return
         }
+        gaveFeedbackOnTouch = true
+        defer { gaveFeedbackOnTouch = false }
         switch key.key.kind {
         case .emoji: setEmojiPanel(visible: true)
         case .nextKeyboard: break
@@ -520,6 +561,8 @@ extension KeyboardController: KeyAreaViewDelegate {
             updateSearch()
             return
         }
+        gaveFeedbackOnTouch = true
+        defer { gaveFeedbackOnTouch = false }
         engine.insertAlternate(text)
     }
 

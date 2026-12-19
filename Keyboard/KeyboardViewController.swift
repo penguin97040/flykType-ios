@@ -33,6 +33,16 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         controller.keyboardWillAppear()
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        controller.inputView.deliverEdgeTouchesAtOnce()
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+    }
+
+    /// Typing on the outermost keys comes before any system gesture from the sides. Not the
+    /// bottom: that would make going home take two swipes.
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { [.left, .right] }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         controller.keyboardWillDisappear()

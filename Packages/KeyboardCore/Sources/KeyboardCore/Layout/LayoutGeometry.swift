@@ -76,4 +76,67 @@ public enum LayoutGeometry {
             hypot(a.centre.x - point.x, a.centre.y - point.y) < hypot(b.centre.x - point.x, b.centre.y - point.y)
         }
     }
+
+    /// How far the keys at the sides reach into their neighbours, as a fraction of the
+    /// neighbour's width (see `aim`).
+    public static let edgeReach: CGFloat = 0.12
+
+    /// The key a finger landing at `point` is taken to mean, and where on the keyboard it is taken
+    /// to have aimed. Touch areas tile the keyboard evenly, but touches don't fall evenly:
+    ///
+    /// - **At the sides** the screen only senses the part of the finger that is on it, and a thumb
+    ///   tends to stop short, so touches meant for the outermost key land too far in. Points on
+    ///   the outermost key and the one beside it are stretched outwards, so the outer key
+    ///   reaches `edgeReach` into its neighbour. The autocorrect is given the same stretched
+    ///   point, so it agrees with the key shown.
+    /// - **Beside shift, delete and the emoji key** a letter missed by a hair does something the user
+    ///   never asked for, so letters reach the same way into those keys.
+    ///
+    /// Everywhere else the point is unchanged.
+    public static func aim(at point: CGPoint, in frames: [KeyFrame]) -> (key: KeyFrame, point: CGPoint)? {
+        guard let key = key(at: point, in: frames) else { return nil }
+        let row = frames.filter { $0.row == key.row }
+        func neighbour(_ offset: Int) -> KeyFrame? { row.first { $0.column == key.column + offset } }
+
+        switch key.key.kind {
+        case .character:
+            let last = row.map(\.column).max() ?? 0
+            // The outermost key and the one beside it, on whichever side this key is.
+            for (edgeColumn, side) in [(0, CGFloat(-1)), (last, CGFloat(1))] where abs(key.column - edgeColumn) <= 1 {
+                guard let edge = row.first(where: { $0.column == edgeColumn }),
+                      let inner = row.first(where: { $0.column == edgeColumn - Int(side) }),
+                      case .character = edge.key.kind, case .character = inner.key.kind else { continue }
+                let border = side < 0 ? edge.hitFrame.maxX : edge.hitFrame.minX
+                let reach = inner.hitFrame.width * edgeReach
+                // Distances outwards from the middle of the inner key, so both sides read alike.
+                let middle = inner.hitFrame.midX
+                let toBorder = abs(border - middle), toScreen = abs((side < 0 ? edge.hitFrame.minX : edge.hitFrame.maxX) - middle)
+                let out = (point.x - middle) * side
+                guard out > 0, toBorder > reach, toScreen > toBorder else { continue }
+                let aimed = out < toBorder - reach
+                    ? out * toBorder / (toBorder - reach)
+                    : toBorder + (out - (toBorder - reach)) * (toScreen - toBorder) / (toScreen - (toBorder - reach))
+                let x = middle + aimed * side
+                // A border belongs to the key on its right, as in `key(at:in:)`.
+                let isOuter = side < 0 ? aimed > toBorder : aimed >= toBorder
+                return (isOuter ? edge : inner, CGPoint(x: x, y: point.y))
+            }
+        case .shift, .backspace:
+            for offset in [-1, 1] {
+                guard let letter = neighbour(offset), letter.key.isLetter else { continue }
+                let border = offset < 0 ? letter.hitFrame.maxX : letter.hitFrame.minX
+                if abs(point.x - border) < letter.hitFrame.width * edgeReach {
+                    return (letter, CGPoint(x: border + CGFloat(offset) * 0.5, y: point.y))
+                }
+            }
+        case .emoji:
+            if let letter = frames.first(where: { $0.row == key.row - 1 && $0.key.isLetter && $0.hitFrame.minX <= point.x && point.x < $0.hitFrame.maxX }),
+               point.y - letter.hitFrame.maxY < letter.hitFrame.height * edgeReach {
+                return (letter, CGPoint(x: point.x, y: letter.hitFrame.maxY - 0.5))
+            }
+        default:
+            break
+        }
+        return (key, point)
+    }
 }

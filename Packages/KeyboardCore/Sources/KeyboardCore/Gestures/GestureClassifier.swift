@@ -202,6 +202,19 @@ public struct TouchTracker: Sendable {
         return .swipe(direction, fingers: touchCount)
     }
 
+    /// The swipe the touch has already made, though the finger is still down: as far from the start,
+    /// and as straight, as a finished swipe must be. Acting on it now rather than when the finger
+    /// lifts is what makes swipes feel immediate. Not for the space bar, where a sideways move
+    /// may still be told apart by how it ends.
+    public var swipeSoFar: SwipeDirection? {
+        guard !startedOnSpaceBar, touchCount == 1, !isLongPress else { return nil }
+        let dx = last.point.x - start.point.x, dy = last.point.y - start.point.y
+        guard let direction = Self.direction(dx: dx, dy: dy, maxAngle: thresholds.swipeMaxAngle) else { return nil }
+        let needed = (direction == .up || direction == .down)
+            ? thresholds.swipeMinDistanceVertical : thresholds.swipeMinDistance
+        return Self.distance(start.point, last.point) >= needed ? direction : nil
+    }
+
     /// The touch so far is a quick drift that would type its key if it lifted at `time`: on a key
     /// that types on a drift, under `driftTapMaxDuration`, and never as far from where it started
     /// as the shorter swipe distance, so a swipe under way is never taken for one.
