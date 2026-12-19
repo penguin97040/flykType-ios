@@ -110,11 +110,21 @@ final class KeyboardController {
 
         inputView.onWindowChange = { [weak self] in self?.refreshAppearance() }
         root.keyArea.delegate = self
-        root.strip.onSelectPrediction = { [weak self] index in self?.engine.selectPrediction(at: index) }
-        root.strip.onSelectSuggestion = { [weak self] index in self?.engine.selectSuggestion(at: index) }
-        root.strip.onSelectEmoji = { [weak self] emoji in self?.insertEmoji(emoji) }
+        root.strip.onSelectPrediction = { [weak self] index in
+            self?.root.keyArea.stopHeldDeletes()
+            self?.engine.selectPrediction(at: index)
+        }
+        root.strip.onSelectSuggestion = { [weak self] index in
+            self?.root.keyArea.stopHeldDeletes()
+            self?.engine.selectSuggestion(at: index)
+        }
+        root.strip.onSelectEmoji = { [weak self] emoji in
+            self?.root.keyArea.stopHeldDeletes()
+            self?.insertEmoji(emoji)
+        }
         root.strip.onQuickInsert = { [weak self] item in
             guard let self else { return }
+            self.root.keyArea.stopHeldDeletes()
             self.root.strip.setMode(.suggestions, animated: true, slidingLeft: false)
             self.engine.insertQuickInsert(item.text)
         }

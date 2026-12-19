@@ -706,8 +706,9 @@ final class KeyAreaView: UIView {
     }
 
     /// Another finger is typing or swiping, so a thumb left resting after its swipe left isn't
-    /// holding it to delete more: it would take away what the other one types.
-    private func stopHeldDeletes() {
+    /// holding it to delete more: it would take away what the other one types. Also called for
+    /// taps on the strip, which this view doesn't see.
+    func stopHeldDeletes() {
         for record in records.values { record.heldDelete = nil }
     }
 

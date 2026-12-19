@@ -91,6 +91,7 @@ public final class TypingEngine {
     private var usesSinceSave = 0
     private var pendingNotice: TypingNotice?
     /// Blocked words a swipe up has added, and so unblocked: taking that back blocks them again.
+    /// Forgotten when the words are read again, since the app may have changed them.
     private var unblockedByAdding: [KeyboardLanguage: Set<String>] = [:]
     private var nextWordModels: [KeyboardLanguage: BigramModel] = [:]
     private var missingNextWordModels: Set<KeyboardLanguage> = []
@@ -394,6 +395,7 @@ public final class TypingEngine {
         where reloaded.insert(ObjectIdentifier(dictionary)).inserted {
             dictionary.reload()
         }
+        unblockedByAdding = [:]
         if word != nil { refreshSuggestions() }
         publish()
     }
@@ -1792,7 +1794,10 @@ public final class TypingEngine {
            !dictionary.entries(matching: candidate, language: language).isEmpty {
             return
         }
-        if adding, wasBlocked { unblockedByAdding[language, default: []].insert(candidate) }
+        // Only where adding unblocks it: a block under another spelling ("Ponga") stays in place.
+        if adding, wasBlocked, userDictionary.storedForm(of: candidate) == candidate {
+            unblockedByAdding[language, default: []].insert(candidate)
+        }
         let saved: Bool
         if adding {
             saved = userDictionary.add(candidate)

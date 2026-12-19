@@ -1944,6 +1944,36 @@ import Testing
         #expect(h.notices == [.wordAdded("ponga"), .wordRemoved("ponga")])
         #expect(!user.isAdded("ponga") && user.isBlocked("ponga"))
     }
+
+    @Test func takingBackAWordBlockedInAnotherSpellingAddsNoSecondBlock() throws {
+        let h = EngineHarness(text: "kia ora ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        user.block("Ponga")
+        h.engine.reloadUserDictionaries()
+        h.type("ponga ")
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        h.engine.swipe(.up)
+        #expect(user.isAdded("ponga"))
+        h.engine.swipe(.up)
+        #expect(user.items().filter(\.info.blocked).map(\.word) == ["Ponga"])
+    }
+
+    @Test func aBlockUndoneByAddingIsForgottenWhenTheWordsAreReadAgain() throws {
+        let h = EngineHarness(text: "kia ora ")
+        let user = try #require(h.resources.userDictionary(for: .enNZ))
+        user.block("ponga")
+        h.engine.reloadUserDictionaries()
+        h.type("ponga ")
+        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
+        h.engine.swipe(.up)
+        // The app forgets the word, then the user adds it afresh.
+        user.delete("ponga")
+        h.engine.reloadUserDictionaries()
+        h.engine.swipe(.up)
+        #expect(user.isAdded("ponga"))
+        h.engine.swipe(.up)
+        #expect(!user.isAdded("ponga") && !user.isBlocked("ponga"))
+    }
 }
 
 /// A correction undone with backspace is only remembered as turned down once the letters are
