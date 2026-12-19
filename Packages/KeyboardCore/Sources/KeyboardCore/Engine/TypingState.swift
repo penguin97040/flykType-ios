@@ -30,9 +30,6 @@ public enum TypingNotice: Hashable, Sendable {
     /// The keyboard has nowhere to save words (no Full Access), so the add or remove only lasts
     /// until the keyboard closes. `added` is true for an add.
     case wordKeptForNow(String, added: Bool)
-    /// A first swipe up on letters that aren't a word yet: a second one within
-    /// `TypingEngine.addConfirmationInterval` adds them.
-    case swipeUpAgainToAdd(String)
     case languageChanged(KeyboardLanguage)
 }
 
@@ -64,8 +61,8 @@ public struct TypingState: Hashable, Sendable {
     /// The leftmost suggestion (the letters as typed) is in the user's dictionary as an added
     /// word, so swiping up on it removes it.
     public var literalIsUserWord = false
-    /// Set for a single publish after a word is added or removed (or that fails to save), a
-    /// first swipe up asks for a second to add a word, or the language changes.
+    /// Set for a single publish after a word is added or removed (or that fails to save), or the
+    /// language changes.
     public var notice: TypingNotice? = nil
 
     public init() {}

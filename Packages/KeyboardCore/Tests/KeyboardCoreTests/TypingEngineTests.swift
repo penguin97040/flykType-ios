@@ -115,15 +115,13 @@ import Testing
         #expect(h.text.hasSuffix(" unt"))
     }
 
-    @Test func swipeUpTwiceWhileTypingAddsTheWordBefore() throws {
+    @Test func swipeUpWhileTypingAddsTheWordBefore() throws {
         let h = EngineHarness(text: "kia ora ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
         h.type("ponga ")
         h.type("unt")
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
         #expect(h.text == "kia ora ponga unt")
-        h.engine.swipe(.up)
-        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
         h.engine.swipe(.up)
         #expect(h.notices.last == .wordAdded("ponga"))
         #expect(user.isAdded("ponga"))
@@ -210,10 +208,7 @@ import Testing
         if h.state.selectedIndex != 0 { h.engine.swipe(.up) }
         #expect(h.state.selectedIndex == 0)
         #expect(h.text == "kia ora, ponga")
-        // The first swipe up only asks for a second; the second adds the word.
-        h.engine.swipe(.up)
-        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
-        #expect(h.resources.userDictionary(for: .enNZ)?.isAdded("ponga") == false)
+        // One swipe up adds the word.
         h.engine.swipe(.up)
         #expect(h.notices.last == .wordAdded("ponga"))
         #expect(h.feedback.contains(.wordAdded))
@@ -238,8 +233,6 @@ import Testing
         h.type("ponga", matchCase: false)
         #expect(h.text.hasPrefix("P"))
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
-        h.engine.swipe(.up)
-        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
         h.engine.swipe(.up)
         #expect(h.notices.last == .wordAdded("ponga"))
     }
@@ -630,7 +623,6 @@ import Testing
         h.type("ponga ")
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
         h.engine.swipe(.up)
-        h.engine.swipe(.up)
         #expect(h.notices.last == .wordSaveFailed("ponga"))
         #expect(!h.notices.contains(.wordAdded("ponga")))
         #expect(!h.feedback.contains(.wordAdded))
@@ -647,8 +639,6 @@ import Testing
         let h = EngineHarness(text: "kia ora ", resources: FixtureResources(inMemory: true))
         h.type("ponga ")
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
-        h.engine.swipe(.up)
-        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
         h.engine.swipe(.up)
         #expect(h.notices.last == .wordKeptForNow("ponga", added: true))
         #expect(!h.notices.contains(.wordSaveFailed("ponga")))
@@ -1923,55 +1913,22 @@ import Testing
         #expect(!user.isAdded("ponga"))
     }
 
-    @Test func addingNeedsASecondSwipeUpWithinFourSeconds() throws {
-        // After a comma no word comes straight before, so swipes change the word in progress.
-        let h = EngineHarness(text: "kia ora, ")
+    @Test func oneSwipeUpAddsAndAnotherTakesItBack() throws {
+        // The word just committed.
+        let h = EngineHarness(text: "kia ora ")
         let user = try #require(h.resources.userDictionary(for: .enNZ))
-        #expect(TypingEngine.addConfirmationInterval == 4)
-        h.type("ponga")
+        h.type("ponga ")
         // The fixture corrects it; swipe up first goes back to the letters as typed.
         while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
         #expect(h.notices.isEmpty)
-        h.engine.swipe(.up)
-        #expect(h.notices == [.swipeUpAgainToAdd("ponga")])
         #expect(!user.isAdded("ponga"))
-
-        // Too late: the second swipe only asks again.
-        h.clock.now += 5
         h.engine.swipe(.up)
-        #expect(h.notices == [.swipeUpAgainToAdd("ponga"), .swipeUpAgainToAdd("ponga")])
-        #expect(!user.isAdded("ponga"))
-
-        // Any other input in between cancels it.
-        h.engine.backspace()
-        h.type("a")
-        while h.state.selectedIndex != 0 { h.engine.swipe(.up) }
-        let asked = h.notices.count
-        h.engine.swipe(.up)
-        #expect(h.notices.count == asked + 1)
-        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
-        #expect(!user.isAdded("ponga"))
-        h.engine.shiftTapped()
-        h.engine.shiftTapped()
-        h.engine.swipe(.up)
-        #expect(h.notices.count == asked + 2)
-        #expect(h.notices.last == .swipeUpAgainToAdd("ponga"))
-        #expect(!user.isAdded("ponga"))
-
-        // In time, it adds.
-        h.engine.swipe(.up)
-        #expect(h.notices.last == .wordAdded("ponga"))
+        #expect(h.notices == [.wordAdded("ponga")])
         #expect(user.isAdded("ponga"))
-
-        // The same for the word just committed.
-        let live = EngineHarness(text: "kia ora ")
-        live.type("ponga ")
-        while live.state.selectedIndex != 0 { live.engine.swipe(.up) }
-        live.engine.swipe(.up)
-        #expect(live.notices.last == .swipeUpAgainToAdd("ponga"))
-        live.engine.swipe(.up)
-        #expect(live.notices.last == .wordAdded("ponga"))
-        #expect(live.text == "kia ora ponga ")
+        h.engine.swipe(.up)
+        #expect(h.notices == [.wordAdded("ponga"), .wordRemoved("ponga")])
+        #expect(!user.isAdded("ponga"))
+        #expect(h.text == "kia ora ponga ")
     }
 }
 

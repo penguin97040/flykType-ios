@@ -36,9 +36,6 @@ public final class TypingEngine {
     public static let doubleSpaceInterval: TimeInterval = 0.45
     /// Saved learning is written to disk after this many committed words.
     public static let usesPerSave = 10
-    /// After a first swipe up on letters that aren't a word yet, a second swipe up within this
-    /// time adds them.
-    public static let addConfirmationInterval: TimeInterval = 4
     /// Corrections the user turned down that are remembered, in memory only.
     static let maxRejectedCorrections = 32
     /// Words just committed that are remembered with their taps, in memory only.
@@ -97,8 +94,6 @@ public final class TypingEngine {
     private var missingNextWordModels: Set<KeyboardLanguage> = []
     /// The last predictions worked out (as stored, before capitals), and what they depended on.
     private var predictionCache: (key: PredictionKey, words: [String])?
-    /// A first swipe up asked to add this word; a second one before `until` adds it.
-    private var pendingAdd: PendingAdd?
     /// Corrections the user undid or swiped away, oldest first. Kept in memory only, never
     /// saved, and forgotten when the keyboard goes away.
     private var rejectedCorrections: [RejectedCorrection] = []
@@ -153,12 +148,6 @@ public final class TypingEngine {
                 self = .traits(traits.keyboardType, traits.contentType, isSecureEntry: traits.isSecureEntry)
             }
         }
-    }
-
-    struct PendingAdd {
-        var word: String
-        var language: KeyboardLanguage
-        var until: TimeInterval
     }
 
     /// Letters as typed (lowercased) whose correction (lowercased) the user turned down.
@@ -416,7 +405,6 @@ public final class TypingEngine {
     // MARK: Pages and languages
 
     public func setPage(_ page: KeyboardPage) {
-        pendingAdd = nil
         pendingPickUp = nil
         self.page = page
         publish()
@@ -475,7 +463,6 @@ public final class TypingEngine {
 
     /// A tap in the letter area: types the nearest letter and updates the suggestions.
     public func tapLetter(at point: CGPoint) {
-        pendingAdd = nil
         pendingPickUp = nil
         forgetCursorMove()
         guard let key = LayoutGeometry.key(at: point, in: letterFrames), case .character(let c) = key.key.kind else { return }
@@ -487,7 +474,6 @@ public final class TypingEngine {
 
     /// A character chosen from a long-press (for example "ā" or ".co.nz").
     public func insertAlternate(_ text: String) {
-        pendingAdd = nil
         pendingPickUp = nil
         forgetCursorMove()
         lastSpaceTap = nil
@@ -507,7 +493,6 @@ public final class TypingEngine {
 
     /// A non-letter key: punctuation, digits or symbols.
     public func insertCharacter(_ text: String) {
-        pendingAdd = nil
         pendingPickUp = nil
         forgetCursorMove()
         lastSpaceTap = nil
@@ -549,7 +534,6 @@ public final class TypingEngine {
 
     /// Types an emoji, accepting the word in progress first.
     public func insertEmoji(_ emoji: String) {
-        pendingAdd = nil
         pendingPickUp = nil
         forgetCursorMove()
         lastSpaceTap = nil
@@ -567,7 +551,6 @@ public final class TypingEngine {
     /// Types a saved quick insert (an email address, phone number and so on) exactly as stored,
     /// accepting the word in progress first. No autocorrect or auto-space is applied to it.
     public func insertQuickInsert(_ text: String) {
-        pendingAdd = nil
         pendingPickUp = nil
         forgetCursorMove()
         guard !text.isEmpty else { return }
@@ -584,7 +567,6 @@ public final class TypingEngine {
     }
 
     public func space() {
-        pendingAdd = nil
         pendingPickUp = nil
         forgetCursorMove()
         let now = clock()
@@ -638,7 +620,6 @@ public final class TypingEngine {
     }
 
     public func returnKey() {
-        pendingAdd = nil
         pendingPickUp = nil
         forgetCursorMove()
         lastSpaceTap = nil
@@ -656,7 +637,6 @@ public final class TypingEngine {
     /// Backspace: removes the last letter of the word in progress (and re-decodes), otherwise
     /// one character.
     public func backspace() {
-        pendingAdd = nil
         pendingPickUp = nil
         forgetCursorMove()
         lastSpaceTap = nil
@@ -874,7 +854,6 @@ public final class TypingEngine {
     }
 
     public func shiftTapped() {
-        pendingAdd = nil
         pendingPickUp = nil
         let now = clock()
         lastSpaceTap = nil
@@ -895,8 +874,6 @@ public final class TypingEngine {
 
     public func swipe(_ direction: SwipeDirection) {
         lastSpaceTap = nil
-        let armed = pendingAdd
-        pendingAdd = nil
         pendingPickUp = nil
         let stop = fullStop
         fullStop = nil
@@ -914,14 +891,13 @@ public final class TypingEngine {
         case .left:
             if !deleteAwaitingWord(awaiting) && !deleteWordBeforePunctuation() && !deleteWordBeforeFullStop(stop) { deleteWord() }
         case .down: cycle(by: 1)
-        case .up: cycle(by: -1, armed: armed)
+        case .up: cycle(by: -1)
         }
         publish()
     }
 
     /// Picks a suggestion by tapping it in the suggestion bar.
     public func selectSuggestion(at index: Int) {
-        pendingAdd = nil
         pendingPickUp = nil
         lastSpaceTap = nil
         let stop = fullStop
@@ -967,7 +943,6 @@ public final class TypingEngine {
         guard shown.indices.contains(index),
               let prediction = currentPredictions().first(where: { $0.shown == shown[index] }) else { return }
         lastSpaceTap = nil
-        pendingAdd = nil
         pendingPickUp = nil
         forgetCursorMove()
         fullStop = nil
@@ -1299,7 +1274,6 @@ public final class TypingEngine {
     private static let openingCharacters: Set<Character> = ["(", "[", "{", "\"", "'", "\u{201C}", "\u{2018}", "\u{00AB}", "\u{201E}", "-", "\u{2014}", "\u{2013}"]
 
     private func resetWordState() {
-        pendingAdd = nil
         pendingPickUp = nil
         word = nil
         wordBefore = nil
@@ -1642,11 +1616,11 @@ public final class TypingEngine {
         c.isLetter || c.isNumber || c == "'" || c == "\u{2019}" || c == "-" || c == "_"
     }
 
-    /// Swipe down (+1) or up (-1). `armed` is an add asked for by the swipe up before, if any.
-    private func cycle(by delta: Int, armed: PendingAdd? = nil) {
+    /// Swipe down (+1) or up (-1).
+    private func cycle(by delta: Int) {
         if let w = word, let previous = wordBeforeWordInProgress() {
             if delta < 0 && previous.word.selected == 0 {
-                toggleUserWord(previous.word, armed: armed, refreshingWordInProgress: false)
+                toggleUserWord(previous.word, refreshingWordInProgress: false)
                 return
             }
             let count = previous.word.suggestions.count
@@ -1657,7 +1631,7 @@ public final class TypingEngine {
         if var w = word {
             guard !w.isRaw, !w.suggestions.isEmpty else { return }
             if delta < 0 && w.selected == 0 {
-                toggleUserWord(w, armed: armed)
+                toggleUserWord(w)
                 return
             }
             let next = (w.selected + delta + w.suggestions.count) % w.suggestions.count
@@ -1682,7 +1656,7 @@ public final class TypingEngine {
                 return
             }
             if delta < 0 && current.word.selected == 0 {
-                toggleUserWord(current.word, armed: armed)
+                toggleUserWord(current.word)
                 return
             }
             let count = current.word.suggestions.count
@@ -1692,7 +1666,7 @@ public final class TypingEngine {
         }
         if case let (punctuation, previous)? = wordBeforePunctuation() {
             if delta < 0 && previous.word.selected == 0 {
-                toggleUserWord(previous.word, armed: armed)
+                toggleUserWord(previous.word)
                 return
             }
             let count = previous.word.suggestions.count
@@ -1802,28 +1776,18 @@ public final class TypingEngine {
     }
 
     /// Swipe up on the letters as typed: add them to the user dictionary, or remove them if the
-    /// user added them before. Adding takes two swipes up within `addConfirmationInterval` (the
-    /// first only says so), since a tap that drifts upward can read as a swipe up; removing takes
-    /// one. A word the bundled dictionary already has, and the user didn't add, is left alone.
-    /// `armed` is the add a previous swipe up asked for, if any.
+    /// user added them before. One swipe does either, as in Fleksy, and another undoes it. A word
+    /// the bundled dictionary already has, and the user didn't add, is left alone.
     /// `refreshingWordInProgress` is false when `w` is the word before the one in progress.
-    private func toggleUserWord(_ w: ActiveWord, armed: PendingAdd?, refreshingWordInProgress: Bool = true) {
+    private func toggleUserWord(_ w: ActiveWord, refreshingWordInProgress: Bool = true) {
         // Nothing typed in a password, user name, code or card field is ever stored.
         guard !traits.isSensitive, let userDictionary = resources.userDictionary(for: language) else { return }
         let candidate = learnableForm(of: w)
         guard KeyForm.make(candidate, language: language) != nil else { return }
         let adding = !userDictionary.isAdded(candidate)
-        if adding {
-            if !userDictionary.isBlocked(candidate), let dictionary = decoder(for: language)?.dictionary,
-               !dictionary.entries(matching: candidate, language: language).isEmpty {
-                return
-            }
-            let now = clock()
-            guard let armed, armed.word == candidate, armed.language == language, now <= armed.until else {
-                pendingAdd = PendingAdd(word: candidate, language: language, until: now + Self.addConfirmationInterval)
-                pendingNotice = .swipeUpAgainToAdd(candidate)
-                return
-            }
+        if adding, !userDictionary.isBlocked(candidate), let dictionary = decoder(for: language)?.dictionary,
+           !dictionary.entries(matching: candidate, language: language).isEmpty {
+            return
         }
         let notice: TypingNotice
         if userDictionary.isInMemory {

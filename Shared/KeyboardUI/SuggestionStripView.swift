@@ -254,7 +254,6 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         case .wordRemoved(let word): showNotice(.removed(word))
         case .wordSaveFailed: showNotice(.saveFailed)
         case .wordKeptForNow(let word, let added): showNotice(.keptForNow(word, added: added))
-        case .swipeUpAgainToAdd(let word): showNotice(.confirmAdd(word))
         default: break
         }
         if isSearching { styleSearch() }
@@ -349,7 +348,7 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
     private var centreX: CGFloat { bounds.width / 2 }
 
     /// How long the corrections take to slide to a new selection.
-    static let slideDuration: TimeInterval = 0.18
+    static let slideDuration: TimeInterval = 0.13
 
     /// How far in from each side the corrections fade out.
     static let correctionFadeWidth: CGFloat = 28
@@ -608,8 +607,6 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
         case saveFailed
         /// Added or removed until the keyboard closes; saving needs Full Access.
         case keptForNow(String, added: Bool)
-        /// A first swipe up: a second one adds the word.
-        case confirmAdd(String)
     }
 
     private func showNotice(_ notice: Notice) {
@@ -640,13 +637,6 @@ final class SuggestionStripView: UIView, UIGestureRecognizerDelegate {
             }
             symbolName = added ? "plus.circle" : "minus.circle"
             displayTime = 2.4
-        case .confirmAdd(let word):
-            noticeLabel.text = russian
-                ? "Смахните вверх ещё раз, чтобы добавить «\(word)»"
-                : "Swipe up again to add \u{201C}\(word)\u{201D}"
-            symbolName = "arrow.up.circle"
-            // Shown for as long as the second swipe up is waited for.
-            displayTime = TypingEngine.addConfirmationInterval
         }
         noticeLabel.font = style.font(.regular, 15)
         noticeLabel.textColor = style.text
@@ -840,7 +830,7 @@ final class QuickInsertButton: UIControl {
 final class PageChevronView: UIView {
     /// 0 is the suggestions page, 1 the quick inserts page.
     var selected = 0 { didSet { if selected != oldValue { setNeedsDisplay() } } }
-    var colour: UIColor = .label { didSet { setNeedsDisplay() } }
+    var colour: UIColor = .label { didSet { if colour != oldValue { setNeedsDisplay() } } }
     /// Where the chevron is centred on the suggestions page, in this view's coordinates (the
     /// strip's row divider, so the line leads into it). Nil, and always on the quick inserts
     /// page, centres it in the view.
