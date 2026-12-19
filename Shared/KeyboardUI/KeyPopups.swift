@@ -75,16 +75,36 @@ final class KeyPopupView: UIView {
             }
             return
         }
-        UIView.animate(withDuration: duration, delay: delay, options: [.curveLinear, .allowUserInteraction, .beginFromCurrentState]) {
-            self.alpha = 0
-            self.transform = CGAffineTransform(translationX: 0, y: 2).scaledBy(x: 0.94, y: 0.94)
-        } completion: { _ in
-            // A popup taken back into use meanwhile has a new generation; leave it alone.
-            guard self.fadeGeneration == generation else { return }
-            self.isHidden = true
-            self.transform = .identity
-            completion()
+        // The fade says where it starts (fully shown) rather than carrying on from what is on
+        // screen. A quick tap can touch down and lift before the screen is redrawn, and a popup
+        // used before is then still on screen as it ended last time: faded out. Starting from
+        // that, the popup never showed at all.
+        let sunk = CGAffineTransform(translationX: 0, y: 2).scaledBy(x: 0.94, y: 0.94)
+        let opacity = CABasicAnimation(keyPath: "opacity")
+        opacity.fromValue = 1
+        opacity.toValue = 0
+        let sink = CABasicAnimation(keyPath: "transform")
+        sink.fromValue = CATransform3DIdentity
+        sink.toValue = CATransform3DMakeAffineTransform(sunk)
+        let fade = CAAnimationGroup()
+        fade.animations = [opacity, sink]
+        fade.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
+        fade.duration = duration
+        // Shown as it starts until the delay is over.
+        fade.fillMode = .backwards
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            MainActor.assumeIsolated {
+                // A popup taken back into use meanwhile has a new generation; leave it alone.
+                guard let self, self.fadeGeneration == generation else { return }
+                self.stopFading()
+                completion()
+            }
         }
+        alpha = 0
+        transform = sunk
+        layer.add(fade, forKey: "fade")
+        CATransaction.commit()
     }
 
     /// Ends any fade at once, leaving the popup hidden and ready to show again.
